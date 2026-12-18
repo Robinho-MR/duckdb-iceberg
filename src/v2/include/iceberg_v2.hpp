@@ -244,6 +244,13 @@ struct IcebergDataFile {
 	std::optional<std::string> referenced_data_file;
 	std::optional<int64_t> content_offset;
 	std::optional<int64_t> content_size_in_bytes;
+	//! The metrics of the file by field id; the bounds in the binary single-value serialization
+	std::map<int32_t, int64_t> column_sizes;
+	std::map<int32_t, int64_t> value_counts;
+	std::map<int32_t, int64_t> null_value_counts;
+	std::map<int32_t, int64_t> nan_value_counts;
+	std::map<int32_t, std::string> lower_bounds;
+	std::map<int32_t, std::string> upper_bounds;
 };
 
 struct IcebergManifestEntry {

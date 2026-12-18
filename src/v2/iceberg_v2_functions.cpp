@@ -1,6 +1,7 @@
 #include "iceberg_v2.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace iceberg_v2 {
 
@@ -78,6 +79,169 @@ void MetadataBindReplace(TableFunction::BindReplaceInput &input) {
 	                                    {"file_format", "VARCHAR"},
 	                                    {"record_count", "BIGINT"},
 	                                    {"data_sequence_number", "BIGINT"},
+	                                    {"file_sequence_number", "BIGINT"}},
+	                                   rows));
+}
+
+//! A field of a schema and all of its descendants, depth first
+void CollectFields(const IcebergColumn &column, std::vector<const IcebergColumn *> &result) {
+	result.push_back(&column);
+	for (auto &child : column.children) {
+		CollectFields(child, result);
+	}
+}
+
+template <class T>
+T ReadLittleEndian(const std::string &bytes) {
+	T result {};
+	if (bytes.size() == sizeof(T)) {
+		std::memcpy(&result, bytes.data(), sizeof(T));
+	} else if (bytes.size() == 4 && sizeof(T) == 8) {
+		// a bound of an int or float field promoted to long or double keeps its 4 bytes
+		int32_t narrow;
+		std::memcpy(&narrow, bytes.data(), 4);
+		result = static_cast<T>(narrow);
+	}
+	return result;
+}
+
+std::string HexBytes(const std::string &bytes, idx_t begin, idx_t end) {
+	static constexpr const char *DIGITS = "0123456789abcdef";
+	std::string result;
+	for (idx_t i = begin; i < end && i < bytes.size(); i++) {
+		auto byte = static_cast<uint8_t>(bytes[i]);
+		result += DIGITS[byte >> 4];
+		result += DIGITS[byte & 15];
+	}
+	return result;
+}
+
+//! The text of a bound in the binary single-value serialization of an Iceberg primitive type
+std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &column, const std::string &bytes) {
+	auto &type = column.type;
+	if (type == "boolean") {
+		return std::string(!bytes.empty() && bytes[0] ? "true" : "false");
+	} else if (type == "int") {
+		return std::to_string(ReadLittleEndian<int32_t>(bytes));
+	} else if (type == "long") {
+		return std::to_string(ReadLittleEndian<int64_t>(bytes));
+	} else if (type == "float") {
+		return Value::Create(factory, ReadLittleEndian<float>(bytes)).ToText();
+	} else if (type == "double") {
+		if (bytes.size() == 4) {
+			float narrow;
+			std::memcpy(&narrow, bytes.data(), 4);
+			return Value::Create(factory, static_cast<double>(narrow)).ToText();
+		}
+		return Value::Create(factory, ReadLittleEndian<double>(bytes)).ToText();
+	} else if (type == "date") {
+		return Value::Create(factory, date_t {ReadLittleEndian<int32_t>(bytes)}).ToText();
+	} else if (type == "time") {
+		return Value::Create(factory, dtime_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
+	} else if (type == "timestamp") {
+		return Value::Create(factory, timestamp_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
+	} else if (type == "timestamptz") {
+		return Value::Create(factory, timestamp_tz_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
+	} else if (type == "timestamp_ns") {
+		return Value::Create(factory, timestamp_ns_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
+	} else if (type == "timestamptz_ns") {
+		return Value::Create(factory, timestamp_tz_ns_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
+	} else if (type == "string") {
+		return bytes;
+	} else if (type == "uuid") {
+		if (bytes.size() != 16) {
+			return std::nullopt;
+		}
+		return HexBytes(bytes, 0, 4) + "-" + HexBytes(bytes, 4, 6) + "-" + HexBytes(bytes, 6, 8) + "-" +
+		       HexBytes(bytes, 8, 10) + "-" + HexBytes(bytes, 10, 16);
+	} else if (type == "binary" || StartsWith(type, "fixed")) {
+		return Value::Create(factory, blob_t(bytes)).ToText();
+	} else if (StartsWith(type, "decimal")) {
+		if (bytes.empty() || bytes.size() > 16) {
+			return std::nullopt;
+		}
+		// big-endian two's complement of the unscaled value
+		uint8_t buffer[16];
+		std::memset(buffer, (static_cast<uint8_t>(bytes[0]) & 0x80) ? 0xFF : 0, sizeof(buffer));
+		std::memcpy(buffer + 16 - bytes.size(), bytes.data(), bytes.size());
+		uint64_t upper = 0;
+		uint64_t lower = 0;
+		for (idx_t i = 0; i < 8; i++) {
+			upper = (upper << 8) | buffer[i];
+			lower = (lower << 8) | buffer[i + 8];
+		}
+		auto width = static_cast<uint32_t>(std::stoi(type.substr(type.find('(') + 1)));
+		auto scale = static_cast<uint32_t>(std::stoi(type.substr(type.find(',') + 1)));
+		return Value::CreateDecimal(factory, int128_t {lower, static_cast<int64_t>(upper)}, width, scale).ToText();
+	}
+	return std::nullopt;
+}
+
+std::string OptionalLiteral(const std::map<int32_t, int64_t> &metrics, int32_t field_id) {
+	auto entry = metrics.find(field_id);
+	return entry == metrics.end() ? "NULL" : std::to_string(entry->second);
+}
+
+void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto scan = table.GetSnapshot(options);
+	std::vector<std::vector<std::string>> rows;
+	if (scan.snapshot) {
+		auto &schema = table.metadata.GetSchema(scan.schema_id);
+		std::vector<const IcebergColumn *> fields;
+		for (auto &column : schema.columns) {
+			CollectFields(column, fields);
+		}
+		std::vector<std::string> field_types;
+		for (auto field : fields) {
+			field_types.push_back(factory.ParseType(field->duckdb_type).ToText());
+		}
+		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
+			for (auto &entry : manifest.entries) {
+				auto &file = entry.data_file;
+				std::string partition;
+				for (idx_t i = 0; i < file.partition.size(); i++) {
+					auto &value = file.partition[i].second;
+					partition += (i == 0 ? "" : ", ") + std::string("'r") + std::to_string(i) +
+					             "': " + (value ? *value : std::string("NULL"));
+				}
+				partition = file.partition.empty() ? "NULL" : SQLString("{" + partition + "}");
+				for (idx_t f = 0; f < fields.size(); f++) {
+					auto &field = *fields[f];
+					auto bound = [&](const std::map<int32_t, std::string> &bounds) {
+						auto found = bounds.find(field.id);
+						if (found == bounds.end()) {
+							return std::string("NULL");
+						}
+						auto text = DecodeBound(factory, field, found->second);
+						return text ? SQLString(*text) : std::string("NULL");
+					};
+					rows.push_back(
+					    {SQLString(EntryStatusToString(entry.status)), SQLString(FileContentToString(file.content)),
+					     SQLString(file.file_path), partition, SQLString(field.name), SQLString(field_types[f]),
+					     bound(file.lower_bounds), bound(file.upper_bounds),
+					     OptionalLiteral(file.column_sizes, field.id), OptionalLiteral(file.value_counts, field.id),
+					     OptionalLiteral(file.null_value_counts, field.id),
+					     OptionalLiteral(file.nan_value_counts, field.id), Literal(entry.file_sequence_number)});
+				}
+			}
+		}
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"status", "VARCHAR"},
+	                                    {"content", "VARCHAR"},
+	                                    {"file_path", "VARCHAR"},
+	                                    {"partition", "VARCHAR"},
+	                                    {"column_name", "VARCHAR"},
+	                                    {"column_type", "VARCHAR"},
+	                                    {"lower_bound", "VARCHAR"},
+	                                    {"upper_bound", "VARCHAR"},
+	                                    {"column_size", "BIGINT"},
+	                                    {"value_count", "BIGINT"},
+	                                    {"null_value_count", "BIGINT"},
+	                                    {"nan_value_count", "BIGINT"},
 	                                    {"file_sequence_number", "BIGINT"}},
 	                                   rows));
 }
@@ -165,6 +329,7 @@ void RegisterBindReplace(Extension &extension, Factory &factory, const std::stri
 void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_metadata", MetadataBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_snapshots", SnapshotsBindReplace, false);
+	RegisterBindReplace(extension, factory, "iceberg_column_stats", ColumnStatsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_partition_specs", PartitionSpecsBindReplace, false);
 }
 

@@ -1343,6 +1343,20 @@ public:
 		auto &schema = metadata.GetSchema(metadata.current_schema_id);
 		auto &spec = metadata.GetPartitionSpec(metadata.default_spec_id);
 		for (auto &file : input.GetWrittenFiles()) {
+			for (auto &column : schema.columns) {
+				if (!column.required || !column.children.empty()) {
+					continue;
+				}
+				auto stats = file.column_statistics.find(SQLIdentifier(column.name));
+				if (stats == file.column_statistics.end()) {
+					continue;
+				}
+				auto null_count = stats->second.find("null_count");
+				if (null_count != stats->second.end() && null_count->second != "0") {
+					throw Exception(DUCKDB_V2_ERROR_DATABASE_CONSTRAINT,
+					                "NOT NULL constraint failed: " + table.name + "." + column.name);
+				}
+			}
 			IcebergDataFileWritten written;
 			written.path = WrittenFilePath(DataDirectory(metadata), file.path);
 			written.record_count = static_cast<int64_t>(file.row_count);
@@ -2129,7 +2143,9 @@ void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &
 	std::string extra_info;
 	auto source = column.type;
 	auto allowed = false;
-	if (source == "int") {
+	if (source == "unknown") {
+		allowed = true;
+	} else if (source == "int") {
 		allowed = target.type == "long";
 	} else if (source == "float") {
 		allowed = target.type == "double";
@@ -2699,6 +2715,104 @@ void PropertyChangeExec(TableFunction::ExecInput &input) {
 	output.SetValue(0, Value::Create(input.GetContext().GetFactory(), state.count));
 }
 
+//! A call of iceberg_rollback_to_snapshot
+struct RollbackToSnapshot {
+	std::string name;
+	int64_t snapshot_id = 0;
+};
+
+struct RollbackToSnapshotState {
+	bool done = false;
+	int64_t previous_snapshot_id = 0;
+	int64_t snapshot_id = 0;
+};
+
+void RollbackToSnapshotBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	RollbackToSnapshot rollback;
+	rollback.name = ArgumentText(input, 0);
+	auto snapshot = input.GetConstantArgument(1);
+	if (snapshot.IsNull()) {
+		throw InvalidInputException("iceberg_rollback_to_snapshot: snapshot_id cannot be NULL");
+	}
+	rollback.snapshot_id = snapshot.Cast(factory, factory.ParseType("BIGINT")).Get<int64_t>();
+	auto parts = ParseQualifiedName(rollback.name);
+	if (parts.size() == 1 && context.GetFileSystem().Exists(rollback.name)) {
+		throw InvalidInputException("Cannot call iceberg_rollback_to_snapshot() on a file/directory");
+	}
+	if (parts.size() != 3) {
+		throw InvalidInputException(
+		    "iceberg_rollback_to_snapshot: table identifier must be 'catalog.schema.table', got '" + rollback.name +
+		    "'");
+	}
+	for (auto &part : parts) {
+		if (part.empty()) {
+			throw InvalidInputException("iceberg_rollback_to_snapshot: table identifier '" + rollback.name +
+			                            "' has an empty component");
+		}
+	}
+	auto object = RequireCatalogTable(context, rollback.name, "iceberg_rollback_to_snapshot");
+	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
+	input.AddResultColumn("previous_snapshot_id", factory.ParseType("BIGINT"));
+	input.AddResultColumn("current_snapshot_id", factory.ParseType("BIGINT"));
+	input.SetBindData<RollbackToSnapshot>(std::move(rollback));
+}
+
+//! Stages moving the main branch back to an ancestor of its current snapshot
+void RollbackToSnapshotInit(TableFunction::InitGlobalInput &input) {
+	auto &context = input.GetContext();
+	auto &rollback = input.GetBindData<RollbackToSnapshot>();
+	auto object = FindCatalogObject(context, rollback.name, true);
+	if (!object || !object->loaded) {
+		throw CatalogError("Table with name " + rollback.name + " does not exist!");
+	}
+	auto key = TableKey(object->schema->encoded, object->name);
+	auto current = object->transaction->GetState(key, object->loaded);
+	auto &metadata = current->table.metadata;
+	if (!metadata.FindSnapshot(rollback.snapshot_id)) {
+		throw InvalidInputException("Cannot roll back to unknown snapshot id: " + std::to_string(rollback.snapshot_id));
+	}
+	if (!metadata.current_snapshot_id) {
+		throw InvalidInputException("Cannot roll back table with no current snapshot");
+	}
+	auto ancestor = metadata.FindSnapshot(*metadata.current_snapshot_id);
+	while (ancestor && ancestor->snapshot_id != rollback.snapshot_id) {
+		ancestor = ancestor->parent_snapshot_id ? metadata.FindSnapshot(*ancestor->parent_snapshot_id) : nullptr;
+	}
+	if (!ancestor) {
+		throw InvalidInputException("Cannot roll back to snapshot, not an ancestor of the current state: " +
+		                            std::to_string(rollback.snapshot_id));
+	}
+	RollbackToSnapshotState state;
+	state.previous_snapshot_id = *metadata.current_snapshot_id;
+	state.snapshot_id = rollback.snapshot_id;
+	object->transaction->StageUpdates(
+	    *object->schema, object->name, object->loaded,
+	    {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " +
+	     std::to_string(state.previous_snapshot_id) + "}"},
+	    {"{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": \"branch\", \"snapshot-id\": " +
+	     std::to_string(state.snapshot_id) + "}"});
+	input.SetGlobalState<RollbackToSnapshotState>(state);
+}
+
+void RollbackToSnapshotExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<RollbackToSnapshotState>();
+	auto chunk = input.GetOutputChunk();
+	if (state.done) {
+		chunk.GetVector(0).SetSize(0);
+		chunk.GetVector(1).SetSize(0);
+		return;
+	}
+	state.done = true;
+	auto &factory = input.GetContext().GetFactory();
+	for (idx_t i = 0; i < 2; i++) {
+		auto output = chunk.GetVector(i);
+		output.SetSize(1);
+		output.SetValue(0, Value::Create(factory, i == 0 ? state.previous_snapshot_id : state.snapshot_id));
+	}
+}
+
 //! The properties of a schema, with the changes of the transaction
 void SchemaPropertiesBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
@@ -2787,6 +2901,16 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 	                       "ANY");
 	RegisterPropertyChange(extension, factory, "remove_iceberg_schema_properties",
 	                       PropertyChangeBindTemplate<false, false>, "VARCHAR[]");
+	auto rollback = TableFunction::Create(factory);
+	rollback.SetName("iceberg_rollback_to_snapshot");
+	rollback.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddParameter(factory.CreateType(LogicalTypeId::ANY));
+	});
+	rollback.SetBindCallback(RollbackToSnapshotBind);
+	rollback.SetInitGlobalCallback(RollbackToSnapshotInit);
+	rollback.SetExecCallback(RollbackToSnapshotExec);
+	extension.Register(rollback);
 }
 
 } // namespace

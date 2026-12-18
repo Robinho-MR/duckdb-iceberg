@@ -142,6 +142,23 @@ FileContent ParseFileContent(int64_t content) {
 	}
 }
 
+//! Calls `callback` with the field id and the non-NULL value of each entry of a metric map of a data file
+template <class CALLBACK>
+void ForEachMetric(const std::optional<Value> &metric, CALLBACK &&callback) {
+	if (!metric || metric->IsNull()) {
+		return;
+	}
+	// a MAP has its keys and values as alternating children, a LIST its key-value structs
+	auto is_map = metric->GetLogicalType().GetTypeId() == LogicalTypeId::MAP;
+	for (idx_t i = 0; i < metric->GetChildCount(); i += is_map ? 2 : 1) {
+		auto key = is_map ? metric->GetChild(i) : metric->GetChild(i).GetChild(0);
+		auto value = is_map ? metric->GetChild(i + 1) : metric->GetChild(i).GetChild(1);
+		if (!key.IsNull() && !value.IsNull()) {
+			callback(static_cast<int32_t>(GetInt(key)), value);
+		}
+	}
+}
+
 std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
                                                const IcebergManifest &manifest, const IcebergOptions &options) {
 	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, manifest.manifest_path));
@@ -188,6 +205,19 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 		}
 		file.content_offset = OptInt(StructGet(data_file, "content_offset"));
 		file.content_size_in_bytes = OptInt(StructGet(data_file, "content_size_in_bytes"));
+		for (auto metric :
+		     {std::make_pair("column_sizes", &file.column_sizes), std::make_pair("value_counts", &file.value_counts),
+		      std::make_pair("null_value_counts", &file.null_value_counts),
+		      std::make_pair("nan_value_counts", &file.nan_value_counts)}) {
+			ForEachMetric(StructGet(data_file, metric.first),
+			              [&](int32_t field_id, const Value &value) { (*metric.second)[field_id] = GetInt(value); });
+		}
+		for (auto bound :
+		     {std::make_pair("lower_bounds", &file.lower_bounds), std::make_pair("upper_bounds", &file.upper_bounds)}) {
+			ForEachMetric(StructGet(data_file, bound.first), [&](int32_t field_id, const Value &value) {
+				(*bound.second)[field_id] = std::string(value.Get<blob_t>());
+			});
+		}
 		result.push_back(std::move(entry));
 	}
 	return result;
