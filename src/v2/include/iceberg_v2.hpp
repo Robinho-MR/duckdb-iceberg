@@ -108,6 +108,11 @@ struct IcebergColumn {
 	std::string duckdb_type;
 	//! The initial default, as a SQL literal of duckdb_type
 	std::optional<std::string> initial_default;
+	//! The write default, as a SQL literal of duckdb_type
+	std::optional<std::string> write_default;
+	//! The initial and write defaults as the metadata serializes them (JSON single values)
+	std::optional<std::string> initial_default_json;
+	std::optional<std::string> write_default_json;
 	std::vector<IcebergColumn> children;
 };
 
@@ -201,6 +206,11 @@ std::string GetMetadataPath(Context &context, const std::string &path, const Ice
 //! Reads the metadata of the table at a path (a table directory or a metadata
 //! file)
 IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options);
+//! The table of an attached Iceberg catalog that a name `database.schema.table` refers to, as the transaction of
+//! the context sees it; nullopt when the name refers to none
+std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const std::string &name);
+//! The components of a qualified name, unquoted
+std::vector<std::string> ParseQualifiedName(const std::string &name);
 //! The DuckDB type of a primitive Iceberg type, as SQL
 std::string IcebergPrimitiveToDuckDB(const std::string &type);
 

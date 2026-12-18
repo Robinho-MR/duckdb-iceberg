@@ -3,6 +3,7 @@
 #include "yyjson.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <set>
 
 #include <algorithm>
@@ -308,7 +309,18 @@ std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
 }
 
 IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, bool required,
-                         yyjson_val *initial_default);
+                         yyjson_val *initial_default, yyjson_val *write_default = nullptr);
+
+std::string WriteJsonValue(yyjson_val *value) {
+	size_t length = 0;
+	auto text = yyjson_val_write(value, YYJSON_WRITE_NOFLAG, &length);
+	if (!text) {
+		throw InvalidInputException("Could not write a JSON value");
+	}
+	std::string result(text, length);
+	free(text);
+	return result;
+}
 
 IcebergColumn ParseStructField(yyjson_val *field) {
 	auto id = static_cast<int32_t>(GetRequiredInt(field, "id", "StructField"));
@@ -317,11 +329,12 @@ IcebergColumn ParseStructField(yyjson_val *field) {
 	if (!type) {
 		throw InvalidConfigurationException("StructField required property 'type' is missing");
 	}
-	return ParseField(type, id, name, GetBool(field, "required", false), Get(field, "initial-default"));
+	return ParseField(type, id, name, GetBool(field, "required", false), Get(field, "initial-default"),
+	                  Get(field, "write-default"));
 }
 
 IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, bool required,
-                         yyjson_val *initial_default) {
+                         yyjson_val *initial_default, yyjson_val *write_default) {
 	IcebergColumn column;
 	column.id = id;
 	column.name = name;
@@ -360,10 +373,18 @@ IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, 
 	} else {
 		throw InvalidConfigurationException("Encountered an invalid type in JSON schema");
 	}
-	if (initial_default) {
+	if (initial_default && !yyjson_is_null(initial_default)) {
+		column.initial_default_json = WriteJsonValue(initial_default);
 		auto literal = DefaultLiteral(initial_default, column.type);
 		if (!literal.empty()) {
 			column.initial_default = literal;
+		}
+	}
+	if (write_default && !yyjson_is_null(write_default)) {
+		column.write_default_json = WriteJsonValue(write_default);
+		auto literal = DefaultLiteral(write_default, column.type);
+		if (!literal.empty()) {
+			column.write_default = literal;
 		}
 	}
 	return column;
@@ -722,6 +743,9 @@ std::string GetMetadataPath(Context &context, const std::string &path, const Ice
 }
 
 IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options) {
+	if (auto table = ResolveCatalogTable(context, path)) {
+		return std::move(*table);
+	}
 	IcebergResolvedTable result;
 	result.table_location = path;
 	auto metadata_path = GetMetadataPath(context, path, options);

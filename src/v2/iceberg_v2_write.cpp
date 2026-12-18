@@ -141,8 +141,16 @@ IcebergColumn MakeColumn(const std::string &name, const LogicalType &type, int32
 std::string FieldTypeJSON(const IcebergColumn &column);
 
 std::string FieldJSON(const IcebergColumn &column) {
+	std::string defaults;
+	if (column.initial_default_json) {
+		defaults += ", \"initial-default\": " + *column.initial_default_json;
+	}
+	if (column.write_default_json) {
+		defaults += ", \"write-default\": " + *column.write_default_json;
+	}
 	return "{\"id\": " + std::to_string(column.id) + ", \"name\": " + JsonQuote(column.name) +
-	       ", \"required\": " + (column.required ? "true" : "false") + ", \"type\": " + FieldTypeJSON(column) + "}";
+	       ", \"required\": " + (column.required ? "true" : "false") + ", \"type\": " + FieldTypeJSON(column) +
+	       defaults + "}";
 }
 
 std::string FieldTypeJSON(const IcebergColumn &column) {
