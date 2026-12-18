@@ -105,6 +105,27 @@ T ReadLittleEndian(const std::string &bytes) {
 	return result;
 }
 
+//! The longest prefix of `text` that is valid UTF-8: a writer may cut a bound in the middle of a character
+std::string ValidUTF8Prefix(const std::string &text) {
+	idx_t i = 0;
+	while (i < text.size()) {
+		auto byte = static_cast<uint8_t>(text[i]);
+		idx_t length = byte < 0x80 ? 1 : (byte >> 5) == 6 ? 2 : (byte >> 4) == 14 ? 3 : (byte >> 3) == 30 ? 4 : 0;
+		if (length == 0 || i + length > text.size()) {
+			break;
+		}
+		bool valid = true;
+		for (idx_t k = 1; k < length; k++) {
+			valid = valid && (static_cast<uint8_t>(text[i + k]) >> 6) == 2;
+		}
+		if (!valid) {
+			break;
+		}
+		i += length;
+	}
+	return text.substr(0, i);
+}
+
 std::string HexBytes(const std::string &bytes, idx_t begin, idx_t end) {
 	static constexpr const char *DIGITS = "0123456789abcdef";
 	std::string result;
@@ -147,7 +168,7 @@ std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &co
 	} else if (type == "timestamptz_ns") {
 		return Value::Create(factory, timestamp_tz_ns_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
 	} else if (type == "string") {
-		return bytes;
+		return ValidUTF8Prefix(bytes);
 	} else if (type == "uuid") {
 		if (bytes.size() != 16) {
 			return std::nullopt;

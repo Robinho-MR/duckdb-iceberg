@@ -1382,6 +1382,9 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 			std::string target;
 			std::string options = ParquetWriteOptions(table.schema, table.properties) + ", RETURN_STATS";
 			if (target_size != table.properties.end()) {
+				if (!fs.Exists(data_dir)) {
+					fs.CreateDirectory(data_dir);
+				}
 				target = data_dir;
 				auto &size = target_size->second;
 				auto digits = !size.empty() && size.find_first_not_of("0123456789") == std::string::npos;
