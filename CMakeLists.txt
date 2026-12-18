@@ -1,69 +1,62 @@
 cmake_minimum_required(VERSION 3.5...3.29)
 
-# Set extension name here
-set(TARGET_NAME iceberg)
-project(${TARGET_NAME})
+project(iceberg)
 
-set(CMAKE_CXX_STANDARD
-    17
-    CACHE STRING "C++ standard")
-set(CMAKE_CXX_STANDARD_REQUIRED True)
+# Iceberg is written against DuckDB's stable C++ API only
+# (tools/cpp/duckdb_cpp.hpp): it includes nothing of the engine. It is built
+# twice from the same sources: iceberg_extension, a static archive linked into
+# the DuckDB binaries, and iceberg_loadable_extension
+# (iceberg.duckdb_extension), which routes every engine call through the
+# extension vtable. The sources of the engine-internal implementation in src/
+# are kept for reference while the port is in progress, and are not built.
 
-set(EXTENSION_NAME ${TARGET_NAME}_extension)
-include_directories(src/include)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Compile-time toggle for the experimental, testing-only Iceberg equality-delete
-# WRITE path. Off by default: the shipped extension cannot create
-# equality-delete files. Enable it to generate equality-delete files locally for
-# testing the equality-delete READ path: cmake ...
-# -DICEBERG_ENABLE_EQUALITY_DELETE_WRITES=ON
-option(
-  ICEBERG_ENABLE_EQUALITY_DELETE_WRITES
-  "Compile in the experimental Iceberg equality-delete write path (testing only)"
-  OFF)
-if(ICEBERG_ENABLE_EQUALITY_DELETE_WRITES)
-  add_definitions(-DICEBERG_ENABLE_EQUALITY_DELETE_WRITES)
-endif()
+set_extension_version_sources(iceberg)
 
-# Resolve dependencies before descending into src/ so that every per-directory
-# OBJECT library inherits the include directories it needs (these commands set
-# directory-scoped properties that are inherited by subdirectories added
-# afterwards). Roaring is installed via vcpkg and used here
+# Deletion vectors are roaring bitmaps
 find_package(roaring CONFIG REQUIRED)
-# Propagate roaring's usage requirements (its headers) to every OBJECT library
-# under src/.
-link_libraries(roaring::roaring roaring::roaring-headers
-               roaring::roaring-headers-cpp)
 
-# Each directory under src/ contributes its sources as an OBJECT library and
-# appends them to ALL_OBJECT_FILES (see the per-directory CMakeLists.txt files).
-add_subdirectory(src)
+# Table metadata is JSON, parsed with the yyjson DuckDB vendors. The static
+# extension uses the copy linked into DuckDB, the loadable one compiles its own.
+set(ICEBERG_INCLUDE_DIRS
+    ${CMAKE_CURRENT_LIST_DIR}/src/v2/include ${DUCKDB_MODULE_BASE_DIR}/tools/cpp
+    ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/include)
 
-add_library(${EXTENSION_NAME} STATIC ${ALL_OBJECT_FILES})
+set(ICEBERG_EXTENSION_FILES
+    src/v2/iceberg_v2_catalog.cpp
+    src/v2/iceberg_v2_extension.cpp
+    src/v2/iceberg_v2_functions.cpp
+    src/v2/iceberg_v2_manifest.cpp
+    src/v2/iceberg_v2_metadata.cpp
+    src/v2/iceberg_v2_scan.cpp
+    src/v2/iceberg_v2_transform.cpp
+    src/v2/iceberg_v2_util.cpp)
 
-set(PARAMETERS "-warnings")
+build_static_extension_capi_unstable(iceberg "" ${ICEBERG_EXTENSION_FILES})
+target_include_directories(iceberg_extension PRIVATE ${ICEBERG_INCLUDE_DIRS})
+target_link_libraries(iceberg_extension duckdb_cpp_api duckdb_yyjson roaring::roaring)
 
-if(EMSCRIPTEN)
-  set(DUCKDB_EXTENSION_ICEBERG_LINKED_LIBS
-      "../../vcpkg_installed/wasm32-emscripten/lib/liblzma.a;../../vcpkg_installed/wasm32-emscripten/lib/libroaring.a;../../vcpkg_installed/wasm32-emscripten/lib/libsnappy.a;../../vcpkg_installed/wasm32-emscripten/lib/libz.a;../../vcpkg_installed/wasm32-emscripten/lib/libjansson.a;../../third_party/mbedtls/libduckdb_mbedtls.a"
-  )
+set(ICEBERG_LOADABLE_FILES
+    ${ICEBERG_EXTENSION_FILES}
+    ${DUCKDB_MODULE_BASE_DIR}/third_party/yyjson/yyjson.cpp)
+if(EMSCRIPTEN OR WASM_LOADABLE_EXTENSIONS)
+  build_loadable_extension_capi_unstable(
+    iceberg "" ${ICEBERG_LOADABLE_FILES}
+    ${DUCKDB_MODULE_BASE_DIR}/tools/cpp/duckdb_cpp.cpp)
+else()
+  build_loadable_extension_capi_unstable(iceberg "" ${ICEBERG_LOADABLE_FILES})
+  target_link_libraries(iceberg_loadable_extension duckdb_cpp_api_loadable)
 endif()
-
-build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${ALL_OBJECT_FILES})
-target_link_libraries(${TARGET_NAME}_loadable_extension duckdb_mbedtls)
-
-# AWS request signing uses mbedTLS symbols that DuckDB does not export.
-target_link_libraries(${TARGET_NAME}_loadable_extension duckdb_mbedtls)
-
-# Link Roaring library
-target_link_libraries(
-  ${EXTENSION_NAME} PUBLIC roaring::roaring roaring::roaring-headers
-                           roaring::roaring-headers-cpp)
-target_link_libraries(${TARGET_NAME}_loadable_extension roaring::roaring
-                      roaring::roaring-headers roaring::roaring-headers-cpp)
+target_compile_definitions(iceberg_loadable_extension
+                           PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(iceberg_loadable_extension
+                           PRIVATE ${ICEBERG_INCLUDE_DIRS})
+target_link_libraries(iceberg_loadable_extension roaring::roaring)
 
 install(
-  TARGETS ${EXTENSION_NAME} ${TARGET_NAME}_loadable_extension
+  TARGETS iceberg_extension
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")

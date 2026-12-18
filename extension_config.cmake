@@ -3,7 +3,8 @@ if (NOT EMSCRIPTEN)
   duckdb_extension_load(avro
   LOAD_TESTS
   GIT_URL https://github.com/duckdb/duckdb-avro
-  GIT_TAG 758fb6063cbb6da49b2e1c16c4044cfcafefc52f
+  # The first avro on the V2 C++ API: the scans read manifests with its read_avro
+  GIT_TAG 4d95356ce9433a14165156dbc6f59dcc91bd4889
   SUBMODULES "third_party/avro-c"
   APPLY_PATCHES
 )
@@ -34,14 +35,6 @@ if (NOT EMSCRIPTEN)
   #        GIT_TAG a92abf755a7b4e2f3e410f8b89c72b990a0698da
   #)
 
-  if (NOT MINGW)
-    duckdb_extension_load(aws
-            LOAD_TESTS
-            GIT_URL https://github.com/duckdb/duckdb-aws
-            GIT_TAG 16ae9c135300f750478d648c2496f2952a6f2827 # main 2026-10-18 pin
-    )
-    duckdb_extension_statically_link(aws)
-  endif()
 endif()
 
 # The native REST mock is a separate, test-only extension. It is deliberately not

@@ -1,0 +1,285 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// iceberg_v2.hpp
+//
+// Iceberg on DuckDB's stable C++ API (tools/cpp/duckdb_cpp.hpp). Table
+// metadata is read with yyjson, manifests with read_avro, data files with
+// read_parquet in reader mode: a table function that lists the files of a
+// snapshot, with their deletes as filter queries.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb_cpp_extension.hpp"
+
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace iceberg_v2 {
+
+using namespace duckdb::cxx;
+
+//! The highest format version this implementation reads
+constexpr int32_t MAX_ICEBERG_FORMAT_VERSION = 3;
+constexpr const char *VERSION_GUESSING_CONFIG_VARIABLE = "unsafe_enable_version_guessing";
+constexpr const char *SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE = "iceberg_unsafe_skip_puffin_verification";
+constexpr const char *METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE = "iceberg_metadata_log_clock_skew_ms";
+constexpr const char *UNKNOWN_TABLE_VERSION = "?";
+constexpr const char *DEFAULT_TABLE_VERSION_FORMAT = "v%s%s.metadata.json,%s%s.metadata.json";
+constexpr const char *DEFAULT_VERSION_HINT_FILE = "version-hint.text";
+
+//===--------------------------------------------------------------------===//
+// Utilities
+//===--------------------------------------------------------------------===//
+std::string SQLString(const std::string &text);
+std::string SQLIdentifier(const std::string &text);
+std::string Lower(std::string text);
+bool EndsWith(const std::string &text, const std::string &suffix);
+bool StartsWith(const std::string &text, const std::string &prefix);
+std::vector<std::string> Split(const std::string &text, char delimiter);
+std::string JoinPath(const std::string &a, const std::string &b);
+//! Formats a printf pattern with %s placeholders only
+std::string FormatPattern(const std::string &pattern, const std::vector<std::string> &values);
+idx_t CountOccurrences(const std::string &text, const std::string &needle);
+
+//! Reads a whole file through the file system of the context
+std::string ReadFile(Context &context, const std::string &path);
+//! Reads a gzip-compressed file
+std::string ReadGzipFile(Context &context, const std::string &path);
+
+//! Reads every row of a query result as values
+std::vector<std::vector<Value>> FetchAll(QueryResult result);
+//! Runs a query in the transaction of the context
+std::vector<std::vector<Value>> QueryInTransaction(Context &context, const std::string &sql);
+int64_t GetInt(const Value &value, int64_t null_value = -1);
+std::string GetText(const Value &value);
+//! The child of a struct value by name, or nullopt
+std::optional<Value> StructGet(const Value &value, const std::string &name);
+
+//! A TIMESTAMP_MS as DuckDB prints it
+std::string FormatTimestampMs(int64_t timestamp_ms);
+//! The path of a file of a table that was moved since it was written
+std::string GetFullPath(const std::string &table_path, const std::string &file_path);
+
+//===--------------------------------------------------------------------===//
+// Options of the table functions
+//===--------------------------------------------------------------------===//
+enum class SnapshotSource : uint8_t { LATEST, FROM_ID, FROM_TIMESTAMP };
+
+struct IcebergOptions {
+	bool allow_moved_paths = false;
+	std::string metadata_compression_codec = "none";
+	std::string table_version = UNKNOWN_TABLE_VERSION;
+	bool version_explicitly_set = false;
+	std::string version_name_format = DEFAULT_TABLE_VERSION_FORMAT;
+	SnapshotSource snapshot_source = SnapshotSource::LATEST;
+	int64_t snapshot_id = 0;
+	//! Milliseconds since the epoch
+	int64_t snapshot_timestamp_ms = 0;
+
+	//! Reads the options from the named arguments of a call
+	static IcebergOptions FromArguments(FunctionBindInput &input);
+	//! The path of a file of the table, as the scan opens it
+	std::string ResolvePath(const std::string &table_location, const std::string &path) const;
+};
+
+//! Declares the options a function takes, as typed keyword arguments
+void AddIcebergOptions(FunctionSignature &signature, Factory &factory, bool with_snapshot);
+
+//===--------------------------------------------------------------------===//
+// Table metadata
+//===--------------------------------------------------------------------===//
+//! A field of a schema, with its nested fields
+struct IcebergColumn {
+	int32_t id = 0;
+	std::string name;
+	bool required = false;
+	//! The Iceberg type of the field itself: a primitive, or struct, list or map
+	std::string type;
+	//! The DuckDB type of the field, as SQL
+	std::string duckdb_type;
+	//! The initial default, as a SQL literal of duckdb_type
+	std::optional<std::string> initial_default;
+	std::vector<IcebergColumn> children;
+};
+
+struct IcebergSchema {
+	int32_t schema_id = 0;
+	std::vector<IcebergColumn> columns;
+
+	const IcebergColumn *FindColumn(int32_t field_id) const;
+};
+
+struct IcebergPartitionField {
+	int32_t source_id = 0;
+	int32_t field_id = 0;
+	std::string name;
+	std::string transform;
+};
+
+struct IcebergPartitionSpec {
+	int32_t spec_id = 0;
+	std::vector<IcebergPartitionField> fields;
+
+	bool IsUnpartitioned() const;
+};
+
+struct IcebergSnapshot {
+	int64_t snapshot_id = 0;
+	std::optional<int64_t> parent_snapshot_id;
+	std::optional<int64_t> sequence_number;
+	int64_t timestamp_ms = 0;
+	std::string manifest_list;
+	//! Manifests of a v1 snapshot without a manifest list
+	std::vector<std::string> manifests;
+	std::string operation;
+	std::vector<std::pair<std::string, std::string>> summary;
+	std::optional<int32_t> schema_id;
+};
+
+struct IcebergTableMetadata {
+	int32_t format_version = 1;
+	std::string table_uuid;
+	std::string location;
+	int64_t last_sequence_number = 0;
+	int32_t current_schema_id = 0;
+	std::map<int32_t, IcebergSchema> schemas;
+	int32_t default_spec_id = 0;
+	std::map<int32_t, IcebergPartitionSpec> partition_specs;
+	std::optional<int64_t> current_snapshot_id;
+	//! In the order of the metadata
+	std::vector<IcebergSnapshot> snapshots;
+	//! (snapshot id, timestamp ms), oldest first
+	std::vector<std::pair<int64_t, int64_t>> snapshot_log;
+	std::map<std::string, std::string> properties;
+
+	const IcebergSnapshot *FindSnapshot(int64_t snapshot_id) const;
+	const IcebergSnapshot *GetSnapshotByTimestamp(int64_t timestamp_ms) const;
+	const IcebergSchema &GetSchema(int32_t schema_id) const;
+	const IcebergPartitionSpec &GetPartitionSpec(int32_t spec_id) const;
+};
+
+//! The snapshot a scan reads, and the schema it reads it with
+struct IcebergSnapshotScan {
+	const IcebergSnapshot *snapshot = nullptr;
+	int32_t schema_id = 0;
+};
+
+//! A table's metadata, with the location its files are found at
+struct IcebergResolvedTable {
+	std::string table_location;
+	IcebergTableMetadata metadata;
+
+	IcebergSnapshotScan GetSnapshot(const IcebergOptions &options) const;
+};
+
+//! Parses table metadata JSON
+IcebergTableMetadata ParseTableMetadata(const std::string &json);
+//! The path of the metadata file of a table location
+std::string GetMetadataPath(Context &context, const std::string &path, const IcebergOptions &options);
+//! Reads the metadata of the table at a path (a table directory or a metadata
+//! file)
+IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options);
+//! The DuckDB type of a primitive Iceberg type, as SQL
+std::string IcebergPrimitiveToDuckDB(const std::string &type);
+
+//===--------------------------------------------------------------------===//
+// Manifests
+//===--------------------------------------------------------------------===//
+enum class ManifestContent : uint8_t { DATA = 0, DELETES = 1 };
+enum class EntryStatus : uint8_t { EXISTING = 0, ADDED = 1, DELETED = 2 };
+enum class FileContent : uint8_t { DATA = 0, POSITION_DELETES = 1, EQUALITY_DELETES = 2 };
+
+struct IcebergManifest {
+	std::string manifest_path;
+	int64_t manifest_length = 0;
+	int32_t partition_spec_id = 0;
+	ManifestContent content = ManifestContent::DATA;
+	int64_t sequence_number = 0;
+	int64_t min_sequence_number = 0;
+	int64_t added_snapshot_id = 0;
+};
+
+struct IcebergDataFile {
+	FileContent content = FileContent::DATA;
+	std::string file_path;
+	std::string file_format;
+	//! The partition tuple by partition field name: each value as text, nullopt
+	//! for NULL
+	std::vector<std::pair<std::string, std::optional<std::string>>> partition;
+	int64_t record_count = 0;
+	int64_t file_size_in_bytes = 0;
+	std::vector<int32_t> equality_ids;
+	std::optional<std::string> referenced_data_file;
+	std::optional<int64_t> content_offset;
+	std::optional<int64_t> content_size_in_bytes;
+};
+
+struct IcebergManifestEntry {
+	EntryStatus status = EntryStatus::ADDED;
+	//! After inheritance from the manifest
+	int64_t sequence_number = 0;
+	int64_t file_sequence_number = 0;
+	IcebergDataFile data_file;
+};
+
+struct IcebergManifestWithEntries {
+	IcebergManifest manifest;
+	std::vector<IcebergManifestEntry> entries;
+};
+
+//! Reads the manifest list and the manifests of a snapshot
+std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
+                                                              const IcebergSnapshot &snapshot,
+                                                              const IcebergOptions &options);
+std::string ManifestContentToString(ManifestContent content);
+std::string EntryStatusToString(EntryStatus status);
+std::string FileContentToString(FileContent content);
+
+//===--------------------------------------------------------------------===//
+// Scan
+//===--------------------------------------------------------------------===//
+//! A data file of a scan, with its deletes as a filter query
+struct IcebergScanFile {
+	std::string path;
+	std::optional<int64_t> row_count;
+	std::optional<std::string> filter_query;
+	//! Identity partition values as text by column name, nullopt for NULL
+	std::vector<std::pair<std::string, std::optional<std::string>>> column_values;
+};
+
+struct IcebergScanPlan {
+	std::vector<IcebergScanFile> files;
+	//! Whether every file knows its row count
+	bool exact_count = true;
+	idx_t cardinality = 0;
+};
+
+//! Plans the files of a scan of a snapshot
+IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
+                         const IcebergOptions &options);
+//! The `schema` option of read_parquet for a schema: its columns by field id
+Value MakeReaderSchema(Factory &factory, const IcebergSchema &schema);
+//! The table function that lists the data files of a scan for read_parquet
+TableFunction MakeScanFunction(Factory &factory, const std::string &name);
+//! Binds a scan of a resolved table: sets the bind data, cardinality and reader
+//! options
+void BindScan(TableFunction::BindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options);
+void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table,
+              const IcebergOptions &options);
+
+//===--------------------------------------------------------------------===//
+// Registration
+//===--------------------------------------------------------------------===//
+void RegisterScanFunctions(Extension &extension, Factory &factory);
+void RegisterMetadataFunctions(Extension &extension, Factory &factory);
+void RegisterTransformFunctions(Extension &extension, Factory &factory);
+void RegisterCatalog(Extension &extension, Factory &factory);
+
+} // namespace iceberg_v2

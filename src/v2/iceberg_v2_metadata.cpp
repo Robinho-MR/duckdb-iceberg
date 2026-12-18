@@ -1,0 +1,710 @@
+#include "iceberg_v2.hpp"
+
+#include "yyjson.hpp"
+
+#include <chrono>
+#include <set>
+
+#include <algorithm>
+
+using namespace duckdb_yyjson; // NOLINT
+
+namespace iceberg_v2 {
+
+//===--------------------------------------------------------------------===//
+// Options
+//===--------------------------------------------------------------------===//
+void AddIcebergOptions(FunctionSignature &signature, Factory &factory, bool with_snapshot) {
+	signature.AddTypedKwarg("options", "allow_moved_paths", factory.ParseType("BOOLEAN"));
+	signature.AddTypedKwarg("options", "metadata_compression_codec", factory.ParseType("VARCHAR"));
+	signature.AddTypedKwarg("options", "version", factory.ParseType("VARCHAR"));
+	signature.AddTypedKwarg("options", "version_name_format", factory.ParseType("VARCHAR"));
+	if (with_snapshot) {
+		signature.AddTypedKwarg("options", "snapshot_from_timestamp", factory.ParseType("TIMESTAMP_MS"));
+		signature.AddTypedKwarg("options", "snapshot_from_id", factory.ParseType("UBIGINT"));
+	}
+}
+
+IcebergOptions IcebergOptions::FromArguments(FunctionBindInput &input) {
+	IcebergOptions options;
+	bool has_snapshot = false;
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		auto name = Lower(input.GetArgName(i));
+		if (name.empty()) {
+			continue;
+		}
+		auto value = input.GetConstantArgument(i);
+		if (name == "allow_moved_paths") {
+			options.allow_moved_paths = !value.IsNull() && value.Get<bool>();
+		} else if (name == "metadata_compression_codec") {
+			options.metadata_compression_codec = GetText(value);
+		} else if (name == "version") {
+			options.table_version = GetText(value);
+			options.version_explicitly_set = true;
+		} else if (name == "version_name_format") {
+			auto format = GetText(value);
+			auto substitutions = CountOccurrences(format, "%s");
+			if (substitutions != 2) {
+				throw InvalidInputException("'version_name_format' has to contain two "
+				                            "occurrences of '%s' in it, "
+				                            "found " +
+				                            std::to_string(substitutions));
+			}
+			options.version_name_format = format;
+		} else if (name == "snapshot_from_id" || name == "snapshot_from_timestamp") {
+			if (has_snapshot) {
+				throw InvalidInputException("Can't use 'snapshot_from_id' in combination with "
+				                            "'snapshot_from_timestamp'");
+			}
+			has_snapshot = true;
+			if (name == "snapshot_from_id") {
+				options.snapshot_source = SnapshotSource::FROM_ID;
+				options.snapshot_id = static_cast<int64_t>(value.Get<uint64_t>());
+			} else {
+				options.snapshot_source = SnapshotSource::FROM_TIMESTAMP;
+				options.snapshot_timestamp_ms = value.Get<timestamp_ms_t>().millis;
+			}
+		}
+	}
+	return options;
+}
+
+std::string IcebergOptions::ResolvePath(const std::string &table_location, const std::string &path) const {
+	return allow_moved_paths ? GetFullPath(table_location, path) : path;
+}
+
+//===--------------------------------------------------------------------===//
+// Metadata lookups
+//===--------------------------------------------------------------------===//
+const IcebergColumn *FindColumnIn(const std::vector<IcebergColumn> &columns, int32_t field_id) {
+	for (auto &column : columns) {
+		if (column.id == field_id) {
+			return &column;
+		}
+		if (auto child = FindColumnIn(column.children, field_id)) {
+			return child;
+		}
+	}
+	return nullptr;
+}
+
+const IcebergColumn *IcebergSchema::FindColumn(int32_t field_id) const {
+	return FindColumnIn(columns, field_id);
+}
+
+bool IcebergPartitionSpec::IsUnpartitioned() const {
+	for (auto &field : fields) {
+		if (field.transform != "void") {
+			return false;
+		}
+	}
+	return true;
+}
+
+const IcebergSnapshot *IcebergTableMetadata::FindSnapshot(int64_t snapshot_id) const {
+	for (auto &snapshot : snapshots) {
+		if (snapshot.snapshot_id == snapshot_id) {
+			return &snapshot;
+		}
+	}
+	return nullptr;
+}
+
+const IcebergSnapshot *IcebergTableMetadata::GetSnapshotByTimestamp(int64_t timestamp_ms) const {
+	// Point-in-time lookups follow the snapshot log (the history of the main
+	// branch) when there is one
+	if (!snapshot_log.empty()) {
+		for (auto it = snapshot_log.rbegin(); it != snapshot_log.rend(); ++it) {
+			if (it->second <= timestamp_ms) {
+				if (auto snapshot = FindSnapshot(it->first)) {
+					return snapshot;
+				}
+			}
+		}
+		return nullptr;
+	}
+	const IcebergSnapshot *result = nullptr;
+	for (auto &snapshot : snapshots) {
+		if (snapshot.timestamp_ms > timestamp_ms) {
+			continue;
+		}
+		if (!result || snapshot.timestamp_ms >= result->timestamp_ms) {
+			result = &snapshot;
+		}
+	}
+	return result;
+}
+
+const IcebergSchema &IcebergTableMetadata::GetSchema(int32_t schema_id) const {
+	auto entry = schemas.find(schema_id);
+	if (entry == schemas.end()) {
+		throw InvalidConfigurationException("Schema id " + std::to_string(schema_id) +
+		                                    " not found in Iceberg metadata");
+	}
+	return entry->second;
+}
+
+const IcebergPartitionSpec &IcebergTableMetadata::GetPartitionSpec(int32_t spec_id) const {
+	auto entry = partition_specs.find(spec_id);
+	if (entry == partition_specs.end()) {
+		throw InvalidConfigurationException("Partition spec id " + std::to_string(spec_id) +
+		                                    " not found in Iceberg metadata");
+	}
+	return entry->second;
+}
+
+IcebergSnapshotScan IcebergResolvedTable::GetSnapshot(const IcebergOptions &options) const {
+	IcebergSnapshotScan result;
+	switch (options.snapshot_source) {
+	case SnapshotSource::LATEST:
+		if (metadata.current_snapshot_id) {
+			result.snapshot = metadata.FindSnapshot(*metadata.current_snapshot_id);
+			if (!result.snapshot) {
+				throw InvalidConfigurationException("Could not find snapshot with id " +
+				                                    std::to_string(*metadata.current_snapshot_id));
+			}
+		}
+		result.schema_id = metadata.current_schema_id;
+		return result;
+	case SnapshotSource::FROM_ID:
+		result.snapshot = metadata.FindSnapshot(options.snapshot_id);
+		if (!result.snapshot) {
+			throw InvalidConfigurationException("Could not find snapshot with id " +
+			                                    std::to_string(options.snapshot_id));
+		}
+		break;
+	case SnapshotSource::FROM_TIMESTAMP: {
+		auto now =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+		        .count();
+		if (options.snapshot_timestamp_ms > now) {
+			throw InvalidInputException("Can not time travel to '" + FormatTimestampMs(options.snapshot_timestamp_ms) +
+			                            "', it lies in the future (the current timestamp is '" +
+			                            FormatTimestampMs(now) + "')");
+		}
+	}
+		result.snapshot = metadata.GetSnapshotByTimestamp(options.snapshot_timestamp_ms);
+		if (!result.snapshot) {
+			throw InvalidConfigurationException("Could not find snapshot at or before timestamp '" +
+			                                    FormatTimestampMs(options.snapshot_timestamp_ms) + "'");
+		}
+		break;
+	}
+	result.schema_id = result.snapshot->schema_id.value_or(metadata.current_schema_id);
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// JSON parsing
+//===--------------------------------------------------------------------===//
+namespace {
+
+struct JsonDocument {
+	explicit JsonDocument(const std::string &text) {
+		yyjson_read_err error;
+		doc = yyjson_read_opts(const_cast<char *>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr, &error);
+		if (!doc) {
+			throw InvalidInputException(std::string("Could not parse Iceberg metadata JSON: ") + error.msg);
+		}
+	}
+	~JsonDocument() {
+		yyjson_doc_free(doc);
+	}
+	yyjson_val *Root() const {
+		return yyjson_doc_get_root(doc);
+	}
+	yyjson_doc *doc;
+};
+
+yyjson_val *Get(yyjson_val *obj, const char *key) {
+	if (!obj || !yyjson_is_obj(obj)) {
+		return nullptr;
+	}
+	auto val = yyjson_obj_get(obj, key);
+	return val && !yyjson_is_null(val) ? val : nullptr;
+}
+
+std::optional<int64_t> GetOptInt(yyjson_val *obj, const char *key) {
+	auto val = Get(obj, key);
+	if (!val) {
+		return std::nullopt;
+	}
+	if (yyjson_is_int(val)) {
+		return yyjson_get_sint(val);
+	}
+	if (yyjson_is_str(val)) {
+		return std::stoll(yyjson_get_str(val));
+	}
+	throw InvalidConfigurationException(std::string("Iceberg metadata field '") + key + "' is not an integer");
+}
+
+int64_t GetRequiredInt(yyjson_val *obj, const char *key, const char *object_name) {
+	auto value = GetOptInt(obj, key);
+	if (!value) {
+		throw InvalidConfigurationException(std::string(object_name) + " required property '" + key + "' is missing");
+	}
+	return *value;
+}
+
+std::optional<std::string> GetOptString(yyjson_val *obj, const char *key) {
+	auto val = Get(obj, key);
+	if (!val) {
+		return std::nullopt;
+	}
+	if (!yyjson_is_str(val)) {
+		throw InvalidConfigurationException(std::string("Iceberg metadata field '") + key + "' is not a string");
+	}
+	return std::string(yyjson_get_str(val), yyjson_get_len(val));
+}
+
+std::string GetRequiredString(yyjson_val *obj, const char *key, const char *object_name) {
+	auto value = GetOptString(obj, key);
+	if (!value) {
+		throw InvalidConfigurationException(std::string(object_name) + " required property '" + key + "' is missing");
+	}
+	return *value;
+}
+
+bool GetBool(yyjson_val *obj, const char *key, bool default_value) {
+	auto val = Get(obj, key);
+	return val && yyjson_is_bool(val) ? yyjson_get_bool(val) : default_value;
+}
+
+std::string QuoteName(const std::string &name) {
+	return SQLIdentifier(name);
+}
+
+//! The initial default of a field, from its JSON single-value serialization
+std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
+	if (yyjson_is_bool(value)) {
+		return yyjson_get_bool(value) ? "true" : "false";
+	}
+	if (yyjson_is_int(value)) {
+		return std::to_string(yyjson_get_sint(value));
+	}
+	if (yyjson_is_real(value)) {
+		char buffer[64];
+		snprintf(buffer, sizeof(buffer), "%.17g", yyjson_get_real(value));
+		return buffer;
+	}
+	if (yyjson_is_str(value)) {
+		std::string text(yyjson_get_str(value), yyjson_get_len(value));
+		if (iceberg_type == "binary" || StartsWith(iceberg_type, "fixed")) {
+			// Binary values are serialized as hexadecimal; the BLOB cast reads \x
+			// escapes
+			std::string escaped;
+			for (size_t i = 0; i + 1 < text.size(); i += 2) {
+				escaped += "\\x" + text.substr(i, 2);
+			}
+			return escaped;
+		}
+		return text;
+	}
+	if (yyjson_is_obj(value) && yyjson_obj_size(value) == 0) {
+		// An empty struct: its fields take their own defaults
+		return std::string();
+	}
+	throw NotImplementedException("Iceberg initial-default of type '" + iceberg_type + "' is not supported");
+}
+
+IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, bool required,
+                         yyjson_val *initial_default);
+
+IcebergColumn ParseStructField(yyjson_val *field) {
+	auto id = static_cast<int32_t>(GetRequiredInt(field, "id", "StructField"));
+	auto name = GetRequiredString(field, "name", "StructField");
+	auto type = Get(field, "type");
+	if (!type) {
+		throw InvalidConfigurationException("StructField required property 'type' is missing");
+	}
+	return ParseField(type, id, name, GetBool(field, "required", false), Get(field, "initial-default"));
+}
+
+IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, bool required,
+                         yyjson_val *initial_default) {
+	IcebergColumn column;
+	column.id = id;
+	column.name = name;
+	column.required = required;
+	if (yyjson_is_str(type)) {
+		column.type = std::string(yyjson_get_str(type), yyjson_get_len(type));
+		column.duckdb_type = IcebergPrimitiveToDuckDB(column.type);
+	} else if (yyjson_is_obj(type)) {
+		column.type = GetRequiredString(type, "type", "Type");
+		if (column.type == "struct") {
+			std::string children;
+			auto fields = Get(type, "fields");
+			size_t idx, max;
+			yyjson_val *child;
+			yyjson_arr_foreach(fields, idx, max, child) {
+				column.children.push_back(ParseStructField(child));
+				auto &parsed = column.children.back();
+				children += (children.empty() ? "" : ", ") + QuoteName(parsed.name) + " " + parsed.duckdb_type;
+			}
+			column.duckdb_type = "STRUCT(" + children + ")";
+		} else if (column.type == "list") {
+			auto element_id = static_cast<int32_t>(GetRequiredInt(type, "element-id", "ListType"));
+			column.children.push_back(ParseField(Get(type, "element"), element_id, "element",
+			                                     GetBool(type, "element-required", false), nullptr));
+			column.duckdb_type = column.children[0].duckdb_type + "[]";
+		} else if (column.type == "map") {
+			auto key_id = static_cast<int32_t>(GetRequiredInt(type, "key-id", "MapType"));
+			auto value_id = static_cast<int32_t>(GetRequiredInt(type, "value-id", "MapType"));
+			column.children.push_back(ParseField(Get(type, "key"), key_id, "key", true, nullptr));
+			column.children.push_back(
+			    ParseField(Get(type, "value"), value_id, "value", GetBool(type, "value-required", false), nullptr));
+			column.duckdb_type = "MAP(" + column.children[0].duckdb_type + ", " + column.children[1].duckdb_type + ")";
+		} else {
+			throw InvalidConfigurationException("Encountered an invalid type in JSON schema: " + column.type);
+		}
+	} else {
+		throw InvalidConfigurationException("Encountered an invalid type in JSON schema");
+	}
+	if (initial_default) {
+		auto literal = DefaultLiteral(initial_default, column.type);
+		if (!literal.empty()) {
+			column.initial_default = literal;
+		}
+	}
+	return column;
+}
+
+IcebergSchema ParseSchema(yyjson_val *schema) {
+	IcebergSchema result;
+	result.schema_id = static_cast<int32_t>(GetOptInt(schema, "schema-id").value_or(0));
+	auto fields = Get(schema, "fields");
+	size_t idx, max;
+	yyjson_val *field;
+	yyjson_arr_foreach(fields, idx, max, field) {
+		result.columns.push_back(ParseStructField(field));
+	}
+	// Column names only differing in case are duplicates to DuckDB: the later
+	// ones get a suffix
+	std::set<std::string> names;
+	for (auto &column : result.columns) {
+		auto name = column.name;
+		for (idx_t suffix = 1; names.count(Lower(name)); suffix++) {
+			name = column.name + "_" + std::to_string(suffix);
+		}
+		names.insert(Lower(name));
+		column.name = name;
+	}
+	return result;
+}
+
+IcebergPartitionSpec ParsePartitionSpec(yyjson_val *fields, int32_t spec_id) {
+	IcebergPartitionSpec spec;
+	spec.spec_id = spec_id;
+	size_t idx, max;
+	yyjson_val *field;
+	idx_t missing_field_ids = 0;
+	yyjson_arr_foreach(fields, idx, max, field) {
+		if (!GetOptInt(field, "field-id")) {
+			missing_field_ids++;
+		}
+	}
+	// v1 partition field ids are optional and default to 1000 + position in the
+	// spec
+	if (missing_field_ids > 0 && missing_field_ids != yyjson_arr_size(fields)) {
+		throw InvalidConfigurationException("Cannot parse partition spec " + std::to_string(spec_id) +
+		                                    " with missing field IDs: " + std::to_string(missing_field_ids) +
+		                                    " missing of " + std::to_string(yyjson_arr_size(fields)) + " fields");
+	}
+	yyjson_arr_foreach(fields, idx, max, field) {
+		IcebergPartitionField partition_field;
+		partition_field.source_id = static_cast<int32_t>(GetRequiredInt(field, "source-id", "PartitionField"));
+		partition_field.field_id =
+		    static_cast<int32_t>(GetOptInt(field, "field-id").value_or(1000 + static_cast<int64_t>(idx)));
+		partition_field.name = GetRequiredString(field, "name", "PartitionField");
+		partition_field.transform = GetRequiredString(field, "transform", "PartitionField");
+		spec.fields.push_back(std::move(partition_field));
+	}
+	return spec;
+}
+
+IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version, int32_t current_schema_id) {
+	IcebergSnapshot snapshot;
+	snapshot.snapshot_id = GetRequiredInt(json, "snapshot-id", "Snapshot");
+	snapshot.parent_snapshot_id = GetOptInt(json, "parent-snapshot-id");
+	if (format_version == 1) {
+		// The spec: a snapshot's sequence-number defaults to 0
+		snapshot.sequence_number = GetOptInt(json, "sequence-number").value_or(0);
+	} else {
+		snapshot.sequence_number = GetOptInt(json, "sequence-number");
+	}
+	snapshot.timestamp_ms = GetRequiredInt(json, "timestamp-ms", "Snapshot");
+	if (auto manifest_list = GetOptString(json, "manifest-list")) {
+		snapshot.manifest_list = *manifest_list;
+	} else if (auto manifests = Get(json, "manifests")) {
+		size_t idx, max;
+		yyjson_val *manifest;
+		yyjson_arr_foreach(manifests, idx, max, manifest) {
+			snapshot.manifests.emplace_back(yyjson_get_str(manifest), yyjson_get_len(manifest));
+		}
+	} else {
+		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
+	}
+	auto schema_id = GetOptInt(json, "schema-id");
+	snapshot.schema_id = static_cast<int32_t>(schema_id.value_or(current_schema_id));
+	if (auto summary = Get(json, "summary")) {
+		size_t idx, max;
+		yyjson_val *key, *value;
+		yyjson_obj_foreach(summary, idx, max, key, value) {
+			std::string name(yyjson_get_str(key), yyjson_get_len(key));
+			std::string text =
+			    yyjson_is_str(value) ? std::string(yyjson_get_str(value), yyjson_get_len(value)) : std::string();
+			if (name == "operation") {
+				snapshot.operation = text;
+			} else {
+				snapshot.summary.emplace_back(name, text);
+			}
+		}
+	}
+	if (snapshot.operation.empty()) {
+		throw InvalidConfigurationException("Snapshot summary required property 'operation' is missing");
+	}
+	return snapshot;
+}
+
+} // namespace
+
+std::string IcebergPrimitiveToDuckDB(const std::string &type) {
+	static const std::pair<const char *, const char *> TYPES[] = {{"boolean", "BOOLEAN"},
+	                                                              {"int", "INTEGER"},
+	                                                              {"long", "BIGINT"},
+	                                                              {"float", "FLOAT"},
+	                                                              {"double", "DOUBLE"},
+	                                                              {"date", "DATE"},
+	                                                              {"time", "TIME"},
+	                                                              {"timestamp", "TIMESTAMP"},
+	                                                              {"timestamptz", "TIMESTAMPTZ"},
+	                                                              {"timestamp_ns", "TIMESTAMP_NS"},
+	                                                              {"timestamptz_ns", "TIMESTAMPTZ_NS"},
+	                                                              {"string", "VARCHAR"},
+	                                                              {"uuid", "UUID"},
+	                                                              {"binary", "BLOB"},
+	                                                              {"variant", "VARIANT"},
+	                                                              {"unknown", "\"NULL\""}};
+	for (auto &entry : TYPES) {
+		if (type == entry.first) {
+			return entry.second;
+		}
+	}
+	if (StartsWith(type, "fixed")) {
+		// Without parameterized extension types, a fixed-length binary is read as a
+		// BLOB
+		return "BLOB";
+	}
+	if (StartsWith(type, "decimal")) {
+		auto start = type.find('(');
+		auto end = type.rfind(')');
+		if (start == std::string::npos || end == std::string::npos) {
+			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+		}
+		return "DECIMAL(" + type.substr(start + 1, end - start - 1) + ")";
+	}
+	if (StartsWith(type, "geometry")) {
+		return "GEOMETRY";
+	}
+	if (StartsWith(type, "geography")) {
+		throw NotImplementedException("Geography support");
+	}
+	throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+}
+
+IcebergTableMetadata ParseTableMetadata(const std::string &json) {
+	JsonDocument doc(json);
+	auto root = doc.Root();
+	if (!yyjson_is_obj(root)) {
+		throw InvalidConfigurationException("Iceberg metadata is not a JSON object");
+	}
+	IcebergTableMetadata metadata;
+	metadata.format_version = static_cast<int32_t>(GetRequiredInt(root, "format-version", "TableMetadata"));
+	if (metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
+		throw NotImplementedException("Iceberg format-version " + std::to_string(metadata.format_version) +
+		                              " is not supported, the highest supported version is " +
+		                              std::to_string(MAX_ICEBERG_FORMAT_VERSION));
+	}
+	if (auto properties = Get(root, "properties")) {
+		size_t idx, max;
+		yyjson_val *key, *value;
+		yyjson_obj_foreach(properties, idx, max, key, value) {
+			metadata.properties[std::string(yyjson_get_str(key), yyjson_get_len(key))] =
+			    yyjson_is_str(value) ? std::string(yyjson_get_str(value), yyjson_get_len(value)) : std::string();
+		}
+	}
+	if (metadata.properties.count("encryption.key-id")) {
+		throw NotImplementedException("Iceberg table encryption is not supported (encryption.key-id is set)");
+	}
+	auto encryption_keys = Get(root, "encryption-keys");
+	if (encryption_keys && yyjson_arr_size(encryption_keys) > 0) {
+		throw NotImplementedException("Iceberg table encryption is not supported "
+		                              "(encryption-keys is not empty)");
+	}
+	metadata.table_uuid = GetOptString(root, "table-uuid").value_or("");
+	metadata.location = GetOptString(root, "location").value_or("");
+	metadata.last_sequence_number = GetOptInt(root, "last-sequence-number").value_or(0);
+
+	auto current_schema_id = GetOptInt(root, "current-schema-id");
+	if (auto schemas = Get(root, "schemas")) {
+		size_t idx, max;
+		yyjson_val *schema;
+		yyjson_arr_foreach(schemas, idx, max, schema) {
+			auto parsed = ParseSchema(schema);
+			metadata.schemas[parsed.schema_id] = std::move(parsed);
+		}
+	} else if (auto schema = Get(root, "schema")) {
+		auto parsed = ParseSchema(schema);
+		if (!current_schema_id) {
+			current_schema_id = parsed.schema_id;
+		}
+		metadata.schemas[parsed.schema_id] = std::move(parsed);
+	}
+	if (!current_schema_id) {
+		throw InvalidConfigurationException("'current_schema_id' field is missing from the metadata.json file");
+	}
+	metadata.current_schema_id = static_cast<int32_t>(*current_schema_id);
+
+	if (auto specs = Get(root, "partition-specs")) {
+		size_t idx, max;
+		yyjson_val *spec;
+		yyjson_arr_foreach(specs, idx, max, spec) {
+			auto spec_id = static_cast<int32_t>(GetOptInt(spec, "spec-id").value_or(0));
+			metadata.partition_specs[spec_id] = ParsePartitionSpec(Get(spec, "fields"), spec_id);
+		}
+	} else if (auto spec = Get(root, "partition-spec")) {
+		metadata.partition_specs[0] = ParsePartitionSpec(spec, 0);
+	}
+	if (auto default_spec_id = GetOptInt(root, "default-spec-id")) {
+		metadata.default_spec_id = static_cast<int32_t>(*default_spec_id);
+	} else if (metadata.format_version == 1 && !metadata.partition_specs.empty()) {
+		metadata.default_spec_id = 0;
+	} else {
+		throw InvalidConfigurationException("'default-spec-id' field is missing from the metadata.json file");
+	}
+	if (metadata.partition_specs.empty()) {
+		metadata.partition_specs[metadata.default_spec_id] = IcebergPartitionSpec();
+		metadata.partition_specs[metadata.default_spec_id].spec_id = metadata.default_spec_id;
+	}
+
+	auto current_snapshot_id = GetOptInt(root, "current-snapshot-id");
+	if (current_snapshot_id && *current_snapshot_id != -1) {
+		metadata.current_snapshot_id = *current_snapshot_id;
+	}
+	if (auto snapshots = Get(root, "snapshots")) {
+		size_t idx, max;
+		yyjson_val *snapshot;
+		yyjson_arr_foreach(snapshots, idx, max, snapshot) {
+			metadata.snapshots.push_back(ParseSnapshot(snapshot, metadata.format_version, metadata.current_schema_id));
+		}
+	}
+	if (auto log = Get(root, "snapshot-log")) {
+		size_t idx, max;
+		yyjson_val *entry;
+		yyjson_arr_foreach(log, idx, max, entry) {
+			metadata.snapshot_log.emplace_back(GetRequiredInt(entry, "snapshot-id", "SnapshotLog"),
+			                                   GetRequiredInt(entry, "timestamp-ms", "SnapshotLog"));
+		}
+		std::stable_sort(metadata.snapshot_log.begin(), metadata.snapshot_log.end(),
+		                 [](const std::pair<int64_t, int64_t> &a, const std::pair<int64_t, int64_t> &b) {
+			                 return a.second < b.second;
+		                 });
+	}
+	return metadata;
+}
+
+//===--------------------------------------------------------------------===//
+// Locating the metadata file
+//===--------------------------------------------------------------------===//
+namespace {
+
+std::string GenerateMetadataUrl(Context &context, const std::string &meta_path, const std::string &table_version,
+                                const IcebergOptions &options) {
+	std::string compression_suffix = options.metadata_compression_codec == "gzip" ? ".gz" : "";
+	auto fs = context.GetFileSystem();
+	std::vector<std::string> tried;
+	for (auto &format : Split(options.version_name_format, ',')) {
+		auto url = JoinPath(meta_path, FormatPattern(format, {table_version, compression_suffix}));
+		tried.push_back(url);
+		if (fs.Exists(url)) {
+			return url;
+		}
+	}
+	std::string error = "Iceberg metadata file not found for table version '" + table_version + "' using '" +
+	                    options.metadata_compression_codec + "' compression and format(s): '" +
+	                    options.version_name_format + "', tried paths:\n";
+	for (idx_t i = 0; i < tried.size(); i++) {
+		error += (i == 0 ? "" : "\n") + tried[i];
+	}
+	throw InvalidConfigurationException(error);
+}
+
+std::string ReadVersionHint(Context &context, const std::string &meta_path, const std::string &file) {
+	return ReadFile(context, JoinPath(meta_path, file));
+}
+
+bool VersionGuessingEnabled(Context &context) {
+	auto option = context.GetConfig().TryGetOption(VERSION_GUESSING_CONFIG_VARIABLE);
+	return option && !option->value.IsNull() && option->value.Get<bool>();
+}
+
+std::string GuessTableVersion(Context &context, const std::string &meta_path, const IcebergOptions &options) {
+	std::string compression_suffix = options.metadata_compression_codec == "gzip" ? ".gz" : "";
+	auto fs = context.GetFileSystem();
+	for (auto &format : Split(options.version_name_format, ',')) {
+		auto pattern = FormatPattern(format, {"*", compression_suffix});
+		auto found = fs.Glob(JoinPath(meta_path, pattern));
+		if (!found.empty()) {
+			std::sort(found.begin(), found.end());
+			return found.back();
+		}
+	}
+	throw InvalidConfigurationException("Could not guess Iceberg table version using '" +
+	                                    options.metadata_compression_codec + "' compression and format(s): '" +
+	                                    options.version_name_format + "'");
+}
+
+} // namespace
+
+std::string GetMetadataPath(Context &context, const std::string &path, const IcebergOptions &options) {
+	if (EndsWith(path, ".json")) {
+		return path;
+	}
+	auto meta_path = JoinPath(path, "metadata");
+	auto &table_version = options.table_version;
+	if (EndsWith(table_version, ".text") || EndsWith(table_version, ".txt")) {
+		return GenerateMetadataUrl(context, meta_path, ReadVersionHint(context, meta_path, table_version), options);
+	}
+	if (table_version != UNKNOWN_TABLE_VERSION) {
+		return GenerateMetadataUrl(context, meta_path, table_version, options);
+	}
+	if (context.GetFileSystem().Exists(JoinPath(meta_path, DEFAULT_VERSION_HINT_FILE))) {
+		return GenerateMetadataUrl(context, meta_path, ReadVersionHint(context, meta_path, DEFAULT_VERSION_HINT_FILE),
+		                           options);
+	}
+	if (!options.version_explicitly_set && !VersionGuessingEnabled(context)) {
+		throw InvalidConfigurationException("Failed to read iceberg table. No version was provided and no "
+		                                    "version-hint could be found, globbing the "
+		                                    "filesystem to locate the latest version is disabled by default as "
+		                                    "this is considered unsafe and could "
+		                                    "result in reading uncommitted data. To enable this use 'SET " +
+		                                    std::string(VERSION_GUESSING_CONFIG_VARIABLE) + " = true;'");
+	}
+	return GuessTableVersion(context, meta_path, options);
+}
+
+IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options) {
+	IcebergResolvedTable result;
+	result.table_location = path;
+	auto metadata_path = GetMetadataPath(context, path, options);
+	std::string json;
+	if (options.metadata_compression_codec == "gzip" || EndsWith(metadata_path, "gz.metadata.json")) {
+		json = ReadGzipFile(context, metadata_path);
+	} else {
+		json = ReadFile(context, metadata_path);
+	}
+	result.metadata = ParseTableMetadata(json);
+	return result;
+}
+
+} // namespace iceberg_v2

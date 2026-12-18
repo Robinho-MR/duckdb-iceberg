@@ -1,0 +1,113 @@
+#include "iceberg_v2.hpp"
+
+namespace iceberg_v2 {
+
+namespace {
+
+void LoadRequiredExtension(Context &context, const std::string &name) {
+	try {
+		context.AutoloadExtension(name);
+	} catch (std::exception &ex) {
+		throw MissingExtensionException("The iceberg extension requires the " + name +
+		                                " extension, but it could not be loaded. Try running \"INSTALL " + name +
+		                                "; LOAD " + name + ";\" first.\nCause: " + ex.what());
+	}
+}
+
+void CheckClockSkew(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	if (value.IsNull() || value.Get<int64_t>() < 0) {
+		throw InvalidConfigurationException(std::string("'") + METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE +
+		                                    "' must be a non-negative number of milliseconds");
+	}
+}
+
+void RegisterOption(Extension &extension, Factory &factory, const std::string &name, const std::string &type,
+                    const Value &default_value, const std::string &description, bool global_only = false,
+                    CustomOption::UpdateCallback update = nullptr) {
+	auto option = CustomOption::Create(factory);
+	option.SetName(name).SetType(factory.ParseType(type)).SetDefaultValue(default_value).SetDescription(description);
+	if (global_only) {
+		option.SetDefaultScope(SettingScope::GLOBAL).SetSupportsScope(SettingScope::SESSION, false);
+	}
+	if (update) {
+		option.SetUpdateCallback(update);
+	}
+	extension.Register(option);
+}
+
+void RegisterOptions(Extension &extension, Factory &factory) {
+	auto boolean = [&](bool value) {
+		return Value::Create(factory, value);
+	};
+	RegisterOption(extension, factory, VERSION_GUESSING_CONFIG_VARIABLE, "BOOLEAN", boolean(false),
+	               "Enable globbing the filesystem (if possible) to find the "
+	               "latest version metadata. This could result "
+	               "in reading an uncommitted version.");
+	RegisterOption(extension, factory, SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE, "BOOLEAN", boolean(false),
+	               "Skip structural Puffin verification for deletion-vector "
+	               "files. This unsafe compatibility option "
+	               "permits reading invalid bare-blob files written by DuckDB "
+	               "Iceberg 1.5.3.",
+	               true);
+	RegisterOption(extension, factory, "iceberg_test_force_token_expiry", "BOOLEAN", boolean(false),
+	               "DEBUG SETTING: force OAuth2 token expiry for testing automatic refresh");
+	RegisterOption(extension, factory, "iceberg_default_format_version", "UBIGINT",
+	               Value::Create(factory, static_cast<uint64_t>(2)),
+	               "The Iceberg format version used when creating a new table "
+	               "without an explicit 'format-version' "
+	               "property. Valid values are 2 and 3.");
+	RegisterOption(extension, factory, "iceberg_use_metadata_log", "BOOLEAN", boolean(true),
+	               "Use metadata-log to select table metadata as of the "
+	               "transaction start for snapshot isolation. "
+	               "Disable to accept the latest table metadata resolved by the "
+	               "transaction instead",
+	               true);
+	RegisterOption(extension, factory, METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE, "BIGINT",
+	               Value::Create(factory, static_cast<int64_t>(0)),
+	               "Clock-skew allowance in milliseconds when "
+	               "iceberg_use_metadata_log is enabled. Table metadata up "
+	               "to this far after transaction start is considered visible. "
+	               "Set to 0 for strict timestamp "
+	               "comparisons.",
+	               true, CheckClockSkew);
+	RegisterOption(extension, factory, "iceberg_use_server_side_scan_planning", "BOOLEAN", boolean(false),
+	               "Whether or not to use server-side scanning planning (if available)", true);
+	RegisterOption(extension, factory, "iceberg_logging_post_body_truncate_limit", "UBIGINT",
+	               Value::Create(factory, static_cast<uint64_t>(10000)),
+	               "Maximum number of characters of a REST catalog POST body to "
+	               "include in Iceberg log messages. "
+	               "Bodies longer than this are truncated with a trailing '... "
+	               "(truncated)' marker. Set to 0 to omit "
+	               "the body.");
+	RegisterOption(extension, factory, "iceberg_equality_delete_fast_filter", "BOOLEAN", boolean(true),
+	               "Apply byte-comparable equality deletes through a shared "
+	               "columnar flat hash filter instead of a "
+	               "bound expression per delete row. Unsupported types retain "
+	               "the upstream expression path.",
+	               true);
+}
+
+} // namespace
+
+} // namespace iceberg_v2
+
+using namespace duckdb::cxx;
+
+DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
+	// The scans read parquet files and avro manifests through the readers of
+	// these extensions
+	iceberg_v2::LoadRequiredExtension(context, "parquet");
+	iceberg_v2::LoadRequiredExtension(context, "avro");
+	// gzip-compressed metadata is read through read_json_objects
+	iceberg_v2::LoadRequiredExtension(context, "json");
+	auto &factory = context.GetFactory();
+	iceberg_v2::RegisterOptions(extension, factory);
+	auto log_type = LogType::Create(factory);
+	log_type.SetName("Iceberg").SetLevel(LogLevel::LOG_DEBUG);
+	extension.Register(log_type);
+	iceberg_v2::RegisterScanFunctions(extension, factory);
+	iceberg_v2::RegisterMetadataFunctions(extension, factory);
+	iceberg_v2::RegisterTransformFunctions(extension, factory);
+	iceberg_v2::RegisterCatalog(extension, factory);
+}

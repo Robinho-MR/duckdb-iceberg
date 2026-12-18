@@ -1,0 +1,214 @@
+#include "iceberg_v2.hpp"
+
+namespace iceberg_v2 {
+
+std::string ManifestContentToString(ManifestContent content) {
+	return content == ManifestContent::DATA ? "DATA" : "DELETE";
+}
+
+std::string EntryStatusToString(EntryStatus status) {
+	switch (status) {
+	case EntryStatus::EXISTING:
+		return "EXISTING";
+	case EntryStatus::ADDED:
+		return "ADDED";
+	default:
+		return "DELETED";
+	}
+}
+
+std::string FileContentToString(FileContent content) {
+	switch (content) {
+	case FileContent::DATA:
+		return "DATA";
+	case FileContent::POSITION_DELETES:
+		return "POSITION_DELETES";
+	default:
+		return "EQUALITY_DELETES";
+	}
+}
+
+namespace {
+
+//! The rows of a query, with its column names
+struct NamedRows {
+	std::vector<std::string> names;
+	std::vector<std::vector<Value>> rows;
+
+	std::optional<idx_t> Find(const std::string &name) const {
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (names[i] == name) {
+				return i;
+			}
+		}
+		return std::nullopt;
+	}
+};
+
+NamedRows ReadAvro(Context &context, const std::string &path) {
+	auto connection = context.ConnectInTransaction();
+	auto result = connection.Execute("SELECT * FROM read_avro(" + SQLString(path) + ")");
+	NamedRows rows;
+	auto schema = result.GetSchema();
+	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+		rows.names.emplace_back(schema.GetFieldName(i));
+	}
+	rows.rows = FetchAll(std::move(result));
+	return rows;
+}
+
+std::optional<int64_t> OptInt(const Value &value) {
+	if (value.IsNull()) {
+		return std::nullopt;
+	}
+	return GetInt(value);
+}
+
+std::optional<int64_t> OptInt(const std::optional<Value> &value) {
+	if (!value) {
+		return std::nullopt;
+	}
+	return OptInt(*value);
+}
+
+std::string OptText(const std::optional<Value> &value) {
+	return value ? GetText(*value) : std::string();
+}
+
+std::optional<int64_t> RowInt(const NamedRows &rows, idx_t row, const std::string &name) {
+	auto column = rows.Find(name);
+	if (!column) {
+		return std::nullopt;
+	}
+	return OptInt(rows.rows[row][*column]);
+}
+
+std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergResolvedTable &table,
+                                              const IcebergSnapshot &snapshot, const IcebergOptions &options) {
+	auto &metadata = table.metadata;
+	std::vector<IcebergManifest> result;
+	if (!snapshot.manifests.empty()) {
+		// A v1 snapshot that lists its manifests itself
+		for (auto &path : snapshot.manifests) {
+			IcebergManifest manifest;
+			manifest.manifest_path = path;
+			manifest.partition_spec_id = metadata.default_spec_id;
+			manifest.added_snapshot_id = snapshot.snapshot_id;
+			result.push_back(std::move(manifest));
+		}
+		return result;
+	}
+	if (snapshot.manifest_list.empty()) {
+		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
+	}
+	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list));
+	auto path_column = rows.Find("manifest_path");
+	if (!path_column) {
+		throw InvalidConfigurationException("Manifest list " + snapshot.manifest_list + " has no 'manifest_path'");
+	}
+	for (idx_t r = 0; r < rows.rows.size(); r++) {
+		IcebergManifest manifest;
+		manifest.manifest_path = GetText(rows.rows[r][*path_column]);
+		manifest.manifest_length = RowInt(rows, r, "manifest_length").value_or(0);
+		manifest.partition_spec_id = static_cast<int32_t>(RowInt(rows, r, "partition_spec_id").value_or(0));
+		manifest.content =
+		    RowInt(rows, r, "content").value_or(0) == 1 ? ManifestContent::DELETES : ManifestContent::DATA;
+		// A v1 manifest list, which a table upgraded to v2 or v3 may still
+		// reference, has no sequence numbers
+		if (rows.Find("sequence_number")) {
+			auto sequence_number = RowInt(rows, r, "sequence_number");
+			if (!sequence_number) {
+				throw InvalidConfigurationException("Manifest file required property 'sequence_number' is missing");
+			}
+			manifest.sequence_number = *sequence_number;
+			manifest.min_sequence_number = RowInt(rows, r, "min_sequence_number").value_or(*sequence_number);
+		}
+		manifest.added_snapshot_id = RowInt(rows, r, "added_snapshot_id").value_or(snapshot.snapshot_id);
+		result.push_back(std::move(manifest));
+	}
+	return result;
+}
+
+FileContent ParseFileContent(int64_t content) {
+	switch (content) {
+	case 0:
+		return FileContent::DATA;
+	case 1:
+		return FileContent::POSITION_DELETES;
+	case 2:
+		return FileContent::EQUALITY_DELETES;
+	default:
+		throw InvalidConfigurationException("Unexpected manifest entry content type: " + std::to_string(content));
+	}
+}
+
+std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
+                                               const IcebergManifest &manifest, const IcebergOptions &options) {
+	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, manifest.manifest_path));
+	auto data_file_column = rows.Find("data_file");
+	if (!data_file_column) {
+		throw InvalidConfigurationException("Manifest " + manifest.manifest_path + " has no 'data_file'");
+	}
+	auto format_version = table.metadata.format_version;
+	std::vector<IcebergManifestEntry> result;
+	for (idx_t r = 0; r < rows.rows.size(); r++) {
+		IcebergManifestEntry entry;
+		auto status = RowInt(rows, r, "status").value_or(1);
+		entry.status = status == 0 ? EntryStatus::EXISTING : status == 2 ? EntryStatus::DELETED : EntryStatus::ADDED;
+		if (format_version >= 2) {
+			// Null sequence numbers are inherited from the manifest
+			entry.sequence_number = RowInt(rows, r, "sequence_number").value_or(manifest.sequence_number);
+			entry.file_sequence_number = RowInt(rows, r, "file_sequence_number").value_or(manifest.sequence_number);
+		}
+		auto &data_file = rows.rows[r][*data_file_column];
+		auto &file = entry.data_file;
+		file.content = ParseFileContent(OptInt(StructGet(data_file, "content")).value_or(0));
+		file.file_path = OptText(StructGet(data_file, "file_path"));
+		file.file_format = OptText(StructGet(data_file, "file_format"));
+		auto partition = StructGet(data_file, "partition");
+		if (partition && !partition->IsNull() && partition->GetLogicalType().GetTypeId() == LogicalTypeId::STRUCT) {
+			auto type = partition->GetLogicalType();
+			for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+				auto value = partition->GetChild(i);
+				file.partition.emplace_back(type.GetStructChildName(i),
+				                            value.IsNull() ? std::nullopt : std::optional<std::string>(value.ToText()));
+			}
+		}
+		file.record_count = OptInt(StructGet(data_file, "record_count")).value_or(0);
+		file.file_size_in_bytes = OptInt(StructGet(data_file, "file_size_in_bytes")).value_or(0);
+		auto equality_ids = StructGet(data_file, "equality_ids");
+		if (equality_ids && !equality_ids->IsNull()) {
+			for (idx_t i = 0; i < equality_ids->GetChildCount(); i++) {
+				file.equality_ids.push_back(static_cast<int32_t>(GetInt(equality_ids->GetChild(i))));
+			}
+		}
+		auto referenced = StructGet(data_file, "referenced_data_file");
+		if (referenced && !referenced->IsNull()) {
+			file.referenced_data_file = referenced->ToText();
+		}
+		file.content_offset = OptInt(StructGet(data_file, "content_offset"));
+		file.content_size_in_bytes = OptInt(StructGet(data_file, "content_size_in_bytes"));
+		result.push_back(std::move(entry));
+	}
+	return result;
+}
+
+} // namespace
+
+std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
+                                                              const IcebergSnapshot &snapshot,
+                                                              const IcebergOptions &options) {
+	if (!snapshot.sequence_number) {
+		throw InvalidConfigurationException("snapshot.sequence_number is not set");
+	}
+	std::vector<IcebergManifestWithEntries> result;
+	for (auto &manifest : ReadManifestList(context, table, snapshot, options)) {
+		IcebergManifestWithEntries entry;
+		entry.entries = ReadManifest(context, table, manifest, options);
+		entry.manifest = std::move(manifest);
+		result.push_back(std::move(entry));
+	}
+	return result;
+}
+
+} // namespace iceberg_v2
