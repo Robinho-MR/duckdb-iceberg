@@ -34,6 +34,7 @@ set(ICEBERG_EXTENSION_FILES
     src/v2/iceberg_v2_scan.cpp
     src/v2/iceberg_v2_transform.cpp
     src/v2/iceberg_v2_util.cpp
+    src/v2/iceberg_v2_sigv4.cpp
     src/v2/iceberg_v2_write.cpp)
 
 build_static_extension_capi_unstable(iceberg "" ${ICEBERG_EXTENSION_FILES})

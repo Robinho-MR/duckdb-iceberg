@@ -7,8 +7,6 @@ require-env SIGV4_MOCK_SERVER_AVAILABLE
 
 include test/sql/init_requires
 
-require aws
-
 set ignore_error_messages
 
 statement ok

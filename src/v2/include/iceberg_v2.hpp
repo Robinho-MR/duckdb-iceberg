@@ -35,6 +35,28 @@ constexpr const char *DEFAULT_TABLE_VERSION_FORMAT = "v%s%s.metadata.json,%s%s.m
 constexpr const char *DEFAULT_VERSION_HINT_FILE = "version-hint.text";
 
 //===--------------------------------------------------------------------===//
+// SigV4
+//===--------------------------------------------------------------------===//
+struct AwsCredentials {
+	std::string key_id;
+	std::string secret;
+	std::string session_token;
+};
+std::string Sha256Hex(const std::string &data);
+std::string HmacSha256(const std::string &key, const std::string &data);
+//! The current time as `YYYYMMDDTHHMMSSZ`
+std::string AmzDate();
+//! Adds the `Authorization`, `X-Amz-Date` (and `X-Amz-Security-Token`) headers of a SigV4 signature to the request
+void SignRequest(HttpRequest &request, const AwsCredentials &credentials, const std::string &region,
+                 const std::string &service, const std::string &amz_date);
+//! The AWS region or service in the host of a URL, e.g.
+//! `glue.us-east-1.amazonaws.com`
+std::string GetAwsRegion(const std::string &url);
+std::string GetAwsService(const std::string &url);
+//! Decodes %XX escapes
+std::string UrlDecode(const std::string &text);
+
+//===--------------------------------------------------------------------===//
 // Utilities
 //===--------------------------------------------------------------------===//
 std::string SQLString(const std::string &text);

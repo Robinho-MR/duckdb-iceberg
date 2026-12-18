@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <regex>
 #include <set>
 #include <thread>
 
@@ -248,6 +249,132 @@ std::string UrlEncode(const std::string &text) {
 	return result;
 }
 
+//! Signs catalog requests with the credentials of an S3 or AWS secret, refreshing the secret every 15 minutes
+struct SigV4Signer {
+	static constexpr int64_t REFRESH_INTERVAL_SECONDS = 15 * 60;
+
+	//! The secret; empty to look one up as the S3 reads do
+	std::string secret_name;
+	//! Empty to parse them from the host of the request
+	std::string region;
+	std::string service;
+
+	std::mutex refresh_lock;
+	std::chrono::steady_clock::time_point last_refresh = std::chrono::steady_clock::now();
+};
+
+//! The storage secret of a catalog: by name, `__default_s3`/`__default_aws`, or the best match for `s3://`/`aws://`
+Secret GetStorageSecret(Context &context, const std::string &secret_name) {
+	if (!secret_name.empty()) {
+		auto secret = context.GetSecretByName(secret_name);
+		if (!secret) {
+			throw InvalidConfigurationException("No secret by the name of '" + secret_name +
+			                                    "' could be found, consider changing the 'secret'");
+		}
+		auto type = Lower(secret->GetType());
+		if (type != "s3" && type != "aws") {
+			throw InvalidConfigurationException("Found a secret by the name of '" + secret_name +
+			                                    "', but it is not of an accepted type for a 'secret', accepted types "
+			                                    "are: 's3' or 'aws', found '" +
+			                                    type + "'");
+		}
+		return std::move(*secret);
+	}
+	for (auto name : {"__default_s3", "__default_aws"}) {
+		if (auto secret = context.GetSecretByName(name)) {
+			return std::move(*secret);
+		}
+	}
+	std::optional<Secret> best;
+	int64_t best_score = -1;
+	for (auto type : {"s3", "aws"}) {
+		auto secret = context.LookupSecret(std::string(type) + "://", type);
+		if (!secret) {
+			continue;
+		}
+		auto score = secret->MatchScore(std::string(type) + "://").value_or(0);
+		if (score > best_score || (score == best_score && secret->GetName() < best->GetName())) {
+			best_score = score;
+			best = std::move(secret);
+		}
+	}
+	if (!best) {
+		throw InvalidConfigurationException("Could not find a valid storage secret (s3 or aws)");
+	}
+	return std::move(*best);
+}
+
+bool ForceTokenExpiry(Context &context) {
+	auto option = context.GetConfig().TryGetOption("iceberg_test_force_token_expiry");
+	return option && !option->value.IsNull() && option->value.Get<bool>();
+}
+
+//! Replays the options a refreshable secret was created with, as the aws extension stores them in `refresh_info`
+void MaybeRefreshSecret(Context &context, SigV4Signer &signer) {
+	std::unique_lock<std::mutex> guard(signer.refresh_lock, std::try_to_lock);
+	if (!guard.owns_lock()) {
+		// another thread refreshes; use the current credentials
+		return;
+	}
+	auto now = std::chrono::steady_clock::now();
+	if (!ForceTokenExpiry(context) &&
+	    std::chrono::duration_cast<std::chrono::seconds>(now - signer.last_refresh).count() <
+	        SigV4Signer::REFRESH_INTERVAL_SECONDS) {
+		return;
+	}
+	auto secret = GetStorageSecret(context, signer.secret_name);
+	auto refresh_info = secret.GetValue("refresh_info");
+	if (!refresh_info || refresh_info->IsNull()) {
+		// static credentials
+		signer.last_refresh = now;
+		return;
+	}
+	auto &factory = context.GetFactory();
+	auto replacement = Secret::Create(factory);
+	replacement.SetType(secret.GetType())
+	    .SetName(secret.GetName())
+	    .SetProvider(secret.GetProvider())
+	    .SetStorage(secret.GetStorage())
+	    .SetPersistType("temporary");
+	for (auto &scope : secret.GetScopes()) {
+		replacement.AddScope(scope);
+	}
+	auto info_type = refresh_info->GetLogicalType();
+	for (idx_t i = 0; i < info_type.GetStructChildCount(); i++) {
+		replacement.SetValue(info_type.GetStructChildName(i), refresh_info->GetChild(i));
+	}
+	try {
+		context.CreateSecret(replacement, SecretOnConflict::REPLACE);
+		signer.last_refresh = now;
+	} catch (std::exception &error) {
+		// keep the time, so the next request retries
+		context.Log(LogLevel::LOG_DEBUG,
+		            "Iceberg SigV4 secret '" + secret.GetName() + "' was not updated, refresh failed: " + error.what());
+	}
+}
+
+void SignCatalogRequest(Context &context, SigV4Signer &signer, HttpRequest &request) {
+	auto service = signer.service.empty() ? GetAwsService(request.url) : signer.service;
+	auto region = signer.region.empty() ? GetAwsRegion(request.url) : signer.region;
+	MaybeRefreshSecret(context, signer);
+	auto secret = GetStorageSecret(context, signer.secret_name);
+	AwsCredentials credentials;
+	auto key_id = secret.GetValue("key_id");
+	auto secret_key = secret.GetValue("secret");
+	if (key_id && !key_id->IsNull()) {
+		credentials.key_id = key_id->ToText();
+	}
+	if (secret_key && !secret_key->IsNull()) {
+		credentials.secret = secret_key->ToText();
+	}
+	if (auto token = secret.GetValue("session_token")) {
+		if (!token->IsNull()) {
+			credentials.session_token = token->ToText();
+		}
+	}
+	SignRequest(request, credentials, region, service, AmzDate());
+}
+
 struct RestOptions {
 	std::string warehouse;
 	std::string endpoint;
@@ -260,6 +387,12 @@ struct RestOptions {
 	bool purge_requested = false;
 	//! Whether CREATE TABLE stages the table, which the transaction then commits
 	bool stage_create_tables = true;
+	//! Whether the prefix is one path segment even when it has slashes
+	bool encode_entire_prefix = false;
+	//! Headers every request carries, by lower-case name
+	std::map<std::string, std::string> headers;
+	//! Set when requests are signed with SigV4 instead of a bearer token
+	std::shared_ptr<SigV4Signer> sigv4;
 };
 
 //! The namespace levels as a REST path component: the levels joined by the
@@ -279,6 +412,23 @@ struct RestResponse {
 	std::string body;
 };
 
+std::string HttpMethodName(HttpMethod method) {
+	switch (method) {
+	case HttpMethod::HTTP_GET:
+		return "GET";
+	case HttpMethod::HTTP_POST:
+		return "POST";
+	case HttpMethod::HTTP_PUT:
+		return "PUT";
+	case HttpMethod::HTTP_HEAD:
+		return "HEAD";
+	case HttpMethod::HTTP_DELETE:
+		return "DELETE";
+	default:
+		return "OPTIONS";
+	}
+}
+
 RestResponse Request(Context &context, const RestOptions &options, const std::string &url, bool load_table = false,
                      bool allow_missing = false, HttpMethod method = HttpMethod::HTTP_GET,
                      const std::string &body = std::string(), bool allow_conflict = false) {
@@ -289,41 +439,55 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 		request.body = body;
 		request.content_type = "application/json";
 	}
-	if (!options.token.empty()) {
+	for (auto &header : options.headers) {
+		request.headers.emplace_back(header.first, header.second);
+	}
+	if (!options.sigv4 && !options.token.empty()) {
 		request.headers.emplace_back("Authorization", "Bearer " + options.token);
 	}
 	if (load_table && options.access_delegation_mode == "vended_credentials") {
 		request.headers.emplace_back("X-Iceberg-Access-Delegation", "vended-credentials");
 	}
+	if (options.sigv4) {
+		SignCatalogRequest(context, *options.sigv4, request);
+	}
 	auto response = context.SendHttpRequest(request);
+	auto method_name = HttpMethodName(method);
 	if (response.status == 0) {
-		throw IOException("Request to '" + url + "' failed: " + response.error);
+		throw IOException(method_name + " request to endpoint '" + url + "' failed: (ERROR " + response.error + ")");
 	}
 	RestResponse result;
-	if (allow_missing && response.status == 404) {
+	if (response.status >= 200 && response.status < 300) {
+		result.body = std::move(response.body);
+		return result;
+	}
+	std::string message;
+	std::string type;
+	try {
+		JsonDocument doc(response.body, "error response");
+		auto error = yyjson_obj_get(doc.Root(), "error");
+		if (yyjson_is_obj(error)) {
+			message = JsonString(error, "message");
+			type = JsonString(error, "type");
+		}
+	} catch (std::exception &) {
+	}
+	// Glue answers 404 NoSuchIcebergTableException for its tables of other formats: not a missing table
+	if (allow_missing && response.status == 404 && type != "NoSuchIcebergTableException") {
 		result.missing = true;
 		return result;
 	}
-	if (response.status < 200 || response.status >= 300) {
-		std::string message = response.body;
-		try {
-			JsonDocument doc(response.body, "error response");
-			auto error = yyjson_obj_get(doc.Root(), "error");
-			if (yyjson_is_obj(error)) {
-				message = JsonString(error, "message");
-			}
-		} catch (std::exception &) {
-		}
-		if (allow_conflict && response.status == 409) {
-			result.conflict = true;
-			result.body = "Request to '" + url + "' returned status 409 (Conflict_409): " + message;
-			return result;
-		}
-		throw IOException("Request to '" + url + "' returned status " + std::to_string(response.status) + ": " +
-		                  message);
+	if (allow_conflict && response.status == 409) {
+		result.conflict = true;
+		result.body = "Request to '" + url + "' returned status 409 (Conflict_409): " + message;
+		return result;
 	}
-	result.body = std::move(response.body);
-	return result;
+	auto error_message = method_name + " request to endpoint '" + url + "' returned an error response (HTTP " +
+	                     std::to_string(response.status) + ")";
+	if (!type.empty() || !message.empty()) {
+		error_message += ". " + type + ": " + message;
+	}
+	throw HTTPException::FromResponse(error_message, response.status, std::string(), response.body, response.headers);
 }
 
 //! Gets a token with the OAuth2 client credentials flow
@@ -634,13 +798,186 @@ std::string WithSlash(std::string url) {
 	return url;
 }
 
+//! Option values by their attach option names, as one layer of the catalog's configuration
+using OptionLayer = std::map<std::string, std::string>;
+
+bool OptionBool(const Value &value) {
+	if (value.GetLogicalType().GetTypeId() == LogicalTypeId::BOOLEAN) {
+		return value.Get<bool>();
+	}
+	auto text = Lower(value.ToText());
+	return text == "true" || text == "1";
+}
+
+//! The catalog properties of a section of /config that change how DuckDB talks to the catalog
+OptionLayer ConfigOptionLayer(yyjson_val *section) {
+	OptionLayer result;
+	if (!yyjson_is_obj(section)) {
+		return result;
+	}
+	static constexpr const char *NAMES[][2] = {{"rest.auth.type", "authorization_type"},
+	                                           {"authorization_type", "authorization_type"},
+	                                           {"rest.signing-region", "sigv4_region"},
+	                                           {"sigv4_region", "sigv4_region"},
+	                                           {"rest.signing-name", "sigv4_service"},
+	                                           {"sigv4_service", "sigv4_service"},
+	                                           {"token", "token"},
+	                                           {"uri", "uri"},
+	                                           {"default_schema", "default_schema"},
+	                                           {"client.region", "default_region"},
+	                                           {"namespace-separator", "namespace_separator"},
+	                                           {"namespace_separator", "namespace_separator"},
+	                                           {"prefix", "prefix"},
+	                                           {"encode_entire_prefix", "encode_entire_prefix"},
+	                                           {"default_region", "default_region"}};
+	size_t index, max;
+	yyjson_val *key, *value;
+	yyjson_obj_foreach(section, index, max, key, value) {
+		auto name = Lower(yyjson_get_str(key));
+		std::string text;
+		if (yyjson_is_str(value)) {
+			text = std::string(yyjson_get_str(value), yyjson_get_len(value));
+		} else if (yyjson_is_bool(value)) {
+			text = yyjson_get_bool(value) ? "true" : "false";
+		} else {
+			continue;
+		}
+		if (StartsWith(name, "header.") && name.size() > 7) {
+			result[name] = text;
+			continue;
+		}
+		if (name == "rest.sigv4-enabled") {
+			auto enabled = Lower(text) == "true";
+			result["authorization_type"] = enabled ? "sigv4" : "oauth2";
+			continue;
+		}
+		for (auto &entry : NAMES) {
+			if (name == entry[0]) {
+				result[entry[1]] = text;
+			}
+		}
+	}
+	return result;
+}
+
+void MergeOptions(OptionLayer &target, const OptionLayer &source) {
+	for (auto &entry : source) {
+		target[entry.first] = entry.second;
+	}
+}
+
+std::optional<std::string> LayerValue(const OptionLayer &layer, const std::string &name) {
+	auto entry = layer.find(name);
+	if (entry == layer.end()) {
+		return std::nullopt;
+	}
+	return entry->second;
+}
+
+std::string CheckAuthorizationType(const std::string &type) {
+	auto lower = Lower(type);
+	if (lower != "oauth2" && lower != "sigv4" && lower != "none") {
+		throw InvalidConfigurationException("'authorization_type' '" + type +
+		                                    "' is not supported, valid options are: none, oauth2, sigv4");
+	}
+	return lower;
+}
+
+//! A URL for an endpoint given without a scheme, as the AWS presets give them
+std::string WithScheme(std::string endpoint) {
+	while (!endpoint.empty() && endpoint.back() == '/') {
+		endpoint.pop_back();
+	}
+	if (endpoint.find("://") == std::string::npos) {
+		return "https://" + endpoint;
+	}
+	return endpoint;
+}
+
+void CheckGlueWarehouse(const std::string &warehouse) {
+	// see
+	// https://docs.aws.amazon.com/glue/latest/dg/connect-glu-iceberg-rest.html#prefix-catalog-path-parameters
+	static const std::regex PATTERNS[] = {std::regex("^:$"), std::regex("^\\d{12}$"), std::regex("^\\d{12}:[^:/]+$"),
+	                                      std::regex("^[^:]+/[^:]+$"), std::regex("^\\d{12}:[^/]+/[^:]+$")};
+	for (auto &pattern : PATTERNS) {
+		if (std::regex_match(warehouse, pattern)) {
+			return;
+		}
+	}
+	throw InvalidConfigurationException("Invalid Glue Catalog Format: '" + warehouse +
+	                                    "'. Expected format: ':', '12-digit account ID', 'catalog1/catalog2', or "
+	                                    "'12-digit accountId:catalog1/catalog2'.");
+}
+
+//! The region of an S3 Tables ARN:
+//! arn:<partition>:<service>:<region>:<account-id>:<resource>
+std::string S3TablesRegion(const std::string &arn) {
+	std::vector<std::string> sections;
+	size_t start = 0;
+	for (size_t i = 0; i < arn.size() && sections.size() < 5; i++) {
+		if (arn[i] == ':') {
+			sections.push_back(arn.substr(start, i - start));
+			start = i + 1;
+		}
+	}
+	if (sections.size() < 5 || sections[0] != "arn") {
+		throw InvalidInputException("Expected an AWS ARN of the form "
+		                            "'arn:<partition>:<service>:<region>:<account-"
+		                            "id>[:<resource>]', got '" +
+		                            arn + "'");
+	}
+	auto resource = arn.substr(start);
+	if (sections[1].empty()) {
+		throw InvalidInputException("Invalid PARTITION Section of ARN: '" + sections[1] + "'");
+	}
+	if (sections[2].empty()) {
+		throw InvalidInputException("Invalid SERVICE Section of ARN: '" + sections[2] + "'");
+	}
+	if (resource.empty()) {
+		throw InvalidInputException("Invalid RESOURCE Section of ARN: '" + resource + "'");
+	}
+	if (sections[3].empty()) {
+		throw InvalidInputException("Can't ATTACH to S3Tables with an ARN(" + arn +
+		                            ") that has an empty REGION section");
+	}
+	return sections[3];
+}
+
 IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
     : VirtualDatabase(input), scan_function(*this, MakeScanFunction(input.GetContext().GetFactory(), "iceberg_scan")) {
 	auto &context = input.GetContext();
 	options.warehouse = std::string(input.GetPath());
-	if (auto endpoint_type = AttachText(input, "endpoint_type")) {
-		throw NotImplementedException("ENDPOINT_TYPE '" + *endpoint_type +
-		                              "' is not supported yet: give the ENDPOINT of the REST catalog");
+	database_name = std::string(input.GetName());
+
+	// The options that /config can change, layered as the original does: presets
+	// of the endpoint type, then the server's defaults, then the client's options, then the server's overrides
+	OptionLayer client;
+	auto set_client = [&](const std::string &name, const std::string &value) {
+		if (!client.emplace(name, value).second) {
+			throw InvalidConfigurationException("Duplicate Iceberg option '" + name +
+			                                    "' (possibly supplied through an alias)");
+		}
+	};
+	if (auto authorization_type = AttachText(input, "authorization_type")) {
+		set_client("authorization_type", CheckAuthorizationType(*authorization_type));
+	}
+	if (auto enabled = input.GetOption("rest.sigv4-enabled")) {
+		if (!enabled->IsNull()) {
+			set_client("authorization_type", OptionBool(*enabled) ? "sigv4" : "oauth2");
+		}
+	}
+	for (auto name : {"sigv4_region", "sigv4_service", "token", "default_schema", "default_region"}) {
+		if (auto value = AttachText(input, name)) {
+			set_client(name, *value);
+		}
+	}
+	if (auto headers = input.GetOption("extra_http_headers")) {
+		if (!headers->IsNull()) {
+			// a MAP's children alternate key and value
+			for (idx_t i = 0; i + 1 < headers->GetChildCount(); i += 2) {
+				set_client("header." + Lower(headers->GetChild(i).ToText()), headers->GetChild(i + 1).ToText());
+			}
+		}
 	}
 	auto endpoint = AttachText(input, "uri");
 	if (auto deprecated_endpoint = AttachText(input, "endpoint")) {
@@ -648,21 +985,71 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			endpoint = deprecated_endpoint;
 		}
 	}
-	if (auto prefix = AttachText(input, "prefix")) {
-		options.prefix = *prefix;
+	if (endpoint) {
+		client["uri"] = *endpoint;
 	}
-	if (auto separator = AttachText(input, "namespace_separator")) {
-		if (separator->empty()) {
-			throw InvalidConfigurationException("'namespace_separator' cannot be empty");
+	auto secret_name = AttachText(input, "secret");
+	if (secret_name) {
+		*secret_name = Lower(*secret_name);
+	}
+
+	OptionLayer fallback;
+	fallback["authorization_type"] = "oauth2";
+	auto config_warehouse = options.warehouse;
+	bool set_stage_create_tables = false;
+	bool set_purge_requested = false;
+	if (auto endpoint_type_text = AttachText(input, "endpoint_type")) {
+		auto endpoint_type = Lower(*endpoint_type_text);
+		if (endpoint_type != "glue" && endpoint_type != "s3_tables") {
+			throw InvalidConfigurationException("Unrecognized 'endpoint_type' (" + endpoint_type +
+			                                    "), accepted options are: glue, s3_tables");
 		}
-		options.namespace_separator = *separator;
+		if (client.count("authorization_type")) {
+			throw InvalidConfigurationException("'endpoint_type' can not be combined with 'authorization_type'");
+		}
+		std::string service;
+		std::string region;
+		if (endpoint_type == "glue") {
+			CheckGlueWarehouse(options.warehouse);
+			auto secret = GetStorageSecret(context, secret_name.value_or(""));
+			auto secret_region = secret.GetValue("region");
+			if (!secret_region || secret_region->IsNull()) {
+				throw InvalidConfigurationException("Assumed catalog secret '" + secret.GetName() + "' for catalog '" +
+				                                    database_name + "' does not have a region");
+			}
+			region = secret_region->ToText();
+			service = "glue";
+			if (config_warehouse == ":") {
+				config_warehouse.clear();
+			}
+		} else {
+			region = S3TablesRegion(options.warehouse);
+			fallback["sigv4_region"] = region;
+			service = "s3tables";
+		}
+		fallback["authorization_type"] = "sigv4";
+		if (!client.count("uri")) {
+			client["uri"] = service + "." + region + ".amazonaws.com/iceberg";
+		} else {
+			fallback["sigv4_service"] = service;
+			fallback["sigv4_region"] = region;
+		}
+		set_stage_create_tables = set_purge_requested = true;
+	}
+	for (auto name : {"prefix", "namespace_separator"}) {
+		if (auto value = AttachText(input, name)) {
+			client[name] = *value;
+		}
 	}
 	if (auto purge = input.GetOption("purge_requested")) {
 		options.purge_requested = !purge->IsNull() && purge->Get<bool>();
+	} else if (set_purge_requested) {
+		options.purge_requested = true;
 	}
-	database_name = std::string(input.GetName());
 	if (auto stage = input.GetOption("stage_create_tables")) {
 		options.stage_create_tables = !stage->IsNull() && stage->Get<bool>();
+	} else if (set_stage_create_tables) {
+		options.stage_create_tables = false;
 	}
 	bool disable_multi_table_commit = false;
 	if (auto disable = input.GetOption("disable_multi_table_commit")) {
@@ -671,13 +1058,13 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	// Options of writes this implementation does not use
 	for (auto name :
 	     {"remove_files_on_delete", "skip_create_table_metadata_updates", "default_table_location_from_namespace",
-	      "use_metadata_location", "table_resolution", "max_table_staleness", "encode_entire_prefix"}) {
+	      "use_metadata_location", "table_resolution", "max_table_staleness"}) {
 		input.GetOption(name);
 	}
-	auto secret_name = AttachText(input, "secret");
-	auto authorization_type = Lower(AttachText(input, "authorization_type").value_or("oauth2"));
-	if (authorization_type != "oauth2" && authorization_type != "none") {
-		throw NotImplementedException("AUTHORIZATION_TYPE '" + authorization_type + "' is not supported yet");
+	if (auto encode = input.GetOption("encode_entire_prefix")) {
+		if (!encode->IsNull()) {
+			client["encode_entire_prefix"] = OptionBool(*encode) ? "true" : "false";
+		}
 	}
 	if (auto mode = AttachText(input, "access_delegation_mode")) {
 		options.access_delegation_mode = Lower(*mode);
@@ -689,38 +1076,45 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	if (auto nested = input.GetOption("support_nested_namespaces")) {
 		options.support_nested_namespaces = !nested->IsNull() && nested->Get<bool>();
 	}
-	if (auto region = AttachText(input, "default_region")) {
-		options.default_region = *region;
-	}
-	if (auto default_schema = AttachText(input, "default_schema")) {
-		input.SetDefaultSchema(*default_schema);
-	}
 	auto client_id = AttachText(input, "client_id");
 	auto client_secret = AttachText(input, "client_secret");
 	auto server_uri = AttachText(input, "oauth2_server_uri");
 	auto scope = AttachText(input, "oauth2_scope");
 	auto grant_type = AttachText(input, "oauth2_grant_type");
-	auto token = AttachText(input, "token");
+
+	auto bootstrap = fallback;
+	MergeOptions(bootstrap, client);
+	for (auto &entry : bootstrap) {
+		if (StartsWith(entry.first, "header.")) {
+			options.headers[entry.first.substr(7)] = entry.second;
+		}
+	}
+	auto authorization_type = bootstrap["authorization_type"];
+	auto token = LayerValue(bootstrap, "token");
 
 	std::optional<Secret> secret;
-	if (secret_name) {
-		secret = context.GetSecretByName(*secret_name);
-		if (!secret) {
-			throw InvalidConfigurationException("Secret '" + *secret_name + "' does not exist");
+	if (authorization_type == "oauth2") {
+		if (secret_name) {
+			secret = context.GetSecretByName(*secret_name);
+			if (!secret) {
+				throw InvalidConfigurationException("Secret '" + *secret_name + "' does not exist");
+			}
+			if (Lower(secret->GetType()) != "iceberg") {
+				throw InvalidConfigurationException("Secret '" + *secret_name + "' is not an iceberg secret");
+			}
+		} else if (!token && !client_id) {
+			secret = context.LookupSecret(options.warehouse, "iceberg");
 		}
-		if (Lower(secret->GetType()) != "iceberg") {
-			throw InvalidConfigurationException("Secret '" + *secret_name + "' is not an iceberg secret");
+	}
+	if (!bootstrap.count("uri") && secret) {
+		if (auto secret_endpoint = SecretText(*secret, "endpoint")) {
+			bootstrap["uri"] = *secret_endpoint;
 		}
-	} else if (authorization_type == "oauth2" && !token && !client_id) {
-		secret = context.LookupSecret(options.warehouse, "iceberg");
 	}
-	if (!endpoint && secret) {
-		endpoint = SecretText(*secret, "endpoint");
-	}
-	if (!endpoint) {
+	if (!bootstrap.count("uri")) {
 		throw InvalidInputException("No 'uri' was given for the Iceberg REST catalog");
 	}
-	options.endpoint = *endpoint;
+	options.endpoint = WithScheme(bootstrap["uri"]);
 	if (authorization_type == "oauth2") {
 		if (token) {
 			options.token = *token;
@@ -729,46 +1123,116 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 				throw InvalidInputException("Both 'client_id' and 'client_secret' are required for OAuth2");
 			}
 			options.token =
-			    FetchToken(context, server_uri.value_or(TokenEndpoint(*endpoint)), *client_id, *client_secret,
+			    FetchToken(context, server_uri.value_or(TokenEndpoint(options.endpoint)), *client_id, *client_secret,
 			               scope.value_or("PRINCIPAL_ROLE:ALL"), grant_type.value_or("client_credentials"));
 		} else if (secret) {
 			options.token = SecretText(*secret, "token").value_or("");
 		}
+	} else if (authorization_type == "sigv4") {
+		options.sigv4 = std::make_shared<SigV4Signer>();
+		options.sigv4->secret_name = secret_name.value_or("");
+		options.sigv4->region = LayerValue(bootstrap, "sigv4_region").value_or("");
+		options.sigv4->service = LayerValue(bootstrap, "sigv4_service").value_or("");
 	}
-	// The prefix of the warehouse, among the defaults and overrides of the
-	// catalog's config
+
+	// /config is requested once, with the bootstrap options; its prefix and URI apply to later requests
 	auto url = WithSlash(options.endpoint) + "v1/config";
-	if (!options.warehouse.empty()) {
-		url += "?warehouse=" + UrlEncode(options.warehouse);
+	if (!config_warehouse.empty()) {
+		url += "?warehouse=" + UrlEncode(config_warehouse);
 	}
-	auto explicit_prefix = !options.prefix.empty();
 	JsonDocument doc(Request(context, options, url).body, "catalog config");
-	for (auto section : {"defaults", "overrides"}) {
-		auto prefix = JsonString(yyjson_obj_get(doc.Root(), section), "prefix");
-		if (!prefix.empty() && !explicit_prefix) {
-			options.prefix = prefix;
+	auto resolved = fallback;
+	MergeOptions(resolved, ConfigOptionLayer(yyjson_obj_get(doc.Root(), "defaults")));
+	MergeOptions(resolved, client);
+	MergeOptions(resolved, ConfigOptionLayer(yyjson_obj_get(doc.Root(), "overrides")));
+	if (auto uri = LayerValue(resolved, "uri")) {
+		if (*uri != bootstrap["uri"]) {
+			options.endpoint = WithScheme(*uri);
 		}
+	}
+	auto resolved_type = CheckAuthorizationType(resolved["authorization_type"]);
+	if (resolved_type != authorization_type) {
+		// the secret belongs to the bootstrap authorization (e.g. an S3 secret for
+		// SigV4), not to the one /config chose
+		options.sigv4.reset();
+		options.token.clear();
+		if (resolved_type == "oauth2") {
+			if (auto resolved_token = LayerValue(resolved, "token")) {
+				options.token = *resolved_token;
+			} else if (auto iceberg_secret = context.LookupSecret(options.warehouse, "iceberg")) {
+				options.token = SecretText(*iceberg_secret, "token").value_or("");
+			}
+		} else if (resolved_type == "sigv4") {
+			options.sigv4 = std::make_shared<SigV4Signer>();
+		}
+	} else if (resolved_type == "oauth2") {
+		auto resolved_token = LayerValue(resolved, "token");
+		if (resolved_token && resolved_token != token) {
+			options.token = *resolved_token;
+		}
+	}
+	if (options.sigv4) {
+		options.sigv4->region = LayerValue(resolved, "sigv4_region").value_or("");
+		options.sigv4->service = LayerValue(resolved, "sigv4_service").value_or("");
+	}
+	options.prefix = LayerValue(resolved, "prefix").value_or("");
+	options.headers.clear();
+	for (auto &entry : resolved) {
+		if (StartsWith(entry.first, "header.")) {
+			options.headers[entry.first.substr(7)] = entry.second;
+		}
+	}
+	if (auto encode = LayerValue(resolved, "encode_entire_prefix")) {
+		options.encode_entire_prefix = Lower(*encode) == "true";
+	}
+	if (auto separator = LayerValue(resolved, "namespace_separator")) {
+		options.namespace_separator = UrlDecode(*separator);
+		if (options.namespace_separator.empty()) {
+			throw InvalidConfigurationException("'namespace_separator' cannot be empty");
+		}
+	}
+	if (auto region = LayerValue(resolved, "default_region")) {
+		options.default_region = *region;
 	}
 	// Without a list of endpoints, the catalog supports those of the spec, multi-table commits among them
 	auto endpoints = yyjson_obj_get(doc.Root(), "endpoints");
 	if (yyjson_is_arr(endpoints)) {
 		multi_table_commit = false;
 		size_t index, max;
-		yyjson_val *endpoint;
-		yyjson_arr_foreach(endpoints, index, max, endpoint) {
-			if (yyjson_is_str(endpoint) &&
-			    std::string(yyjson_get_str(endpoint)) == "POST /v1/{prefix}/transactions/commit") {
+		yyjson_val *endpoint_entry;
+		yyjson_arr_foreach(endpoints, index, max, endpoint_entry) {
+			if (yyjson_is_str(endpoint_entry) &&
+			    std::string(yyjson_get_str(endpoint_entry)) == "POST /v1/{prefix}/transactions/commit") {
 				multi_table_commit = true;
 			}
 		}
 	}
 	multi_table_commit = multi_table_commit && !disable_multi_table_commit;
+	auto default_schema = LayerValue(resolved, "default_schema");
+	if (default_schema && !default_schema->empty()) {
+		auto levels = options.support_nested_namespaces ? Split(*default_schema, '.')
+		                                                : std::vector<std::string> {*default_schema};
+		if (Request(context, options, Url("namespaces/" + EncodeNamespace(options, levels)), false, true).missing) {
+			throw InvalidConfigurationException("default_schema '" + *default_schema +
+			                                    "' does not exist. ATTACH with no DEFAULT_SCHEMA to successfully "
+			                                    "attach");
+		}
+		input.SetDefaultSchema(*default_schema);
+	}
 }
 
 std::string IcebergRestDatabase::Url(const std::string &path) const {
 	auto url = WithSlash(options.endpoint) + "v1/";
 	if (!options.prefix.empty()) {
-		url += UrlEncode(options.prefix) + "/";
+		// a prefix with escapes is sent as one segment, as the original does
+		auto decoded = UrlDecode(options.prefix);
+		if (options.encode_entire_prefix || decoded != options.prefix) {
+			url += UrlEncode(decoded) + "/";
+		} else {
+			for (auto &segment : Split(options.prefix, '/')) {
+				url += UrlEncode(segment) + "/";
+			}
+		}
 	}
 	return url + path;
 }
@@ -892,11 +1356,12 @@ void PinToTransactionStart(Context &context, int64_t start_ms, LoadedTable &tabl
 		}
 		auto log = yyjson_obj_get(root, "metadata-log");
 		if (!yyjson_is_arr(log) || yyjson_arr_size(log) == 0) {
-			throw InvalidConfigurationException(
-			    "Cannot reconstruct table '" + name +
-			    "' at the transaction start because iceberg_use_metadata_log is enabled, but the table metadata does "
-			    "not contain a metadata-log. Set iceberg_use_metadata_log = false to accept the latest table state "
-			    "resolved by this transaction instead");
+			throw InvalidConfigurationException("Cannot reconstruct table '" + name +
+			                                    "' at the transaction start because iceberg_use_metadata_log is "
+			                                    "enabled, but the table metadata does "
+			                                    "not contain a metadata-log. Set iceberg_use_metadata_log = false to "
+			                                    "accept the latest table state "
+			                                    "resolved by this transaction instead");
 		}
 		size_t index, max;
 		yyjson_val *entry;
@@ -907,11 +1372,12 @@ void PinToTransactionStart(Context &context, int64_t start_ms, LoadedTable &tabl
 		}
 	}
 	if (path.empty()) {
-		throw InvalidConfigurationException(
-		    "Cannot reconstruct table '" + name +
-		    "' at the transaction start because its metadata-log has no entry from that time or earlier, including "
-		    "the clock-skew allowance. Set iceberg_use_metadata_log = false to accept the latest table state resolved "
-		    "by this transaction instead");
+		throw InvalidConfigurationException("Cannot reconstruct table '" + name +
+		                                    "' at the transaction start because its metadata-log has no entry from "
+		                                    "that time or earlier, including "
+		                                    "the clock-skew allowance. Set iceberg_use_metadata_log = false to "
+		                                    "accept the latest table state resolved "
+		                                    "by this transaction instead");
 	}
 	table.metadata_json = EndsWith(path, ".gz.metadata.json") || EndsWith(path, ".metadata.json.gz")
 	                          ? ReadGzipFile(context, path)
@@ -1142,7 +1608,17 @@ void IcebergRestSchema::ListTables(TableListInput &input) {
 		}
 	}
 	for (auto &name : names) {
-		auto loaded = database.LoadTable(context, transaction, *this, name);
+		std::shared_ptr<LoadedTable> loaded;
+		try {
+			loaded = database.LoadTable(context, transaction, *this, name);
+		} catch (HTTPException &error) {
+			// e.g. a table of another format in a Glue catalog
+			context.Log(LogLevel::LOG_WARNING,
+			            "Could not resolve the columns of Iceberg table '" + std::string(GetName()) + "." + name +
+			                "' while listing: " +
+			                (error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage()));
+			continue;
+		}
 		if (loaded) {
 			input.Add(GetTableEntry(context, name, loaded, IcebergOptions()));
 		}
@@ -1559,7 +2035,8 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 		if (mode != metadata.properties.end() && !mode->second.empty() && mode->second != "merge-on-read") {
 			throw NotImplementedException(std::string("Table property '") + mode_property + "' is set to '" +
 			                              mode->second + "' for table " + name +
-			                              ", and only merge-on-read is supported for deletes, updates and merges. Set "
+			                              ", and only merge-on-read is supported for deletes, updates and "
+			                              "merges. Set "
 			                              "it with ALTER TABLE " +
 			                              name + " SET ('" + mode_property + "' = 'merge-on-read')");
 		}
@@ -1677,9 +2154,12 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	staged.manifest_list = snapshot.manifest_list;
 
 	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
-	return {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " + current_id + "}",
+	return {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", "
+	        "\"snapshot-id\": " +
+	            current_id + "}",
 	        {"{\"action\": \"add-snapshot\", \"snapshot\": " + SnapshotJSON(snapshot, write.format_version) + "}",
-	         "{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": \"branch\", \"snapshot-id\": " +
+	         "{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", "
+	         "\"type\": \"branch\", \"snapshot-id\": " +
 	             std::to_string(staged.snapshot_id) + "}"}};
 }
 
@@ -1775,12 +2255,14 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 	IcebergFileChanges changes;
 	// a positional delete file for each data file rows are deleted from, in its partition
 	auto deletes_sql = "COPY (SELECT m.file_path AS file_path, r." + std::string(POSITION_COLUMN) +
-	                   " AS pos, m.file_index AS __iceberg_file FROM __iceberg_rows r JOIN (VALUES " + paths +
-	                   ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN +
+	                   " AS pos, m.file_index AS __iceberg_file FROM __iceberg_rows r JOIN "
+	                   "(VALUES " +
+	                   paths + ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN +
 	                   " = m.scan_path ORDER BY file_path, pos) TO " + SQLString(directory) +
 	                   " (FORMAT parquet, FIELD_IDS {file_path: 2147483546, pos: 2147483545}, "
 	                   "PARTITION_BY (__iceberg_file), WRITE_PARTITION_COLUMNS false, "
-	                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, RETURN_STATS)";
+	                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, "
+	                   "RETURN_STATS)";
 	int64_t deleted = 0;
 	for (auto &copied : CopyRows(connection, deletes_sql, rows, names, directory)) {
 		auto key = copied.partition_keys.find("__iceberg_file");
@@ -1823,7 +2305,8 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			}
 			target = directory;
 			copy_options += ", PARTITION_BY (" + partition_by +
-			                "), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
+			                "), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN "
+			                "'{uuidv7}', OVERWRITE_OR_IGNORE true";
 		}
 		auto order_by = write.order_by.empty() ? std::string() : " ORDER BY " + write.order_by;
 		auto sql = "COPY (SELECT " + select + " FROM __iceberg_rows" + order_by + ") TO " + SQLString(target) + " (" +
@@ -1882,7 +2365,8 @@ Exception TransactionError(const std::string &message) {
 
 void IcebergRestTransaction::CheckChange(const TableKey &key, bool drop_or_rename, bool create) {
 	if (drop_or_rename ? change != Change::NONE : change == Change::DROP || change == Change::RENAME) {
-		throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because it mixes "
+		throw TransactionError("Iceberg REST Catalog cannot commit this "
+		                       "transaction atomically because it mixes "
 		                       "table updates with rename/drop requests");
 	}
 	if (drop_or_rename || pending.count(key) || pending.empty()) {
@@ -1893,8 +2377,10 @@ void IcebergRestTransaction::CheckChange(const TableKey &key, bool drop_or_renam
 		creates = creates || table.second.assert_create;
 	}
 	if (!database.multi_table_commit || creates) {
-		throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because it would "
-		                       "require multiple table commit requests without atomic multi-table commit support");
+		throw TransactionError("Iceberg REST Catalog cannot commit this "
+		                       "transaction atomically because it would "
+		                       "require multiple table commit requests without "
+		                       "atomic multi-table commit support");
 	}
 }
 
@@ -2032,7 +2518,8 @@ void VerifyDeletesReapply(const std::string &name, const IcebergTableMetadata &b
 	if (!reapply) {
 		throw TransactionError("DELETE on \"" + name + "\" conflicts with a concurrent commit (scanned snapshot " +
 		                       std::to_string(*scanned) + ", now at " + std::to_string(*tip) +
-		                       "); re-run the DELETE. Set 'write.delete.isolation-level'='snapshot' to allow "
+		                       "); re-run the DELETE. Set 'write.delete.isolation-level'='snapshot' "
+		                       "to allow "
 		                       "re-applying deletes over concurrent appends.");
 	}
 }
@@ -2124,7 +2611,8 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				auto &table = entry.second;
 				auto updates = table.updates;
 				if (table.main_snapshot_id) {
-					updates.push_back("{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
+					updates.push_back("{\"action\": \"set-snapshot-ref\", \"ref-name\": "
+					                  "\"main\", \"type\": "
 					                  "\"branch\", \"snapshot-id\": " +
 					                  std::to_string(*table.main_snapshot_id) + "}");
 				}
@@ -2168,8 +2656,10 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				    Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name)),
 				    false, false, HttpMethod::HTTP_POST, changes[0].second, true);
 			} else {
-				throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because it "
-				                       "would require multiple table commit requests without atomic multi-table "
+				throw TransactionError("Iceberg REST Catalog cannot commit this "
+				                       "transaction atomically because it "
+				                       "would require multiple table commit requests "
+				                       "without atomic multi-table "
 				                       "commit support");
 			}
 			if (!response.conflict) {
@@ -2494,10 +2984,11 @@ void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &
 			return std::stoi(type.substr(type.find('(') + 1));
 		};
 		if (scale(source) != scale(target.type)) {
-			extra_info = "(DECIMAL evolution has to preserve the original scale, for reference: DECIMAL(width, scale))";
+			extra_info = "(DECIMAL evolution has to preserve the original scale, for "
+			             "reference: DECIMAL(width, scale))";
 		} else if (precision(target.type) < precision(source)) {
-			extra_info =
-			    "(DECIMAL evolution can only increase the width, not lower it, for reference: DECIMAL(width, scale))";
+			extra_info = "(DECIMAL evolution can only increase the width, not lower "
+			             "it, for reference: DECIMAL(width, scale))";
 		} else {
 			allowed = true;
 		}
@@ -2525,7 +3016,8 @@ void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &
 		for (auto source_id : order.source_ids) {
 			if (source_id == column.id) {
 				allowed = false;
-				extra_info = " (there is a sort order that refers to the column (sort_order_id: " +
+				extra_info = " (there is a sort order that refers to the column "
+				             "(sort_order_id: " +
 				             std::to_string(order.order_id) + "))";
 			}
 		}
@@ -2576,7 +3068,8 @@ void AlterTableOptions(VirtualSchemaEntry::TableAlterInput &input, IcebergRestTr
 		}
 		VerifyNotReservedProperty(key, "ALTER TABLE ... SET");
 		if (Lower(key) == "encryption.key-id") {
-			throw NotImplementedException("Iceberg table encryption is not supported (encryption.key-id is set)");
+			throw NotImplementedException("Iceberg table encryption is not supported "
+			                              "(encryption.key-id is set)");
 		}
 		properties += (properties.empty() ? "" : ", ") + JsonQuote(key) + ": " + JsonQuote(value.ToText());
 	}
@@ -2761,7 +3254,8 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		break;
 	case Alteration::SET_COLUMN_TYPE: {
 		if (input.GetUsingExpression()) {
-			throw NotImplementedException("ALTER TYPE with a USING expression is not supported for Iceberg tables");
+			throw NotImplementedException("ALTER TYPE with a USING expression is not "
+			                              "supported for Iceberg tables");
 		}
 		auto &column = FindField(schema, path, table_name);
 		int32_t unused_id = 0;
@@ -2989,7 +3483,8 @@ void LoadTableResponseBindReplace(TableFunction::BindReplaceInput &input) {
 	    " AS metadata, " + MapLiteral(yyjson_obj_get(root, "config")) + " AS config, " +
 	    (yyjson_is_arr(yyjson_obj_get(root, "storage-credentials"))
 	         ? "[" + credentials + "]::STRUCT(prefix VARCHAR, config MAP(VARCHAR, VARCHAR))[]"
-	         : std::string("NULL::STRUCT(prefix VARCHAR, config MAP(VARCHAR, VARCHAR))[]")) +
+	         : std::string("NULL::STRUCT(prefix VARCHAR, config MAP(VARCHAR, "
+	                       "VARCHAR))[]")) +
 	    " AS storage_credentials, " + SQLString(url) + " AS request_url");
 }
 
@@ -3023,7 +3518,8 @@ void VerifyNotReservedProperty(const std::string &key, const std::string &functi
 		}
 		if (Lower(key) == "format-version") {
 			throw InvalidInputException("Cannot change 'format-version' with " + function +
-			                            "(), use ALTER TABLE ... SET ('format-version' = ...) to upgrade the table");
+			                            "(), use ALTER TABLE ... SET ('format-version' = ...) to upgrade the "
+			                            "table");
 		}
 		throw InvalidInputException("'" + key + "' is a reserved Iceberg table property and can't be changed with " +
 		                            function + "()");
@@ -3091,7 +3587,8 @@ void PropertyChangeBind(TableFunction::BindInput &input, bool table, bool set) {
 		for (auto &update : change.updates) {
 			VerifyNotReservedProperty(update.first, function);
 			if (Lower(update.first) == "encryption.key-id") {
-				throw NotImplementedException("Iceberg table encryption is not supported (encryption.key-id is set)");
+				throw NotImplementedException("Iceberg table encryption is not "
+				                              "supported (encryption.key-id is set)");
 			}
 		}
 		for (auto &removal : change.removals) {
@@ -3189,9 +3686,9 @@ void RollbackToSnapshotBind(TableFunction::BindInput &input) {
 		throw InvalidInputException("Cannot call iceberg_rollback_to_snapshot() on a file/directory");
 	}
 	if (parts.size() != 3) {
-		throw InvalidInputException(
-		    "iceberg_rollback_to_snapshot: table identifier must be 'catalog.schema.table', got '" + rollback.name +
-		    "'");
+		throw InvalidInputException("iceberg_rollback_to_snapshot: table identifier must be "
+		                            "'catalog.schema.table', got '" +
+		                            rollback.name + "'");
 	}
 	for (auto &part : parts) {
 		if (part.empty()) {
@@ -3234,12 +3731,13 @@ void RollbackToSnapshotInit(TableFunction::InitGlobalInput &input) {
 	RollbackToSnapshotState state;
 	state.previous_snapshot_id = *metadata.current_snapshot_id;
 	state.snapshot_id = rollback.snapshot_id;
-	object->transaction->StageUpdates(
-	    *object->schema, object->name, object->loaded,
-	    {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " +
-	     std::to_string(state.previous_snapshot_id) + "}"},
-	    {"{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": \"branch\", \"snapshot-id\": " +
-	     std::to_string(state.snapshot_id) + "}"});
+	object->transaction->StageUpdates(*object->schema, object->name, object->loaded,
+	                                  {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", "
+	                                   "\"snapshot-id\": " +
+	                                   std::to_string(state.previous_snapshot_id) + "}"},
+	                                  {"{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
+	                                   "\"branch\", \"snapshot-id\": " +
+	                                   std::to_string(state.snapshot_id) + "}"});
 	input.SetGlobalState<RollbackToSnapshotState>(state);
 }
 
@@ -3295,7 +3793,8 @@ void SchemaPropertiesBindReplace(TableFunction::BindReplaceInput &input) {
 	auto name = ArgumentText(input, 0);
 	auto object = FindCatalogObject(context, name, false);
 	if (!object) {
-		throw InvalidInputException("Cannot call iceberg_schema_properties on a schema of a non-iceberg catalog");
+		throw InvalidInputException("Cannot call iceberg_schema_properties on a "
+		                            "schema of a non-iceberg catalog");
 	}
 	input.ReplaceWithQuery(PropertiesQuery(SchemaProperties(context, *object)));
 }
