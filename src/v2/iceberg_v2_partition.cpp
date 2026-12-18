@@ -13,355 +13,327 @@ namespace {
 
 //! A key of PARTITIONED BY or SORTED BY: a column, or a transform of one
 struct ParsedKey {
-  std::string transform = "identity";
-  std::vector<std::string> column;
-  std::vector<std::string> arguments;
+	std::string transform = "identity";
+	std::vector<std::string> column;
+	std::vector<std::string> arguments;
 };
 
 class KeyParser {
 public:
-  explicit KeyParser(const std::string &sql) : sql(sql) {}
+	explicit KeyParser(const std::string &sql) : sql(sql) {
+	}
 
-  ParsedKey Parse() {
-    ParsedKey result;
-    auto first = ParseName();
-    SkipSpace();
-    if (Peek() == '(') {
-      position++;
-      result.transform = Lower(first);
-      do {
-        SkipSpace();
-        if (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '-') {
-          auto start = position++;
-          while (std::isdigit(static_cast<unsigned char>(Peek()))) {
-            position++;
-          }
-          result.arguments.push_back(sql.substr(start, position - start));
-        } else {
-          if (!result.column.empty()) {
-            throw InvalidInputException(
-                "Multi-argument transforms are not supported yet!");
-          }
-          result.column = ParsePath(ParseName());
-        }
-        SkipSpace();
-      } while (Accept(','));
-      if (!Accept(')')) {
-        Fail();
-      }
-    } else {
-      result.column = ParsePath(first);
-    }
-    SkipSpace();
-    if (position != sql.size()) {
-      Fail();
-    }
-    return result;
-  }
+	ParsedKey Parse() {
+		ParsedKey result;
+		auto first = ParseName();
+		SkipSpace();
+		if (Peek() == '(') {
+			position++;
+			result.transform = Lower(first);
+			do {
+				SkipSpace();
+				if (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '-') {
+					auto start = position++;
+					while (std::isdigit(static_cast<unsigned char>(Peek()))) {
+						position++;
+					}
+					result.arguments.push_back(sql.substr(start, position - start));
+				} else {
+					if (!result.column.empty()) {
+						throw InvalidInputException("Multi-argument transforms are not supported yet!");
+					}
+					result.column = ParsePath(ParseName());
+				}
+				SkipSpace();
+			} while (Accept(','));
+			if (!Accept(')')) {
+				Fail();
+			}
+		} else {
+			result.column = ParsePath(first);
+		}
+		SkipSpace();
+		if (position != sql.size()) {
+			Fail();
+		}
+		return result;
+	}
 
 private:
-  char Peek() const { return position < sql.size() ? sql[position] : '\0'; }
+	char Peek() const {
+		return position < sql.size() ? sql[position] : '\0';
+	}
 
-  bool Accept(char c) {
-    SkipSpace();
-    if (Peek() != c) {
-      return false;
-    }
-    position++;
-    return true;
-  }
+	bool Accept(char c) {
+		SkipSpace();
+		if (Peek() != c) {
+			return false;
+		}
+		position++;
+		return true;
+	}
 
-  void SkipSpace() {
-    while (std::isspace(static_cast<unsigned char>(Peek()))) {
-      position++;
-    }
-  }
+	void SkipSpace() {
+		while (std::isspace(static_cast<unsigned char>(Peek()))) {
+			position++;
+		}
+	}
 
-  [[noreturn]] void Fail() const {
-    throw NotImplementedException("Unsupported partition key type: " + sql);
-  }
+	[[noreturn]] void Fail() const {
+		throw NotImplementedException("Unsupported partition key type: " + sql);
+	}
 
-  std::string ParseName() {
-    SkipSpace();
-    // a struct field may come as (s).f
-    if (Peek() == '(') {
-      position++;
-      auto name = ParseName();
-      if (!Accept(')')) {
-        Fail();
-      }
-      return name;
-    }
-    std::string name;
-    if (Peek() == '"') {
-      position++;
-      while (true) {
-        if (position >= sql.size()) {
-          Fail();
-        }
-        if (sql[position] == '"') {
-          if (position + 1 < sql.size() && sql[position + 1] == '"') {
-            name += '"';
-            position += 2;
-            continue;
-          }
-          position++;
-          break;
-        }
-        name += sql[position++];
-      }
-      return name;
-    }
-    while (std::isalnum(static_cast<unsigned char>(Peek())) || Peek() == '_' ||
-           Peek() == '$') {
-      name += sql[position++];
-    }
-    if (name.empty()) {
-      Fail();
-    }
-    return name;
-  }
+	std::string ParseName() {
+		SkipSpace();
+		// a struct field may come as (s).f
+		if (Peek() == '(') {
+			position++;
+			auto name = ParseName();
+			if (!Accept(')')) {
+				Fail();
+			}
+			return name;
+		}
+		std::string name;
+		if (Peek() == '"') {
+			position++;
+			while (true) {
+				if (position >= sql.size()) {
+					Fail();
+				}
+				if (sql[position] == '"') {
+					if (position + 1 < sql.size() && sql[position + 1] == '"') {
+						name += '"';
+						position += 2;
+						continue;
+					}
+					position++;
+					break;
+				}
+				name += sql[position++];
+			}
+			return name;
+		}
+		while (std::isalnum(static_cast<unsigned char>(Peek())) || Peek() == '_' || Peek() == '$') {
+			name += sql[position++];
+		}
+		if (name.empty()) {
+			Fail();
+		}
+		return name;
+	}
 
-  std::vector<std::string> ParsePath(std::string first) {
-    std::vector<std::string> path{std::move(first)};
-    while (Accept('.')) {
-      path.push_back(ParseName());
-    }
-    return path;
-  }
+	std::vector<std::string> ParsePath(std::string first) {
+		std::vector<std::string> path {std::move(first)};
+		while (Accept('.')) {
+			path.push_back(ParseName());
+		}
+		return path;
+	}
 
-  const std::string &sql;
-  idx_t position = 0;
+	const std::string &sql;
+	idx_t position = 0;
 };
 
-const IcebergColumn &FindPath(const IcebergSchema &schema,
-                              const std::vector<std::string> &path) {
-  auto *columns = &schema.columns;
-  const IcebergColumn *result = nullptr;
-  for (auto &name : path) {
-    result = nullptr;
-    for (auto &column : *columns) {
-      if (Lower(column.name) == Lower(name)) {
-        result = &column;
-        break;
-      }
-    }
-    if (!result) {
-      std::string joined;
-      for (auto &part : path) {
-        joined += (joined.empty() ? "" : ".") + part;
-      }
-      throw InvalidInputException("No column by the name '" + joined +
-                                  "' exists in the current schema (id: " +
-                                  std::to_string(schema.schema_id) + ")");
-    }
-    columns = &result->children;
-  }
-  return *result;
+const IcebergColumn &FindPath(const IcebergSchema &schema, const std::vector<std::string> &path) {
+	auto *columns = &schema.columns;
+	const IcebergColumn *result = nullptr;
+	for (auto &name : path) {
+		result = nullptr;
+		for (auto &column : *columns) {
+			if (Lower(column.name) == Lower(name)) {
+				result = &column;
+				break;
+			}
+		}
+		if (!result) {
+			std::string joined;
+			for (auto &part : path) {
+				joined += (joined.empty() ? "" : ".") + part;
+			}
+			throw InvalidInputException("No column by the name '" + joined + "' exists in the current schema (id: " +
+			                            std::to_string(schema.schema_id) + ")");
+		}
+		columns = &result->children;
+	}
+	return *result;
 }
 
 //! The names leading to a field of a schema, or empty when it has none
-bool FindPathById(const std::vector<IcebergColumn> &columns, int32_t id,
-                  std::vector<std::string> &path) {
-  for (auto &column : columns) {
-    path.push_back(column.name);
-    if (column.id == id || FindPathById(column.children, id, path)) {
-      return true;
-    }
-    path.pop_back();
-  }
-  return false;
+bool FindPathById(const std::vector<IcebergColumn> &columns, int32_t id, std::vector<std::string> &path) {
+	for (auto &column : columns) {
+		path.push_back(column.name);
+		if (column.id == id || FindPathById(column.children, id, path)) {
+			return true;
+		}
+		path.pop_back();
+	}
+	return false;
 }
 
-std::vector<std::string> SourcePath(const IcebergPartitionField &field,
-                                    const IcebergSchema &schema) {
-  std::vector<std::string> path;
-  if (!FindPathById(schema.columns, field.source_id, path)) {
-    throw InvalidInputException(
-        "The source column " + std::to_string(field.source_id) +
-        " of partition field '" + field.name + "' is not in the schema");
-  }
-  return path;
+std::vector<std::string> SourcePath(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	std::vector<std::string> path;
+	if (!FindPathById(schema.columns, field.source_id, path)) {
+		throw InvalidInputException("The source column " + std::to_string(field.source_id) + " of partition field '" +
+		                            field.name + "' is not in the schema");
+	}
+	return path;
 }
 
 //! The transform of a key as Iceberg names it, e.g. bucket[16]
 std::string TransformOf(const ParsedKey &key) {
-  auto &transform = key.transform;
-  if (transform == "identity" && key.arguments.empty()) {
-    return transform;
-  }
-  if (transform == "bucket" || transform == "truncate") {
-    if (key.arguments.empty() || key.column.empty()) {
-      throw InvalidInputException(transform + " requires two arguments, e.g. " +
-                                  transform + "(16, col)");
-    }
-    auto value = std::stoll(key.arguments[0]);
-    if (value <= 0) {
-      throw InvalidInputException(
-          transform + " requires a positive integer argument, got " +
-          std::to_string(value));
-    }
-    return transform + "[" + std::to_string(value) + "]";
-  }
-  if (transform == "year" || transform == "month" || transform == "day" ||
-      transform == "hour") {
-    if (!key.arguments.empty()) {
-      throw InvalidInputException(
-          "Encountered a non-column source for the transform (" + transform +
-          ")");
-    }
-    return transform;
-  }
-  throw NotImplementedException("Unrecognized transform ('" + transform + "')");
+	auto &transform = key.transform;
+	if (transform == "identity" && key.arguments.empty()) {
+		return transform;
+	}
+	if (transform == "bucket" || transform == "truncate") {
+		if (key.arguments.empty() || key.column.empty()) {
+			throw InvalidInputException(transform + " requires two arguments, e.g. " + transform + "(16, col)");
+		}
+		auto value = std::stoll(key.arguments[0]);
+		if (value <= 0) {
+			throw InvalidInputException(transform + " requires a positive integer argument, got " +
+			                            std::to_string(value));
+		}
+		return transform + "[" + std::to_string(value) + "]";
+	}
+	if (transform == "year" || transform == "month" || transform == "day" || transform == "hour") {
+		if (!key.arguments.empty()) {
+			throw InvalidInputException("Encountered a non-column source for the transform (" + transform + ")");
+		}
+		return transform;
+	}
+	throw NotImplementedException("Unrecognized transform ('" + transform + "')");
 }
 
 //! The parameter of bucket[N] or truncate[W]
 std::string TransformParameter(const std::string &transform) {
-  auto open = transform.find('[');
-  return transform.substr(open + 1, transform.size() - open - 2);
+	auto open = transform.find('[');
+	return transform.substr(open + 1, transform.size() - open - 2);
 }
 
 bool IsTemporal(const std::string &type) {
-  return type == "date" || StartsWith(type, "timestamp");
+	return type == "date" || StartsWith(type, "timestamp");
 }
 
 } // namespace
 
-IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys,
-                                        const IcebergSchema &schema,
-                                        int32_t spec_id,
-                                        int32_t first_field_id) {
-  IcebergPartitionSpec spec;
-  spec.spec_id = spec_id;
-  for (auto &key_sql : keys) {
-    auto key = KeyParser(key_sql).Parse();
-    auto transform = TransformOf(key);
-    auto &source = FindPath(schema, key.column);
-    if (!source.children.empty()) {
-      throw InvalidInputException("Cannot partition by the nested column '" +
-                                  source.name + "'");
-    }
-    if (transform != "identity" && transform.find('[') == std::string::npos &&
-        !IsTemporal(source.type)) {
-      throw InvalidInputException("Cannot partition by " + transform + "(" +
-                                  source.name + "): column '" + source.name +
-                                  "' is of type " + source.type);
-    }
-    IcebergPartitionField field;
-    field.source_id = source.id;
-    field.field_id = first_field_id + static_cast<int32_t>(spec.fields.size());
-    field.transform = transform;
-    // as the original names the field: transform field names cannot be the
-    // column name
-    std::string raw = transform;
-    for (auto &c : raw) {
-      if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
-        c = '_';
-      }
-    }
-    if (!raw.empty() && std::isdigit(static_cast<unsigned char>(raw[0]))) {
-      raw = "_" + raw;
-    }
-    field.name = raw + "_" + source.name + "_" + std::to_string(source.id);
-    spec.fields.push_back(std::move(field));
-  }
-  return spec;
+IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, const IcebergSchema &schema,
+                                        int32_t spec_id, int32_t first_field_id) {
+	IcebergPartitionSpec spec;
+	spec.spec_id = spec_id;
+	for (auto &key_sql : keys) {
+		auto key = KeyParser(key_sql).Parse();
+		auto transform = TransformOf(key);
+		auto &source = FindPath(schema, key.column);
+		if (!source.children.empty()) {
+			throw InvalidInputException("Cannot partition by the nested column '" + source.name + "'");
+		}
+		if (transform != "identity" && transform.find('[') == std::string::npos && !IsTemporal(source.type)) {
+			throw InvalidInputException("Cannot partition by " + transform + "(" + source.name + "): column '" +
+			                            source.name + "' is of type " + source.type);
+		}
+		IcebergPartitionField field;
+		field.source_id = source.id;
+		field.field_id = first_field_id + static_cast<int32_t>(spec.fields.size());
+		field.transform = transform;
+		// as the original names the field: transform field names cannot be the
+		// column name
+		std::string raw = transform;
+		for (auto &c : raw) {
+			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
+				c = '_';
+			}
+		}
+		if (!raw.empty() && std::isdigit(static_cast<unsigned char>(raw[0]))) {
+			raw = "_" + raw;
+		}
+		field.name = raw + "_" + source.name + "_" + std::to_string(source.id);
+		spec.fields.push_back(std::move(field));
+	}
+	return spec;
 }
 
 std::string PartitionSpecJSON(const IcebergPartitionSpec &spec) {
-  std::string fields;
-  for (auto &field : spec.fields) {
-    fields += (fields.empty() ? "" : ", ") + std::string("{\"name\": ") +
-              JsonQuote(field.name) +
-              ", \"transform\": " + JsonQuote(field.transform) +
-              ", \"source-id\": " + std::to_string(field.source_id) +
-              ", \"field-id\": " + std::to_string(field.field_id) + "}";
-  }
-  return "{\"spec-id\": " + std::to_string(spec.spec_id) + ", \"fields\": [" +
-         fields + "]}";
+	std::string fields;
+	for (auto &field : spec.fields) {
+		fields += (fields.empty() ? "" : ", ") + std::string("{\"name\": ") + JsonQuote(field.name) +
+		          ", \"transform\": " + JsonQuote(field.transform) +
+		          ", \"source-id\": " + std::to_string(field.source_id) +
+		          ", \"field-id\": " + std::to_string(field.field_id) + "}";
+	}
+	return "{\"spec-id\": " + std::to_string(spec.spec_id) + ", \"fields\": [" + fields + "]}";
 }
 
-std::string SortOrderJSON(const std::vector<std::string> &keys,
-                          const IcebergSchema &schema, int32_t order_id) {
-  std::string fields;
-  for (auto &key_sql : keys) {
-    auto key = KeyParser(key_sql).Parse();
-    auto transform = TransformOf(key);
-    auto &source = FindPath(schema, key.column);
-    fields += (fields.empty() ? "" : ", ") + std::string("{\"transform\": ") +
-              JsonQuote(transform) +
-              ", \"source-id\": " + std::to_string(source.id) +
-              ", \"direction\": \"asc\", \"null-order\": \"nulls-last\"}";
-  }
-  return "{\"order-id\": " + std::to_string(order_id) + ", \"fields\": [" +
-         fields + "]}";
+std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id) {
+	std::string fields;
+	for (auto &key_sql : keys) {
+		auto key = KeyParser(key_sql).Parse();
+		auto transform = TransformOf(key);
+		auto &source = FindPath(schema, key.column);
+		fields += (fields.empty() ? "" : ", ") + std::string("{\"transform\": ") + JsonQuote(transform) +
+		          ", \"source-id\": " + std::to_string(source.id) +
+		          ", \"direction\": \"asc\", \"null-order\": \"nulls-last\"}";
+	}
+	return "{\"order-id\": " + std::to_string(order_id) + ", \"fields\": [" + fields + "]}";
 }
 
-std::string PartitionResultType(const IcebergPartitionField &field,
-                                const IcebergSchema &schema) {
-  auto &transform = field.transform;
-  if (transform == "year" || transform == "month" || transform == "hour" ||
-      StartsWith(transform, "bucket")) {
-    return "INTEGER";
-  }
-  if (transform == "day") {
-    return "DATE";
-  }
-  auto source = schema.FindColumn(field.source_id);
-  if (!source) {
-    throw InvalidInputException("The source column of partition field '" +
-                                field.name + "' is not in the schema");
-  }
-  return source->duckdb_type;
+std::string PartitionResultType(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	auto &transform = field.transform;
+	if (transform == "year" || transform == "month" || transform == "hour" || StartsWith(transform, "bucket")) {
+		return "INTEGER";
+	}
+	if (transform == "day") {
+		return "DATE";
+	}
+	auto source = schema.FindColumn(field.source_id);
+	if (!source) {
+		throw InvalidInputException("The source column of partition field '" + field.name + "' is not in the schema");
+	}
+	return source->duckdb_type;
 }
 
-std::string PartitionExpression(const IcebergPartitionField &field,
-                                const IcebergSchema &schema) {
-  std::string column;
-  for (auto &name : SourcePath(field, schema)) {
-    column += (column.empty() ? "" : ".") + SQLIdentifier(name);
-  }
-  auto &transform = field.transform;
-  if (transform == "identity") {
-    return column;
-  }
-  if (transform == "void") {
-    return "CAST(NULL AS " + PartitionResultType(field, schema) + ")";
-  }
-  if (StartsWith(transform, "bucket")) {
-    return "iceberg_bucket(" + TransformParameter(transform) + ", " + column +
-           ")";
-  }
-  if (StartsWith(transform, "truncate")) {
-    return "iceberg_truncate(" + TransformParameter(transform) + ", " + column +
-           ")";
-  }
-  // temporal transforms are computed in UTC
-  auto utc = "make_timestamp(epoch_us(" + column + "))";
-  if (transform == "year") {
-    return "CAST(year(" + utc + ") - 1970 AS INTEGER)";
-  }
-  if (transform == "month") {
-    return "CAST((year(" + utc + ") - 1970) * 12 + month(" + utc +
-           ") - 1 AS INTEGER)";
-  }
-  if (transform == "day") {
-    return "CAST(" + utc + " AS DATE)";
-  }
-  if (transform == "hour") {
-    return "CAST(floor(epoch_us(" + column + ") / 3600000000.0) AS INTEGER)";
-  }
-  throw NotImplementedException("Writing with the partition transform '" +
-                                transform + "' is not supported");
+std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	std::string column;
+	for (auto &name : SourcePath(field, schema)) {
+		column += (column.empty() ? "" : ".") + SQLIdentifier(name);
+	}
+	auto &transform = field.transform;
+	if (transform == "identity") {
+		return column;
+	}
+	if (transform == "void") {
+		return "CAST(NULL AS " + PartitionResultType(field, schema) + ")";
+	}
+	if (StartsWith(transform, "bucket")) {
+		return "iceberg_bucket(" + TransformParameter(transform) + ", " + column + ")";
+	}
+	if (StartsWith(transform, "truncate")) {
+		return "iceberg_truncate(" + TransformParameter(transform) + ", " + column + ")";
+	}
+	// temporal transforms are computed in UTC
+	auto utc = "make_timestamp(epoch_us(" + column + "))";
+	if (transform == "year") {
+		return "CAST(year(" + utc + ") - 1970 AS INTEGER)";
+	}
+	if (transform == "month") {
+		return "CAST((year(" + utc + ") - 1970) * 12 + month(" + utc + ") - 1 AS INTEGER)";
+	}
+	if (transform == "day") {
+		return "CAST(" + utc + " AS DATE)";
+	}
+	if (transform == "hour") {
+		return "CAST(floor(epoch_us(" + column + ") / 3600000000.0) AS INTEGER)";
+	}
+	throw NotImplementedException("Writing with the partition transform '" + transform + "' is not supported");
 }
 
-std::string PartitionSourceStatsKey(const IcebergPartitionField &field,
-                                    const IcebergSchema &schema) {
-  std::string key;
-  for (auto &name : SourcePath(field, schema)) {
-    key += (key.empty() ? "" : ".") + SQLIdentifier(name);
-  }
-  return key;
+std::string PartitionSourceStatsKey(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	std::string key;
+	for (auto &name : SourcePath(field, schema)) {
+		key += (key.empty() ? "" : ".") + SQLIdentifier(name);
+	}
+	return key;
 }
 
 } // namespace iceberg_v2
