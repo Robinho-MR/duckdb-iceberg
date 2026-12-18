@@ -30,6 +30,7 @@ set(ICEBERG_EXTENSION_FILES
     src/v2/iceberg_v2_functions.cpp
     src/v2/iceberg_v2_manifest.cpp
     src/v2/iceberg_v2_metadata.cpp
+    src/v2/iceberg_v2_partition.cpp
     src/v2/iceberg_v2_scan.cpp
     src/v2/iceberg_v2_transform.cpp
     src/v2/iceberg_v2_util.cpp
