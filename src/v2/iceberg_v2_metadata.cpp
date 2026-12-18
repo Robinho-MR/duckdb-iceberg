@@ -63,7 +63,7 @@ IcebergOptions IcebergOptions::FromArguments(FunctionBindInput &input) {
 				options.snapshot_id = static_cast<int64_t>(value.Get<uint64_t>());
 			} else {
 				options.snapshot_source = SnapshotSource::FROM_TIMESTAMP;
-				options.snapshot_timestamp_ms = value.Get<timestamp_ms_t>().millis;
+				options.snapshot_timestamp_ms = TimestampMillis(value);
 			}
 		}
 	}
@@ -629,6 +629,14 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 				yyjson_val *field;
 				yyjson_arr_foreach(fields, field_idx, field_max, field) {
 					sort_order.source_ids.push_back(static_cast<int32_t>(GetOptInt(field, "source-id").value_or(-1)));
+					auto text = [&](const char *key, const char *fallback) {
+						auto value = Get(field, key);
+						return value && yyjson_is_str(value) ? std::string(yyjson_get_str(value))
+						                                     : std::string(fallback);
+					};
+					sort_order.transforms.push_back(text("transform", "identity"));
+					sort_order.directions.push_back(text("direction", "asc"));
+					sort_order.null_orders.push_back(text("null-order", "nulls-first"));
 				}
 			}
 			metadata.sort_orders.push_back(std::move(sort_order));

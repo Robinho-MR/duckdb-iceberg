@@ -320,17 +320,44 @@ std::string PartitionResultType(const IcebergPartitionField &field, const Iceber
 	return source->duckdb_type;
 }
 
+std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &schema) {
+	std::string result;
+	for (idx_t i = 0; i < order.source_ids.size() && i < order.transforms.size(); i++) {
+		IcebergPartitionField field;
+		field.source_id = order.source_ids[i];
+		field.transform = order.transforms[i];
+		field.name = "sort_" + std::to_string(i);
+		if (field.transform == "void") {
+			continue;
+		}
+		result += (result.empty() ? "" : ", ") + PartitionExpression(field, schema) +
+		          (Lower(order.directions[i]) == "desc" ? " DESC" : " ASC") +
+		          (Lower(order.null_orders[i]) == "nulls-last" ? " NULLS LAST" : " NULLS FIRST");
+	}
+	return result;
+}
+
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema) {
 	std::string column;
 	for (auto &name : SourcePath(field, schema)) {
 		column += (column.empty() ? "" : ".") + SQLIdentifier(name);
 	}
 	auto &transform = field.transform;
+	if (transform == "void") {
+		return "CAST(NULL AS " + PartitionResultType(field, schema) + ")";
+	}
+	// the column as the table stores it, also when a CREATE TABLE ... AS writes a query of other types
+	auto source = schema.FindColumn(field.source_id);
+	if (source && source->children.empty()) {
+		column = "CAST(" + column + " AS " + source->duckdb_type + ")";
+	}
 	if (transform == "identity") {
 		return column;
 	}
-	if (transform == "void") {
-		return "CAST(NULL AS " + PartitionResultType(field, schema) + ")";
+	if (source && source->type == "timestamptz_ns") {
+		column = "CAST(" + column + " AS TIMESTAMPTZ)";
+	} else if (source && source->type == "timestamp_ns") {
+		column = "CAST(" + column + " AS TIMESTAMP)";
 	}
 	if (StartsWith(transform, "bucket")) {
 		return "iceberg_bucket(" + TransformParameter(transform) + ", " + column + ")";

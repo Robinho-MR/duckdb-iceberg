@@ -63,6 +63,8 @@ int64_t GetInt(const Value &value, int64_t null_value = -1);
 std::string GetText(const Value &value);
 //! The child of a struct value by name, or nullopt
 std::optional<Value> StructGet(const Value &value, const std::string &name);
+//! The milliseconds since the epoch of a timestamp, rounded down
+int64_t TimestampMillis(const Value &value);
 
 //! A TIMESTAMP_MS as DuckDB prints it
 std::string FormatTimestampMs(int64_t timestamp_ms);
@@ -141,6 +143,10 @@ struct IcebergSortOrder {
 	int32_t order_id = 0;
 	//! The source column of each field
 	std::vector<int32_t> source_ids;
+	//! The transform, direction and null order of each field
+	std::vector<std::string> transforms;
+	std::vector<std::string> directions;
+	std::vector<std::string> null_orders;
 };
 
 struct IcebergSnapshot {
@@ -323,6 +329,8 @@ std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSch
 std::string PartitionResultType(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! SQL computing the value of a partition field from the columns of a row
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema);
+//! The ORDER BY list that sorts rows by a sort order, empty for an unsorted order
+std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &schema);
 //! The key of the source column of a partition field in the column statistics
 //! of a parquet COPY ... (RETURN_STATS), e.g. `"s"."a"`
 std::string PartitionSourceStatsKey(const IcebergPartitionField &field, const IcebergSchema &schema);
@@ -337,6 +345,9 @@ struct IcebergTableWrite {
 	IcebergPartitionSpec spec;
 	int32_t last_column_id = 0;
 	std::map<std::string, std::string> properties;
+	//! The sort order new files are written in, and its ORDER BY over the columns; unset when unsorted
+	std::optional<int32_t> sort_order_id;
+	std::string order_by;
 };
 
 //! A manifest written, as its manifest list entry describes it
@@ -381,6 +392,8 @@ struct IcebergDataFileWritten {
 	//! The column statistics of a parquet COPY ... (RETURN_STATS), as a SQL
 	//! MAP(VARCHAR, MAP(VARCHAR, VARCHAR))
 	std::string column_statistics;
+	//! The same statistics, by column and statistic
+	std::map<std::string, std::map<std::string, std::string>> statistics;
 	//! The value of each field of the partition spec as text, nullopt for NULL
 	std::vector<std::optional<std::string>> partition;
 	//! For a positional delete file, the data file its deletes are in

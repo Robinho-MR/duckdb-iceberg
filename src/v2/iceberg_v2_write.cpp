@@ -1,6 +1,9 @@
 #include "iceberg_v2.hpp"
 
 #include <chrono>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <cstdio>
 #include <filesystem>
 #include <random>
@@ -197,6 +200,8 @@ struct MetricsField {
 	std::string stats_key;
 	bool floating;
 	std::string mode;
+	//! The Iceberg type of the field
+	std::string type;
 };
 
 void CollectMetricsFields(const IcebergColumn &column, const std::string &stats_prefix, const std::string &name_prefix,
@@ -221,7 +226,440 @@ void CollectMetricsFields(const IcebergColumn &column, const std::string &stats_
 	if (mode == "none") {
 		return;
 	}
-	result.push_back({column.id, stats_key, column.type == "float" || column.type == "double", mode});
+	result.push_back({column.id, stats_key, column.type == "float" || column.type == "double", mode, column.type});
+}
+
+//! The column statistics a parquet COPY ... (RETURN_STATS) reports, from its MAP(VARCHAR, MAP(VARCHAR, VARCHAR))
+std::map<std::string, std::map<std::string, std::string>> StatisticsFromValue(const Value &value) {
+	std::map<std::string, std::map<std::string, std::string>> result;
+	if (value.IsNull()) {
+		return result;
+	}
+	for (idx_t i = 0; i + 1 < value.GetChildCount(); i += 2) {
+		auto column = value.GetChild(i + 1);
+		if (column.IsNull()) {
+			continue;
+		}
+		auto &statistics = result[value.GetChild(i).ToText()];
+		for (idx_t k = 0; k + 1 < column.GetChildCount(); k += 2) {
+			auto statistic = column.GetChild(k + 1);
+			if (!statistic.IsNull()) {
+				statistics[column.GetChild(k).ToText()] = statistic.ToText();
+			}
+		}
+	}
+	return result;
+}
+
+//! The fields whose metrics the manifest of the data files of a table records
+std::vector<MetricsField> DataMetricsFields(const IcebergTableWrite &table) {
+	std::vector<MetricsField> metrics;
+	auto entry = table.properties.find("write.metadata.metrics.default");
+	auto mode = entry != table.properties.end() ? Lower(entry->second) : std::string("truncate(16)");
+	for (auto &column : table.schema.columns) {
+		CollectMetricsFields(column, "", "", table.properties, mode, metrics);
+	}
+	return metrics;
+}
+
+//===--------------------------------------------------------------------===//
+// Bounds in the binary single-value serialization, from the text of the min and max a parquet COPY reports
+//===--------------------------------------------------------------------===//
+template <class T>
+std::string LittleEndian(T value) {
+	std::string result(sizeof(T), '\0');
+	auto bits = static_cast<uint64_t>(value);
+	if (std::is_floating_point<T>::value) {
+		bits = 0;
+		std::memcpy(&bits, &value, sizeof(T));
+	}
+	for (idx_t i = 0; i < sizeof(T); i++) {
+		result[i] = static_cast<char>((bits >> (8 * i)) & 0xFF);
+	}
+	return result;
+}
+
+std::optional<int64_t> ParseInteger(const std::string &text, idx_t &pos, idx_t min_digits, idx_t max_digits) {
+	int64_t result = 0;
+	idx_t digits = 0;
+	while (pos < text.size() && digits < max_digits && text[pos] >= '0' && text[pos] <= '9') {
+		result = result * 10 + (text[pos] - '0');
+		pos++;
+		digits++;
+	}
+	if (digits < min_digits) {
+		return std::nullopt;
+	}
+	return result;
+}
+
+int64_t DaysFromCivil(int64_t year, int64_t month, int64_t day) {
+	year -= month <= 2;
+	auto era = (year >= 0 ? year : year - 399) / 400;
+	auto year_of_era = year - era * 400;
+	auto day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+	auto day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+	return era * 146097 + day_of_era - 719468;
+}
+
+//! A time of day "HH:MM:SS[.fraction]" from `pos`, in nanoseconds
+std::optional<int64_t> ParseTimeOfDay(const std::string &text, idx_t &pos) {
+	auto hour = ParseInteger(text, pos, 2, 2);
+	if (!hour || pos >= text.size() || text[pos++] != ':') {
+		return std::nullopt;
+	}
+	auto minute = ParseInteger(text, pos, 2, 2);
+	if (!minute || pos >= text.size() || text[pos++] != ':') {
+		return std::nullopt;
+	}
+	auto second = ParseInteger(text, pos, 2, 2);
+	if (!second) {
+		return std::nullopt;
+	}
+	int64_t nanos = ((*hour * 60 + *minute) * 60 + *second) * 1000000000;
+	if (pos < text.size() && text[pos] == '.') {
+		pos++;
+		int64_t scale = 100000000;
+		auto start = pos;
+		while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+			nanos += (text[pos] - '0') * scale;
+			scale /= 10;
+			pos++;
+		}
+		if (pos == start) {
+			return std::nullopt;
+		}
+	}
+	return nanos;
+}
+
+//! A date, time or timestamp as DuckDB prints it: (days since the epoch, nanoseconds of the day in UTC)
+std::optional<std::pair<int64_t, int64_t>> ParseTemporal(const std::string &text, bool date, bool time) {
+	idx_t pos = 0;
+	int64_t days = 0;
+	int64_t nanos = 0;
+	if (!time) {
+		auto year = ParseInteger(text, pos, 4, 9);
+		if (!year || pos >= text.size() || text[pos++] != '-') {
+			return std::nullopt;
+		}
+		auto month = ParseInteger(text, pos, 2, 2);
+		if (!month || pos >= text.size() || text[pos++] != '-') {
+			return std::nullopt;
+		}
+		auto day = ParseInteger(text, pos, 2, 2);
+		if (!day) {
+			return std::nullopt;
+		}
+		days = DaysFromCivil(*year, *month, *day);
+		if (date) {
+			return pos == text.size() ? std::optional<std::pair<int64_t, int64_t>>({days, 0}) : std::nullopt;
+		}
+		if (pos >= text.size() || (text[pos] != ' ' && text[pos] != 'T')) {
+			return std::nullopt;
+		}
+		pos++;
+	}
+	auto time_of_day = ParseTimeOfDay(text, pos);
+	if (!time_of_day) {
+		return std::nullopt;
+	}
+	nanos = *time_of_day;
+	if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+		auto sign = text[pos++] == '-' ? -1 : 1;
+		auto hours = ParseInteger(text, pos, 2, 2);
+		if (!hours) {
+			return std::nullopt;
+		}
+		int64_t minutes = 0;
+		if (pos < text.size() && text[pos] == ':') {
+			pos++;
+			auto parsed = ParseInteger(text, pos, 2, 2);
+			if (!parsed) {
+				return std::nullopt;
+			}
+			minutes = *parsed;
+		}
+		nanos -= sign * (*hours * 60 + minutes) * 60 * 1000000000;
+	}
+	if (pos != text.size()) {
+		return std::nullopt;
+	}
+	return std::make_pair(days, nanos);
+}
+
+//! The big-endian two's complement of the unscaled value of a decimal, in as few bytes as possible
+std::optional<std::string> DecimalBytes(const std::string &text) {
+	uint8_t bytes[16] = {};
+	bool negative = false;
+	bool any_digit = false;
+	for (idx_t i = 0; i < text.size(); i++) {
+		auto c = text[i];
+		if (i == 0 && c == '-') {
+			negative = true;
+			continue;
+		}
+		if (c == '.') {
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			return std::nullopt;
+		}
+		any_digit = true;
+		uint32_t carry = static_cast<uint32_t>(c - '0');
+		for (idx_t b = 16; b-- > 0;) {
+			auto value = static_cast<uint32_t>(bytes[b]) * 10 + carry;
+			bytes[b] = static_cast<uint8_t>(value & 0xFF);
+			carry = value >> 8;
+		}
+	}
+	if (!any_digit) {
+		return std::nullopt;
+	}
+	if (negative) {
+		uint32_t carry = 1;
+		for (idx_t b = 16; b-- > 0;) {
+			auto value = static_cast<uint32_t>(static_cast<uint8_t>(~bytes[b])) + carry;
+			bytes[b] = static_cast<uint8_t>(value & 0xFF);
+			carry = value >> 8;
+		}
+	}
+	idx_t start = 0;
+	while (start < 15 &&
+	       ((bytes[start] == 0 && !(bytes[start + 1] & 0x80)) || (bytes[start] == 0xFF && (bytes[start + 1] & 0x80)))) {
+		start++;
+	}
+	return std::string(reinterpret_cast<const char *>(bytes + start), 16 - start);
+}
+
+std::optional<std::string> HexToBytes(const std::string &text) {
+	if (text.size() % 2 != 0) {
+		return std::nullopt;
+	}
+	auto digit = [](char c) -> int {
+		if (c >= '0' && c <= '9') {
+			return c - '0';
+		}
+		if (c >= 'a' && c <= 'f') {
+			return c - 'a' + 10;
+		}
+		if (c >= 'A' && c <= 'F') {
+			return c - 'A' + 10;
+		}
+		return -1;
+	};
+	std::string result;
+	for (idx_t i = 0; i < text.size(); i += 2) {
+		auto high = digit(text[i]);
+		auto low = digit(text[i + 1]);
+		if (high < 0 || low < 0) {
+			return std::nullopt;
+		}
+		result += static_cast<char>(high * 16 + low);
+	}
+	return result;
+}
+
+//! The code points of UTF-8 text, nullopt if it is not valid UTF-8
+std::optional<std::vector<uint32_t>> DecodeUTF8(const std::string &text) {
+	std::vector<uint32_t> result;
+	for (idx_t i = 0; i < text.size();) {
+		auto byte = static_cast<uint8_t>(text[i]);
+		idx_t length = byte < 0x80 ? 1 : (byte >> 5) == 6 ? 2 : (byte >> 4) == 14 ? 3 : (byte >> 3) == 30 ? 4 : 0;
+		if (length == 0 || i + length > text.size()) {
+			return std::nullopt;
+		}
+		uint32_t code_point = length == 1 ? byte : byte & (0xFF >> (length + 1));
+		for (idx_t k = 1; k < length; k++) {
+			code_point = (code_point << 6) | (static_cast<uint8_t>(text[i + k]) & 0x3F);
+		}
+		result.push_back(code_point);
+		i += length;
+	}
+	return result;
+}
+
+std::string EncodeUTF8(const std::vector<uint32_t> &code_points) {
+	std::string result;
+	for (auto code_point : code_points) {
+		if (code_point < 0x80) {
+			result += static_cast<char>(code_point);
+		} else if (code_point < 0x800) {
+			result += static_cast<char>(0xC0 | (code_point >> 6));
+			result += static_cast<char>(0x80 | (code_point & 0x3F));
+		} else if (code_point < 0x10000) {
+			result += static_cast<char>(0xE0 | (code_point >> 12));
+			result += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
+			result += static_cast<char>(0x80 | (code_point & 0x3F));
+		} else {
+			result += static_cast<char>(0xF0 | (code_point >> 18));
+			result += static_cast<char>(0x80 | ((code_point >> 12) & 0x3F));
+			result += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
+			result += static_cast<char>(0x80 | (code_point & 0x3F));
+		}
+	}
+	return result;
+}
+
+//! Truncates a string bound to `length` code points; an upper bound then gets its last code point incremented
+std::optional<std::string> TruncateString(const std::string &text, int64_t length, bool upper) {
+	auto code_points = DecodeUTF8(text);
+	if (!code_points) {
+		return std::nullopt;
+	}
+	if (length < 0 || code_points->size() <= static_cast<idx_t>(length)) {
+		return text;
+	}
+	code_points->resize(static_cast<idx_t>(length));
+	if (!upper) {
+		return EncodeUTF8(*code_points);
+	}
+	while (!code_points->empty()) {
+		auto next = code_points->back() + 1;
+		if (next >= 0xD800 && next <= 0xDFFF) {
+			next = 0xE000;
+		}
+		if (next <= 0x10FFFF) {
+			code_points->back() = next;
+			return EncodeUTF8(*code_points);
+		}
+		code_points->pop_back();
+	}
+	return std::nullopt;
+}
+
+std::optional<std::string> TruncateBinary(std::string bytes, int64_t length, bool upper) {
+	if (length < 0 || bytes.size() <= static_cast<idx_t>(length)) {
+		return bytes;
+	}
+	bytes.resize(static_cast<idx_t>(length));
+	if (!upper) {
+		return bytes;
+	}
+	while (!bytes.empty()) {
+		auto last = static_cast<uint8_t>(bytes.back());
+		if (last != 0xFF) {
+			bytes.back() = static_cast<char>(last + 1);
+			return bytes;
+		}
+		bytes.pop_back();
+	}
+	return std::nullopt;
+}
+
+//! The bound of a field in the binary single-value serialization from the text of its min or max, nullopt when it
+//! has none
+std::optional<std::string> EncodeBound(const MetricsField &field, const std::string &text, bool upper) {
+	auto &type = field.type;
+	if (field.mode == "counts") {
+		return std::nullopt;
+	}
+	int64_t truncate = -1;
+	if (StartsWith(field.mode, "truncate(")) {
+		truncate = std::stoll(field.mode.substr(9));
+	} else if (field.mode != "full") {
+		return std::nullopt;
+	}
+	try {
+		if (type == "boolean") {
+			return std::string(1, text == "1" || text == "true" ? '\1' : '\0');
+		} else if (type == "int") {
+			return LittleEndian<int32_t>(static_cast<int32_t>(std::stoll(text)));
+		} else if (type == "long") {
+			return LittleEndian<int64_t>(std::stoll(text));
+		} else if (type == "float" || type == "double") {
+			auto value = std::strtod(text.c_str(), nullptr);
+			if (std::isnan(value)) {
+				return std::nullopt;
+			}
+			if (type == "float") {
+				return LittleEndian<float>(static_cast<float>(value));
+			}
+			return LittleEndian<double>(value);
+		} else if (type == "date") {
+			auto parsed = ParseTemporal(text, true, false);
+			return parsed ? std::optional<std::string>(LittleEndian<int32_t>(static_cast<int32_t>(parsed->first)))
+			              : std::nullopt;
+		} else if (type == "time") {
+			auto parsed = ParseTemporal(text, false, true);
+			return parsed ? std::optional<std::string>(LittleEndian<int64_t>(parsed->second / 1000)) : std::nullopt;
+		} else if (type == "timestamp" || type == "timestamptz" || type == "timestamp_ns" || type == "timestamptz_ns") {
+			auto parsed = ParseTemporal(text, false, false);
+			if (!parsed) {
+				return std::nullopt;
+			}
+			auto nanos = type == "timestamp_ns" || type == "timestamptz_ns";
+			auto per_day = nanos ? int64_t(86400000000000) : int64_t(86400000000);
+			auto of_day = nanos ? parsed->second : parsed->second / 1000;
+			auto limit = std::numeric_limits<int64_t>::max() / per_day - 1;
+			if (parsed->first > limit || parsed->first < -limit) {
+				return std::nullopt;
+			}
+			return LittleEndian<int64_t>(parsed->first * per_day + of_day);
+		} else if (type == "string") {
+			return TruncateString(text, truncate, upper);
+		} else if (type == "uuid") {
+			std::string hex;
+			for (auto c : text) {
+				if (c != '-') {
+					hex += c;
+				}
+			}
+			auto bytes = HexToBytes(hex);
+			return bytes && bytes->size() == 16 ? bytes : std::nullopt;
+		} else if (type == "binary" || StartsWith(type, "fixed")) {
+			auto bytes = HexToBytes(text);
+			if (!bytes) {
+				return std::nullopt;
+			}
+			return TruncateBinary(*bytes, truncate, upper);
+		} else if (StartsWith(type, "decimal")) {
+			return DecimalBytes(text);
+		}
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+	return std::nullopt;
+}
+
+std::string BlobLiteral(const std::string &bytes) {
+	static constexpr const char *DIGITS = "0123456789ABCDEF";
+	std::string result = "'";
+	for (auto c : bytes) {
+		auto byte = static_cast<uint8_t>(c);
+		result += "\\x";
+		result += DIGITS[byte >> 4];
+		result += DIGITS[byte & 15];
+	}
+	return result + "'::BLOB";
+}
+
+//! The lower or upper bounds of a file as a SQL MAP(INTEGER, BLOB)
+std::string BoundsMap(const std::vector<MetricsField> &fields, const IcebergDataFileWritten &file, bool upper) {
+	std::string entries;
+	if (file.referenced_data_file) {
+		// a positional delete file of a single data file
+		entries = "2147483546: " + BlobLiteral(*file.referenced_data_file);
+	} else {
+		for (auto &field : fields) {
+			auto stats = file.statistics.find(field.stats_key);
+			if (stats == file.statistics.end()) {
+				continue;
+			}
+			auto text = stats->second.find(upper ? "max" : "min");
+			if (text == stats->second.end()) {
+				continue;
+			}
+			auto bound = EncodeBound(field, text->second, upper);
+			if (bound) {
+				entries += (entries.empty() ? "" : ", ") + std::to_string(field.id) + ": " + BlobLiteral(*bound);
+			}
+		}
+	}
+	if (entries.empty()) {
+		return "NULL::MAP(INTEGER, BLOB)";
+	}
+	return "CAST(MAP {" + entries + "} AS MAP(INTEGER, BLOB))";
 }
 
 //! A MAP(INTEGER, BIGINT) of a statistic of the fields, from the
@@ -513,17 +951,18 @@ std::string PartitionTupleSQL(const IcebergTableWrite &table, const IcebergDataF
 }
 
 std::string DataFilesRelation(const IcebergTableWrite &table, const std::vector<IcebergDataFileWritten> &files) {
+	auto metrics = DataMetricsFields(table);
 	std::string rows;
 	for (auto &file : files) {
 		rows += (rows.empty() ? "" : ", ") + std::string("(") + SQLString(file.path) + ", " +
 		        std::to_string(file.record_count) + ", " + std::to_string(file.file_size) + ", " +
 		        file.column_statistics + ", " + PartitionTupleSQL(table, file) + ", " +
 		        (file.referenced_data_file ? SQLString(*file.referenced_data_file) : std::string("NULL")) +
-		        "::VARCHAR)";
+		        "::VARCHAR, " + BoundsMap(metrics, file, false) + ", " + BoundsMap(metrics, file, true) + ")";
 	}
 	return "(SELECT * FROM (VALUES " + rows +
 	       ") t(file_path, record_count, file_size, column_statistics, "
-	       "partition_tuple, referenced_data_file))";
+	       "partition_tuple, referenced_data_file, lower_bounds, upper_bounds))";
 }
 
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties) {
@@ -550,14 +989,10 @@ std::string CastToSchema(const IcebergSchema &schema) {
 
 std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapshot_id, const std::string &files,
                                  bool deletes) {
-	std::vector<MetricsField> metrics;
-	auto entry = table.properties.find("write.metadata.metrics.default");
-	auto mode = entry != table.properties.end() ? Lower(entry->second) : std::string("truncate(16)");
 	// the metrics of a delete file are those of its file_path and pos, which are optional
-	for (auto &column : table.schema.columns) {
-		if (!deletes) {
-			CollectMetricsFields(column, "", "", table.properties, mode, metrics);
-		}
+	std::vector<MetricsField> metrics;
+	if (!deletes) {
+		metrics = DataMetricsFields(table);
 	}
 	std::string data_file = "{'file_path': file_path, 'file_format': 'PARQUET', 'partition': "
 	                        "partition_tuple, "
@@ -567,10 +1002,12 @@ std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapsho
 	data_file += ", 'value_counts': " + MetricsMap(metrics, "num_values");
 	data_file += ", 'null_value_counts': " + MetricsMap(metrics, "null_count");
 	data_file += ", 'nan_value_counts': " + MetricsMap(metrics, "nan_count");
-	data_file += ", 'lower_bounds': NULL::MAP(INTEGER, BLOB), 'upper_bounds': "
-	             "NULL::MAP(INTEGER, BLOB)"
+	auto sort_order_id = table.sort_order_id && !deletes ? std::to_string(*table.sort_order_id) : "NULL";
+	data_file += ", 'lower_bounds': lower_bounds, 'upper_bounds': upper_bounds"
 	             ", 'split_offsets': NULL::BIGINT[], 'equality_ids': "
-	             "NULL::INTEGER[], 'sort_order_id': 0"
+	             "NULL::INTEGER[], 'sort_order_id': " +
+	             sort_order_id +
+	             "::INTEGER"
 	             ", 'content': " +
 	             std::string(deletes ? "1, 'referenced_data_file': referenced_data_file::VARCHAR"
 	                                 : "0, 'referenced_data_file': NULL::VARCHAR");
@@ -946,7 +1383,9 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 			std::string options = ParquetWriteOptions(table.schema, table.properties) + ", RETURN_STATS";
 			if (target_size != table.properties.end()) {
 				target = data_dir;
-				options += ", FILE_SIZE_BYTES " + SQLString(target_size->second) +
+				auto &size = target_size->second;
+				auto digits = !size.empty() && size.find_first_not_of("0123456789") == std::string::npos;
+				options += ", FILE_SIZE_BYTES " + (digits ? size : SQLString(size)) +
 				           ", FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
 			} else {
 				fs.CreateDirectory(data_dir);
@@ -970,6 +1409,7 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 				file.record_count = GetInt(stats[1]);
 				file.file_size = GetInt(stats[2]);
 				file.column_statistics = "CAST(" + stats[4].ToSQLString() + " AS MAP(VARCHAR, MAP(VARCHAR, VARCHAR)))";
+				file.statistics = StatisticsFromValue(stats[4]);
 				file_size += file.file_size;
 				if (target_size != table.properties.end()) {
 					files_written.push_back(file.path);

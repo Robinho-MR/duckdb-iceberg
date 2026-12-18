@@ -172,6 +172,20 @@ std::string GetText(const Value &value) {
 	return value.ToText();
 }
 
+int64_t TimestampMillis(const Value &value) {
+	auto floor_millis = [](int64_t micros) {
+		return micros / 1000 - (micros % 1000 < 0 ? 1 : 0);
+	};
+	switch (value.GetLogicalType().GetTypeId()) {
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return floor_millis(value.Get<timestamp_tz_t>().micros);
+	case LogicalTypeId::TIMESTAMP:
+		return floor_millis(value.Get<timestamp_t>().micros);
+	default:
+		return value.Get<timestamp_ms_t>().millis;
+	}
+}
+
 std::optional<Value> StructGet(const Value &value, const std::string &name) {
 	if (value.IsNull()) {
 		return std::nullopt;

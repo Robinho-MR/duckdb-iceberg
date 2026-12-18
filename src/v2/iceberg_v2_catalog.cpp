@@ -957,7 +957,7 @@ IcebergOptions AtClauseOptions(const AtClause *at_clause) {
 		options.snapshot_id = value.Get<int64_t>();
 	} else if (unit == "timestamp") {
 		options.snapshot_source = SnapshotSource::FROM_TIMESTAMP;
-		options.snapshot_timestamp_ms = value.Get<timestamp_ms_t>().millis;
+		options.snapshot_timestamp_ms = TimestampMillis(value);
 	} else {
 		throw NotImplementedException("Unit '" + unit + "' for time travel is not supported");
 	}
@@ -1068,6 +1068,14 @@ IcebergTableWrite TableWrite(const IcebergTableMetadata &metadata) {
 	result.spec = metadata.GetPartitionSpec(metadata.default_spec_id);
 	result.last_column_id = metadata.last_column_id;
 	result.properties = metadata.properties;
+	for (auto &order : metadata.sort_orders) {
+		if (order.order_id == metadata.default_sort_order_id && !order.source_ids.empty()) {
+			result.order_by = SortOrderBy(order, result.schema);
+			if (!result.order_by.empty()) {
+				result.sort_order_id = order.order_id;
+			}
+		}
+	}
 	return result;
 }
 
@@ -1234,7 +1242,10 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	input.SetWriteOption("FIELD_IDS", ParquetFieldIdsValue(factory, schema));
 	auto target_size = properties.find("write.target-file-size-bytes");
 	if (target_size != properties.end() && !partitioned) {
-		input.SetWriteOption("FILE_SIZE_BYTES", Value::Create(factory, varchar_t(target_size->second)));
+		auto &size = target_size->second;
+		auto digits = !size.empty() && size.find_first_not_of("0123456789") == std::string::npos;
+		input.SetWriteOption("FILE_SIZE_BYTES", digits ? Value::Create(factory, static_cast<int64_t>(std::stoll(size)))
+		                                               : Value::Create(factory, varchar_t(size)));
 	}
 	for (auto &option : ParquetPropertyOptions(schema, properties)) {
 		input.SetWriteOption(option.first, Value::Create(factory, varchar_t(option.second)));
@@ -1323,6 +1334,7 @@ std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql,
 				copied.statistics[column.first][statistic.first] = statistic.second.ToText();
 			}
 		}
+		copied.file.statistics = copied.statistics;
 		if (stats.size() > 5) {
 			for (auto &key : MapEntries(stats[5])) {
 				copied.partition_keys[key.first] = key.second.ToText();
@@ -1362,6 +1374,7 @@ public:
 			written.record_count = static_cast<int64_t>(file.row_count);
 			written.file_size = static_cast<int64_t>(file.file_size);
 			written.column_statistics = ColumnStatisticsSQL(file.column_statistics);
+			written.statistics = file.column_statistics;
 			written.partition =
 			    PartitionValues(spec, schema, file.column_statistics, file.partition_keys, file.row_count);
 			files.push_back(std::move(written));
@@ -1437,6 +1450,9 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 	CheckWritable(metadata, name);
 	auto write = TableWrite(metadata);
 	PlanWrite(input, write.schema, write.spec, write.properties, DataDirectory(metadata), false);
+	if (!write.order_by.empty()) {
+		input.SetOrderBy(write.order_by);
+	}
 }
 
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
@@ -1691,8 +1707,9 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			copy_options += ", PARTITION_BY (" + partition_by +
 			                "), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
 		}
-		auto sql =
-		    "COPY (SELECT " + select + " FROM __iceberg_rows) TO " + SQLString(target) + " (" + copy_options + ")";
+		auto order_by = write.order_by.empty() ? std::string() : " ORDER BY " + write.order_by;
+		auto sql = "COPY (SELECT " + select + " FROM __iceberg_rows" + order_by + ") TO " + SQLString(target) + " (" +
+		           copy_options + ")";
 		for (auto &copied : CopyRows(connection, sql, rows, names, directory)) {
 			copied.file.partition = PartitionValues(write.spec, write.schema, copied.statistics, copied.partition_keys,
 			                                        static_cast<idx_t>(copied.file.record_count));
@@ -2032,6 +2049,26 @@ void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	// the table has no location yet: the begin of the modification sets the path
 	// once the catalog created it
 	PlanWrite(input, schema, spec, options.properties, "iceberg-table-location-of-create-table-as", true);
+	std::vector<std::string> sort_keys;
+	for (auto &key : input.GetKeys(TableClause::SORTED_BY)) {
+		sort_keys.emplace_back(key);
+	}
+	if (!sort_keys.empty()) {
+		JsonDocument doc(SortOrderJSON(sort_keys, schema, 1), "sort order");
+		IcebergSortOrder order;
+		size_t index, max;
+		yyjson_val *field;
+		yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "fields"), index, max, field) {
+			order.source_ids.push_back(static_cast<int32_t>(JsonInt(field, "source-id", -1)));
+			order.transforms.push_back(JsonString(field, "transform"));
+			order.directions.push_back(JsonString(field, "direction"));
+			order.null_orders.push_back(JsonString(field, "null-order"));
+		}
+		auto order_by = SortOrderBy(order, schema);
+		if (!order_by.empty()) {
+			input.SetOrderBy(order_by);
+		}
+	}
 }
 
 void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
@@ -2590,6 +2627,8 @@ void VerifyNotReservedProperty(const std::string &key, const std::string &functi
 	}
 }
 
+std::map<std::string, std::string> SchemaProperties(Context &context, const CatalogObject &object);
+
 //! A call that sets or removes properties of a table or schema in the transaction
 struct PropertyChange {
 	std::string name;
@@ -2697,7 +2736,9 @@ void PropertyChangeInit(TableFunction::InitGlobalInput &input) {
 		for (auto &removal : change.removals) {
 			pending.second[removal] = std::nullopt;
 		}
-		state.count = static_cast<int64_t>(change.updates.empty() ? change.removals.size() : change.updates.size());
+	}
+	if (!change.table) {
+		state.count = static_cast<int64_t>(SchemaProperties(context, *object).size());
 	}
 	input.SetGlobalState<PropertyChangeState>(state);
 }
@@ -2814,18 +2855,12 @@ void RollbackToSnapshotExec(TableFunction::ExecInput &input) {
 }
 
 //! The properties of a schema, with the changes of the transaction
-void SchemaPropertiesBindReplace(TableFunction::BindReplaceInput &input) {
-	auto &context = input.GetContext();
-	auto name = ArgumentText(input, 0);
-	auto object = FindCatalogObject(context, name, false);
-	if (!object) {
-		throw InvalidInputException("Cannot call iceberg_schema_properties on a schema of a non-iceberg catalog");
-	}
-	auto &database = *object->database;
+std::map<std::string, std::string> SchemaProperties(Context &context, const CatalogObject &object) {
+	auto &database = *object.database;
 	auto response =
-	    Request(context, database.options, database.Url("namespaces/" + object->schema->encoded), false, true);
+	    Request(context, database.options, database.Url("namespaces/" + object.schema->encoded), false, true);
 	if (response.missing) {
-		throw CatalogError("Schema with name " + std::string(object->schema->GetName()) + " does not exist!");
+		throw CatalogError("Schema with name " + std::string(object.schema->GetName()) + " does not exist!");
 	}
 	std::map<std::string, std::string> properties;
 	JsonDocument doc(response.body, "namespace");
@@ -2834,21 +2869,29 @@ void SchemaPropertiesBindReplace(TableFunction::BindReplaceInput &input) {
 	yyjson_obj_foreach(yyjson_obj_get(doc.Root(), "properties"), index, max, key, value) {
 		properties[yyjson_get_str(key)] = yyjson_is_str(value) ? yyjson_get_str(value) : JsonWrite(value);
 	}
-	{
-		auto &transaction = *object->transaction;
-		std::lock_guard<std::mutex> guard(transaction.lock);
-		auto pending = transaction.schema_properties.find(std::string(object->schema->GetName()));
-		if (pending != transaction.schema_properties.end()) {
-			for (auto &change : pending->second.second) {
-				if (change.second) {
-					properties[change.first] = *change.second;
-				} else {
-					properties.erase(change.first);
-				}
+	auto &transaction = *object.transaction;
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	auto pending = transaction.schema_properties.find(std::string(object.schema->GetName()));
+	if (pending != transaction.schema_properties.end()) {
+		for (auto &change : pending->second.second) {
+			if (change.second) {
+				properties[change.first] = *change.second;
+			} else {
+				properties.erase(change.first);
 			}
 		}
 	}
-	input.ReplaceWithQuery(PropertiesQuery(properties));
+	return properties;
+}
+
+void SchemaPropertiesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto name = ArgumentText(input, 0);
+	auto object = FindCatalogObject(context, name, false);
+	if (!object) {
+		throw InvalidInputException("Cannot call iceberg_schema_properties on a schema of a non-iceberg catalog");
+	}
+	input.ReplaceWithQuery(PropertiesQuery(SchemaProperties(context, *object)));
 }
 
 void UnreachableBind(TableFunction::BindInput &) {
