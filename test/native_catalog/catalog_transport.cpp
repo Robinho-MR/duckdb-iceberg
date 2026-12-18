@@ -3,9 +3,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/database.hpp"
-#include "duckdb/main/database_file_opener.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/extension_helper.hpp"
 
@@ -71,22 +69,6 @@ public:
 	}
 	string GetName() const override {
 		return PROVIDER_NAME;
-	}
-	unique_ptr<HTTPParams> InitializeParameters(ClientContext &context, const string &url) override {
-		CheckOrigin(url);
-		ClientContextFileOpener opener(context);
-		return HTTPUtil::InitializeParameters(&opener, nullptr);
-	}
-	unique_ptr<HTTPParams> InitializeParameters(DatabaseInstance &db, const string &url) override {
-		CheckOrigin(url);
-		DatabaseFileOpener opener(db);
-		return HTTPUtil::InitializeParameters(&opener, nullptr);
-	}
-	unique_ptr<HTTPParams> InitializeParameters(optional_ptr<FileOpener>, optional_ptr<FileOpenerInfo>) override {
-		// HTTPFS casts filesystem-session parameters to its own HTTPFSParams before
-		// making requests. Reject that entry point rather than returning base params
-		// to an incompatible consumer. Iceberg uses the context overload above.
-		throw InvalidInputException("Native Iceberg test catalog does not support HTTP filesystem I/O");
 	}
 	unique_ptr<HTTPClient> InitializeClient(HTTPParams &, const string &origin) override {
 		if (origin != ORIGIN) {
@@ -160,11 +142,9 @@ static void InitializeCatalog(ClientContext &context, const string &input_root) 
 		}
 		return;
 	}
-	// HTTPFS publishes its HTTP provider during loading. Install ours afterwards.
-	ExtensionHelper::AutoLoadExtension(db, "httpfs");
-	if (!db.ExtensionIsLoaded("httpfs")) {
-		throw MissingExtensionException("Native Iceberg test catalog requires httpfs");
-	}
+	// HTTPFS publishes its HTTP provider during loading, so it is loaded first when it is available, and ours is
+	// installed afterwards. Without HTTPFS, the catalog still serves every request.
+	ExtensionHelper::TryAutoLoadExtension(db, "httpfs");
 	// The provider outlives individual connections; do not retain a ClientFileSystem.
 	auto catalog = make_shared_ptr<Catalog>(db.GetFileSystem(), root);
 	config.SetHTTPUtil(make_shared_ptr<IcebergTestHTTPUtil>(std::move(catalog)));
@@ -187,36 +167,36 @@ static unique_ptr<HTTPResponse> ProtocolRequest(ClientContext &context, const ve
 	auto &body = arguments[2];
 	if (method == "GET") {
 		GetRequestInfo request(url, headers, params, nullptr, nullptr);
-		request.try_request = true;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		return session.Request(request);
 	}
 	if (method == "POST") {
 		PostRequestInfo request(url, headers, params, reinterpret_cast<const_data_ptr_t>(body.data()), body.size());
-		request.try_request = true;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		auto result = session.Request(request);
 		result->body = request.buffer_out;
 		return result;
 	}
 	if (method == "DELETE") {
 		DeleteRequestInfo request(url, headers, params);
-		request.try_request = true;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		return session.Request(request);
 	}
 	if (method == "HEAD") {
 		HeadRequestInfo request(url, headers, params);
-		request.try_request = true;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		return session.Request(request);
 	}
 	if (method == "PUT") {
 		string content_type = "application/json";
 		PutRequestInfo request(url, headers, params, reinterpret_cast<const_data_ptr_t>(body.data()), body.size(),
 		                       content_type);
-		request.try_request = true;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		return session.Request(request);
 	}
 	if (method == "OPTIONS") {
 		OptionsRequestInfo request(url, headers, params);
-		request.try_request = true;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		return session.Request(request);
 	}
 	throw InvalidInputException("Unsupported native catalog request method '%s'", method);

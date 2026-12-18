@@ -110,4 +110,5 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	iceberg_v2::RegisterMetadataFunctions(extension, factory);
 	iceberg_v2::RegisterTransformFunctions(extension, factory);
 	iceberg_v2::RegisterCatalog(extension, factory);
+	iceberg_v2::RegisterWriteFunctions(extension, factory);
 }

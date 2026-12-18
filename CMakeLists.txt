@@ -32,7 +32,8 @@ set(ICEBERG_EXTENSION_FILES
     src/v2/iceberg_v2_metadata.cpp
     src/v2/iceberg_v2_scan.cpp
     src/v2/iceberg_v2_transform.cpp
-    src/v2/iceberg_v2_util.cpp)
+    src/v2/iceberg_v2_util.cpp
+    src/v2/iceberg_v2_write.cpp)
 
 build_static_extension_capi_unstable(iceberg "" ${ICEBERG_EXTENSION_FILES})
 target_include_directories(iceberg_extension PRIVATE ${ICEBERG_INCLUDE_DIRS})

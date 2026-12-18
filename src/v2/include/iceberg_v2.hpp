@@ -39,6 +39,8 @@ constexpr const char *DEFAULT_VERSION_HINT_FILE = "version-hint.text";
 //===--------------------------------------------------------------------===//
 std::string SQLString(const std::string &text);
 std::string SQLIdentifier(const std::string &text);
+//! A JSON string literal
+std::string JsonQuote(const std::string &text);
 std::string Lower(std::string text);
 bool EndsWith(const std::string &text, const std::string &suffix);
 bool StartsWith(const std::string &text, const std::string &prefix);
@@ -148,6 +150,9 @@ struct IcebergTableMetadata {
 	std::string table_uuid;
 	std::string location;
 	int64_t last_sequence_number = 0;
+	//! v3 row lineage: the first row id of the next snapshot
+	std::optional<int64_t> next_row_id;
+	int32_t last_column_id = 0;
 	int32_t current_schema_id = 0;
 	std::map<int32_t, IcebergSchema> schemas;
 	int32_t default_spec_id = 0;
@@ -275,8 +280,113 @@ void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTabl
               const IcebergOptions &options);
 
 //===--------------------------------------------------------------------===//
+// Writes
+//===--------------------------------------------------------------------===//
+//! A table being written: unpartitioned, with one schema
+struct IcebergTableWrite {
+	std::string location;
+	std::string table_uuid;
+	int32_t format_version = 2;
+	IcebergSchema schema;
+	int32_t last_column_id = 0;
+	std::map<std::string, std::string> properties;
+};
+
+//! A manifest written, as its manifest list entry describes it
+struct IcebergWrittenManifest {
+	std::string path;
+	int64_t length = 0;
+	int64_t snapshot_id = 0;
+	//! 0 for data, 1 for deletes
+	int32_t content = 0;
+	int64_t sequence_number = 0;
+	int64_t min_sequence_number = 0;
+	int32_t added_files = 0;
+	int32_t existing_files = 0;
+	int32_t deleted_files = 0;
+	int64_t added_rows = 0;
+	int64_t existing_rows = 0;
+	int64_t deleted_rows = 0;
+	std::optional<int64_t> first_row_id;
+};
+
+//! A snapshot to add to the metadata of a table
+struct IcebergNewSnapshot {
+	int64_t snapshot_id = 0;
+	std::optional<int64_t> parent_snapshot_id;
+	int64_t sequence_number = 0;
+	int64_t timestamp_ms = 0;
+	std::string operation;
+	std::string manifest_list;
+	std::vector<std::pair<std::string, std::string>> summary;
+	int32_t schema_id = 0;
+	//! v3 row lineage
+	int64_t first_row_id = 0;
+	int64_t added_rows = 0;
+};
+
+//! A data file written, as a manifest entry records it
+struct IcebergDataFileWritten {
+	std::string path;
+	int64_t record_count = 0;
+	int64_t file_size = 0;
+	//! The column statistics of a parquet COPY ... (RETURN_STATS), as a SQL
+	//! MAP(VARCHAR, MAP(VARCHAR, VARCHAR))
+	std::string column_statistics;
+};
+
+//! The path a manifest records for a file a COPY into `directory` reported
+std::string WrittenFilePath(const std::string &directory, const std::string &reported);
+std::string GenerateUUID();
+int64_t GenerateSnapshotId();
+//! A table location as the metadata stores it: remote paths as they are, local
+//! ones as absolute file:// URIs
+std::string QualifyTableLocation(Context &context, const std::string &path);
+//! The schema of a new table with the columns of a query, its field ids
+//! assigned
+IcebergSchema BuildIcebergSchema(const std::vector<std::string> &names, const std::vector<LogicalType> &types,
+                                 int32_t format_version, int32_t &last_column_id);
+std::string SchemaToJSON(const IcebergSchema &schema);
+//! The FIELD_IDS option of a parquet COPY, as a SQL literal
+std::string ParquetFieldIds(const IcebergSchema &schema);
+//! The FIELD_IDS option of a parquet write, as a value
+Value ParquetFieldIdsValue(Factory &factory, const IcebergSchema &schema);
+//! The parquet options the write properties of a table ask for, by parquet
+//! option name
+std::vector<std::pair<std::string, std::string>>
+ParquetPropertyOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties);
+//! The SHREDDING option that leaves the variants unshredded, empty when they
+//! are shredded
+std::string UnshreddedVariants(const IcebergSchema &schema, const std::map<std::string, std::string> &properties);
+//! Column statistics of a written file as a SQL literal
+std::string ColumnStatisticsSQL(const std::map<std::string, std::map<std::string, std::string>> &statistics);
+//! The files as the relation `WriteDataManifest` reads
+std::string DataFilesRelation(const std::vector<IcebergDataFileWritten> &files);
+//! The options of a parquet COPY that writes data files of a table
+std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties);
+//! A select list that casts the columns of a query to the types of the schema
+std::string CastToSchema(const IcebergSchema &schema);
+//! Writes a manifest of added data files. `files` is a relation with the
+//! columns file_path, record_count, file_size and column_statistics (of a
+//! parquet COPY ... (RETURN_STATS)), optionally reading the collection by its
+//! name.
+IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
+                                         int64_t snapshot_id, int64_t sequence_number, const std::string &files,
+                                         const ColumnDataCollection *collection, const std::string &collection_name);
+//! Writes a manifest list of the manifests of the snapshot before, at
+//! `previous_list` unless empty, and `manifests`
+void WriteManifestList(Connection &connection, const IcebergTableWrite &table,
+                       const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
+                       const std::string &previous_list);
+std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_version);
+//! The metadata JSON of a new table
+std::string TableMetadataJSON(const IcebergTableWrite &table, const std::vector<IcebergNewSnapshot> &snapshots,
+                              int64_t last_updated_ms, int64_t next_row_id);
+
+//===--------------------------------------------------------------------===//
 // Registration
 //===--------------------------------------------------------------------===//
+void RegisterWriteFunctions(Extension &extension, Factory &factory);
 void RegisterScanFunctions(Extension &extension, Factory &factory);
 void RegisterMetadataFunctions(Extension &extension, Factory &factory);
 void RegisterTransformFunctions(Extension &extension, Factory &factory);

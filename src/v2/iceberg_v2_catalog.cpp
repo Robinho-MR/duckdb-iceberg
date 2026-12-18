@@ -1,13 +1,15 @@
 //===----------------------------------------------------------------------===//
 // ATTACH '<warehouse>' AS c (TYPE iceberg, ENDPOINT '<url>', ...): an Iceberg
 // REST catalog as a virtual catalog. Namespaces are schemas, tables are read
-// with the scan of iceberg_scan. Read-only.
+// with the scan of iceberg_scan. Unpartitioned tables take INSERT and
+// CREATE TABLE ... AS, whose files a write stage writes, and DROP TABLE.
 //===----------------------------------------------------------------------===//
 #include "iceberg_v2.hpp"
 
 #include "yyjson.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 
@@ -82,6 +84,7 @@ struct RestOptions {
 	bool support_nested_namespaces = true;
 	std::string default_region;
 	std::string namespace_separator = "\x1F";
+	bool purge_requested = false;
 };
 
 //! The namespace levels as a REST path component: the levels joined by the
@@ -100,10 +103,15 @@ struct RestResponse {
 };
 
 RestResponse Request(Context &context, const RestOptions &options, const std::string &url, bool load_table = false,
-                     bool allow_missing = false) {
+                     bool allow_missing = false, HttpMethod method = HttpMethod::HTTP_GET,
+                     const std::string &body = std::string()) {
 	HttpRequest request;
-	request.method = HttpMethod::HTTP_GET;
+	request.method = method;
 	request.url = url;
+	if (!body.empty()) {
+		request.body = body;
+		request.content_type = "application/json";
+	}
 	if (!options.token.empty()) {
 		request.headers.emplace_back("Authorization", "Bearer " + options.token);
 	}
@@ -233,17 +241,28 @@ public:
 	std::map<std::pair<std::string, std::string>, std::shared_ptr<LoadedTable>> tables;
 };
 
+class IcebergRestSchema;
+
 class IcebergRestTable : public VirtualTableEntry {
 public:
-	IcebergRestTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::shared_ptr<LoadedTable> loaded_p,
-	                 IcebergOptions options_p)
-	    : VirtualTableEntry(schema, info), loaded(std::move(loaded_p)), options(std::move(options_p)) {
+	IcebergRestTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::string name_p,
+	                 std::shared_ptr<LoadedTable> loaded_p, IcebergOptions options_p)
+	    : VirtualTableEntry(schema, info), name(std::move(name_p)), loaded(std::move(loaded_p)),
+	      options(std::move(options_p)) {
 	}
 
 	void BindScan(ScanBindInput &input) override {
 		iceberg_v2::BindScan(input, loaded->table, options);
 	}
+	void PlanModification(ModifyPlanInput &input) override;
+	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
 
+	IcebergRestSchema &GetRestSchema();
+	//! Adds a snapshot with the data files to the table, in the catalog
+	void CommitAppend(Context &context, IcebergRestTransaction &transaction,
+	                  const std::vector<IcebergDataFileWritten> &files);
+
+	std::string name;
 	std::shared_ptr<LoadedTable> loaded;
 	IcebergOptions options;
 };
@@ -254,6 +273,9 @@ public:
 
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override;
 	void ListTables(TableListInput &input) override;
+	VirtualTableEntry &CreateTable(TableCreateInput &input) override;
+	void PlanCreateTableAs(ModifyPlanInput &input) override;
+	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 
 	IcebergRestDatabase &GetRestDatabase();
 	VirtualTableEntry &GetTableEntry(Context &context, const std::string &name,
@@ -278,12 +300,19 @@ public:
 	}
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override;
 	void ListSchemas(SchemaListInput &input) override;
+	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override;
+	void DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) override;
 
 	std::string Url(const std::string &path) const;
 	std::vector<std::vector<std::string>> ListNamespaces(Context &context, const std::vector<std::string> &parent);
 	std::vector<std::string> ListTableNames(Context &context, IcebergRestSchema &schema);
 	std::shared_ptr<LoadedTable> LoadTable(Context &context, IcebergRestTransaction &transaction,
 	                                       IcebergRestSchema &schema, const std::string &name);
+	//! The table a load, create or commit response describes
+	std::shared_ptr<LoadedTable> ParseLoadResult(Context &context, const std::string &body, const std::string &name);
+	//! Makes the transaction see the table as it is now, or as missing for null
+	void CacheTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema, const std::string &name,
+	                std::shared_ptr<LoadedTable> table);
 	IcebergRestSchema &GetSchemaEntry(const std::vector<std::string> &levels);
 
 	RestOptions options;
@@ -335,8 +364,11 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		}
 		options.namespace_separator = *separator;
 	}
-	// Options of writes: the database is read-only
-	for (auto name : {"stage_create_tables", "purge_requested", "remove_files_on_delete", "disable_multi_table_commit",
+	if (auto purge = input.GetOption("purge_requested")) {
+		options.purge_requested = !purge->IsNull() && purge->Get<bool>();
+	}
+	// Options of writes this implementation does not use
+	for (auto name : {"stage_create_tables", "remove_files_on_delete", "disable_multi_table_commit",
 	                  "skip_create_table_metadata_updates", "default_table_location_from_namespace",
 	                  "use_metadata_location", "table_resolution", "max_table_staleness", "encode_entire_prefix"}) {
 		input.GetOption(name);
@@ -416,7 +448,6 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			options.prefix = prefix;
 		}
 	}
-	input.SetReadOnly();
 }
 
 std::string IcebergRestDatabase::Url(const std::string &path) const {
@@ -536,23 +567,35 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	    Request(context, options, Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)), true, true);
 	std::shared_ptr<LoadedTable> result;
 	if (!response.missing) {
-		JsonDocument doc(response.body, "table load response");
-		result = std::make_shared<LoadedTable>();
-		result->metadata_location = JsonString(doc.Root(), "metadata-location");
-		auto metadata = yyjson_obj_get(doc.Root(), "metadata");
-		if (!yyjson_is_obj(metadata)) {
-			throw IOException("The load response of table '" + name + "' has no metadata");
-		}
-		result->table.metadata = ParseTableMetadata(JsonWrite(metadata));
-		result->table.table_location = result->table.metadata.location;
-		auto config = yyjson_obj_get(doc.Root(), "config");
-		if (yyjson_is_obj(config)) {
-			CreateVendedSecret(context, options, result->table.table_location, config);
-		}
+		result = ParseLoadResult(context, response.body, name);
 	}
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
 	return result;
+}
+
+std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &context, const std::string &body,
+                                                                  const std::string &name) {
+	JsonDocument doc(body, "table load response");
+	auto result = std::make_shared<LoadedTable>();
+	result->metadata_location = JsonString(doc.Root(), "metadata-location");
+	auto metadata = yyjson_obj_get(doc.Root(), "metadata");
+	if (!yyjson_is_obj(metadata)) {
+		throw IOException("The load response of table '" + name + "' has no metadata");
+	}
+	result->table.metadata = ParseTableMetadata(JsonWrite(metadata));
+	result->table.table_location = result->table.metadata.location;
+	auto config = yyjson_obj_get(doc.Root(), "config");
+	if (yyjson_is_obj(config)) {
+		CreateVendedSecret(context, options, result->table.table_location, config);
+	}
+	return result;
+}
+
+void IcebergRestDatabase::CacheTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema,
+                                     const std::string &name, std::shared_ptr<LoadedTable> table) {
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	transaction.tables[std::make_pair(schema.encoded, name)] = std::move(table);
 }
 
 IcebergRestSchema &IcebergRestDatabase::GetSchemaEntry(const std::vector<std::string> &levels) {
@@ -644,7 +687,7 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, const std:
 			pinned.snapshot_source = SnapshotSource::FROM_ID;
 			pinned.snapshot_id = snapshot.snapshot->snapshot_id;
 		}
-		entry = std::make_unique<IcebergRestTable>(*this, info, loaded, pinned);
+		entry = std::make_unique<IcebergRestTable>(*this, info, name, loaded, pinned);
 	}
 	return *entry;
 }
@@ -673,6 +716,316 @@ void IcebergRestSchema::ListTables(TableListInput &input) {
 			input.Add(GetTableEntry(context, name, loaded, IcebergOptions()));
 		}
 	}
+}
+
+//===--------------------------------------------------------------------===//
+// Writes: INSERT and CREATE TABLE ... AS write parquet files in a write stage,
+// whose files the modification commits as a snapshot; DROP TABLE.
+//===--------------------------------------------------------------------===//
+IcebergTableWrite TableWrite(const IcebergTableMetadata &metadata) {
+	IcebergTableWrite result;
+	result.location = metadata.location;
+	result.table_uuid = metadata.table_uuid;
+	result.format_version = metadata.format_version;
+	result.schema = metadata.GetSchema(metadata.current_schema_id);
+	result.last_column_id = metadata.last_column_id;
+	result.properties = metadata.properties;
+	return result;
+}
+
+std::string DataDirectory(const IcebergTableMetadata &metadata) {
+	auto entry = metadata.properties.find("write.data.path");
+	if (entry != metadata.properties.end()) {
+		return entry->second;
+	}
+	return JoinPath(metadata.location, "data");
+}
+
+void CheckWritable(const IcebergTableMetadata &metadata, const std::string &name) {
+	if (metadata.format_version < 2) {
+		throw NotImplementedException("Writing to the Iceberg v1 table '" + name + "' is not supported");
+	}
+	if (!metadata.GetPartitionSpec(metadata.default_spec_id).IsUnpartitioned()) {
+		throw NotImplementedException("Writing to the partitioned Iceberg table '" + name + "' is not supported yet");
+	}
+}
+
+int32_t DefaultFormatVersion(Context &context) {
+	auto rows = QueryInTransaction(context, "SELECT current_setting('iceberg_default_format_version')");
+	auto version = rows.empty() ? 2 : GetInt(rows[0][0], 2);
+	if (version != 2 && version != 3) {
+		throw InvalidInputException("iceberg_default_format_version must be 2 or 3, got " + std::to_string(version));
+	}
+	return static_cast<int32_t>(version);
+}
+
+//! Declares the write stage of an insert: parquet files with the field ids of
+//! the schema in a directory
+void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema,
+               const std::map<std::string, std::string> &properties, const std::string &directory, bool cast) {
+	auto &factory = input.GetContext().GetFactory();
+	input.WriteFiles("parquet", directory);
+	input.SetWriteOption("PER_THREAD_OUTPUT", Value::Create(factory, true));
+	input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("{uuidv7}")));
+	input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
+	input.SetWriteOption("FIELD_IDS", ParquetFieldIdsValue(factory, schema));
+	auto target_size = properties.find("write.target-file-size-bytes");
+	if (target_size != properties.end()) {
+		input.SetWriteOption("FILE_SIZE_BYTES", Value::Create(factory, varchar_t(target_size->second)));
+	}
+	for (auto &option : ParquetPropertyOptions(schema, properties)) {
+		input.SetWriteOption(option.first, Value::Create(factory, varchar_t(option.second)));
+	}
+	std::vector<std::pair<std::string, Value>> unshredded;
+	if (!UnshreddedVariants(schema, properties).empty()) {
+		for (auto &column : schema.columns) {
+			if (column.type == "variant") {
+				unshredded.emplace_back(column.name, Value::Create(factory, varchar_t("VARIANT")));
+			}
+		}
+		input.SetWriteOption("SHREDDING", Value::CreateStruct(factory, unshredded));
+	}
+	if (cast) {
+		for (auto &column : schema.columns) {
+			auto name = SQLIdentifier(column.name);
+			input.AddWriteColumn(column.name, "CAST(" + name + " AS " + column.duckdb_type + ")");
+		}
+	}
+}
+
+class IcebergRestInsert : public VirtualTableModification {
+public:
+	explicit IcebergRestInsert(IcebergRestTable &table) : table(table) {
+	}
+
+	void Sink(SinkInput &input) override {
+		for (auto &file : input.GetWrittenFiles()) {
+			IcebergDataFileWritten written;
+			written.path = WrittenFilePath(DataDirectory(table.loaded->table.metadata), file.path);
+			written.record_count = static_cast<int64_t>(file.row_count);
+			written.file_size = static_cast<int64_t>(file.file_size);
+			written.column_statistics = ColumnStatisticsSQL(file.column_statistics);
+			files.push_back(std::move(written));
+		}
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		if (files.empty()) {
+			return;
+		}
+		table.CommitAppend(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>(), files);
+	}
+
+private:
+	IcebergRestTable &table;
+	std::vector<IcebergDataFileWritten> files;
+};
+
+IcebergRestSchema &IcebergRestTable::GetRestSchema() {
+	return GetSchema().Cast<IcebergRestSchema>();
+}
+
+void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
+	auto &metadata = loaded->table.metadata;
+	CheckWritable(metadata, name);
+	auto write = TableWrite(metadata);
+	PlanWrite(input, write.schema, write.properties, DataDirectory(metadata), false);
+}
+
+std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
+	if (input.GetKind() != Modification::INSERT_ROWS) {
+		throw NotImplementedException("UPDATE and DELETE of the Iceberg table '" + name + "' are not supported yet");
+	}
+	if (!input.WritesFiles()) {
+		throw InternalException("An insert into the Iceberg table '" + name + "' was planned without a write stage");
+	}
+	auto &metadata = loaded->table.metadata;
+	CheckWritable(metadata, name);
+	// a CREATE TABLE ... AS learns the location and the field ids once the
+	// catalog created the table
+	auto &factory = input.GetContext().GetFactory();
+	input.SetWritePath(DataDirectory(metadata));
+	input.SetWriteOption("field_ids", ParquetFieldIdsValue(factory, metadata.GetSchema(metadata.current_schema_id)));
+	return std::make_unique<IcebergRestInsert>(*this);
+}
+
+int64_t SummaryValue(const IcebergSnapshot *snapshot, const std::string &key) {
+	if (!snapshot) {
+		return 0;
+	}
+	for (auto &entry : snapshot->summary) {
+		if (entry.first == key) {
+			try {
+				return std::stoll(entry.second);
+			} catch (std::exception &) {
+				return 0;
+			}
+		}
+	}
+	return 0;
+}
+
+std::string NamespaceJSON(const std::vector<std::string> &levels) {
+	std::string result;
+	for (auto &level : levels) {
+		result += (result.empty() ? "" : ", ") + JsonQuote(level);
+	}
+	return "[" + result + "]";
+}
+
+void IcebergRestTable::CommitAppend(Context &context, IcebergRestTransaction &transaction,
+                                    const std::vector<IcebergDataFileWritten> &files) {
+	auto &metadata = loaded->table.metadata;
+	auto write = TableWrite(metadata);
+	const IcebergSnapshot *current =
+	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	if (current && current->manifest_list.empty()) {
+		throw NotImplementedException("Appending to the Iceberg table '" + name +
+		                              "', whose snapshot has no manifest list, is not supported");
+	}
+	int64_t added_rows = 0;
+	int64_t added_size = 0;
+	for (auto &file : files) {
+		added_rows += file.record_count;
+		added_size += file.file_size;
+	}
+	auto connection = context.ConnectInTransaction();
+	auto snapshot_id = GenerateSnapshotId();
+	auto sequence_number = metadata.last_sequence_number + 1;
+	auto first_row_id = metadata.next_row_id.value_or(0);
+	auto manifest = WriteDataManifest(context, connection, write, snapshot_id, sequence_number,
+	                                  DataFilesRelation(files), nullptr, "");
+	manifest.added_files = static_cast<int32_t>(files.size());
+	manifest.added_rows = added_rows;
+	if (write.format_version >= 3) {
+		manifest.first_row_id = first_row_id;
+	}
+
+	IcebergNewSnapshot snapshot;
+	snapshot.snapshot_id = snapshot_id;
+	if (current) {
+		snapshot.parent_snapshot_id = current->snapshot_id;
+	}
+	snapshot.sequence_number = sequence_number;
+	snapshot.timestamp_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	snapshot.operation = "append";
+	snapshot.schema_id = metadata.current_schema_id;
+	snapshot.first_row_id = first_row_id;
+	snapshot.added_rows = added_rows;
+	snapshot.manifest_list = JoinPath(JoinPath(metadata.location, "metadata"),
+	                                  "snap-" + std::to_string(snapshot_id) + "-1-" + GenerateUUID() + ".avro");
+	auto total = [&](const char *key, int64_t added) {
+		return std::to_string(SummaryValue(current, key) + added);
+	};
+	snapshot.summary = {{"added-data-files", std::to_string(files.size())},
+	                    {"added-records", std::to_string(added_rows)},
+	                    {"added-files-size", std::to_string(added_size)},
+	                    {"changed-partition-count", "1"},
+	                    {"total-data-files", total("total-data-files", static_cast<int64_t>(files.size()))},
+	                    {"total-records", total("total-records", added_rows)},
+	                    {"total-files-size", total("total-files-size", added_size)},
+	                    {"total-delete-files", total("total-delete-files", 0)},
+	                    {"total-position-deletes", total("total-position-deletes", 0)},
+	                    {"total-equality-deletes", total("total-equality-deletes", 0)}};
+	WriteManifestList(connection, write, {manifest}, snapshot.manifest_list, current ? current->manifest_list : "");
+
+	auto &schema = GetRestSchema();
+	auto &database = schema.GetRestDatabase();
+	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
+	auto body = "{\"identifier\": {\"namespace\": " + NamespaceJSON(schema.levels) + ", \"name\": " + JsonQuote(name) +
+	            "}, \"requirements\": [{\"type\": \"assert-table-uuid\", \"uuid\": " + JsonQuote(metadata.table_uuid) +
+	            "}, {\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", "
+	            "\"snapshot-id\": " +
+	            current_id + "}], \"updates\": [{\"action\": \"add-snapshot\", \"snapshot\": " +
+	            SnapshotJSON(snapshot, write.format_version) +
+	            "}, {\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
+	            "\"branch\", \"snapshot-id\": " +
+	            std::to_string(snapshot_id) + "}]}";
+	auto response =
+	    Request(context, database.options, database.Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)),
+	            false, false, HttpMethod::HTTP_POST, body);
+	database.CacheTable(transaction, schema, name, database.ParseLoadResult(context, response.body, name));
+}
+
+VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) {
+	auto name = std::string(input.GetName());
+	auto levels = options.support_nested_namespaces ? Split(name, '.') : std::vector<std::string> {name};
+	auto body = "{\"namespace\": " + NamespaceJSON(levels) + ", \"properties\": {}}";
+	Request(input.GetContext(), options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body);
+	return GetSchemaEntry(levels);
+}
+
+void IcebergRestDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) {
+	auto &rest_schema = schema.Cast<IcebergRestSchema>();
+	Request(input.GetContext(), options, Url("namespaces/" + rest_schema.encoded), false, false,
+	        HttpMethod::HTTP_DELETE);
+}
+
+VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	auto name = std::string(input.GetName());
+	if (input.GetConstraintCount() > 0) {
+		throw NotImplementedException("Constraints other than NOT NULL are not supported for Iceberg tables");
+	}
+	std::vector<std::string> names;
+	std::vector<LogicalType> types;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		if (input.GetColumnDefault(i) || input.GetColumnGenerated(i)) {
+			throw NotImplementedException("Column defaults and generated columns are not supported for Iceberg "
+			                              "tables yet");
+		}
+		names.emplace_back(input.GetColumnName(i));
+		types.push_back(input.GetColumnType(i));
+	}
+	auto format_version = DefaultFormatVersion(context);
+	int32_t last_column_id = 0;
+	auto iceberg_schema = BuildIcebergSchema(names, types, format_version, last_column_id);
+	for (idx_t i = 0; i < iceberg_schema.columns.size(); i++) {
+		iceberg_schema.columns[i].required = input.IsColumnNotNull(i);
+	}
+	auto body = "{\"name\": " + JsonQuote(name) + ", \"schema\": " + SchemaToJSON(iceberg_schema) +
+	            ", \"partition-spec\": {\"spec-id\": 0, \"fields\": []}, "
+	            "\"write-order\": {\"order-id\": 0, "
+	            "\"fields\": []}, \"stage-create\": false, \"properties\": "
+	            "{\"format-version\": \"" +
+	            std::to_string(format_version) + "\"}}";
+	auto &database = GetRestDatabase();
+	auto response = Request(context, database.options, database.Url("namespaces/" + encoded + "/tables"), true, false,
+	                        HttpMethod::HTTP_POST, body);
+	auto loaded = database.ParseLoadResult(context, response.body, name);
+	database.CacheTable(transaction, *this, name, loaded);
+	return GetTableEntry(context, name, loaded, IcebergOptions());
+}
+
+void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
+	auto &context = input.GetContext();
+	std::vector<std::string> names;
+	std::vector<LogicalType> types;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		names.emplace_back(input.GetColumnName(i));
+		types.push_back(input.GetColumnType(i));
+	}
+	int32_t last_column_id = 0;
+	auto schema = BuildIcebergSchema(names, types, DefaultFormatVersion(context), last_column_id);
+	// the table has no location yet: the begin of the modification sets the path
+	// once the catalog created it
+	PlanWrite(input, schema, {}, "iceberg-table-location-of-create-table-as", true);
+}
+
+void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	auto &rest_table = table.Cast<IcebergRestTable>();
+	auto &database = GetRestDatabase();
+	auto url = database.Url("namespaces/" + encoded + "/tables/" + UrlEncode(rest_table.name));
+	if (database.options.purge_requested) {
+		url += "?purgeRequested=true";
+	}
+	Request(context, database.options, url, false, false, HttpMethod::HTTP_DELETE);
+	database.CacheTable(transaction, *this, rest_table.name, nullptr);
 }
 
 } // namespace

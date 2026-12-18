@@ -544,6 +544,8 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	metadata.table_uuid = GetOptString(root, "table-uuid").value_or("");
 	metadata.location = GetOptString(root, "location").value_or("");
 	metadata.last_sequence_number = GetOptInt(root, "last-sequence-number").value_or(0);
+	metadata.next_row_id = GetOptInt(root, "next-row-id");
+	metadata.last_column_id = static_cast<int32_t>(GetOptInt(root, "last-column-id").value_or(0));
 
 	auto current_schema_id = GetOptInt(root, "current-schema-id");
 	if (auto schemas = Get(root, "schemas")) {
