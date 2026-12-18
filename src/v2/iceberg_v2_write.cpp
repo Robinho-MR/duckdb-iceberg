@@ -92,6 +92,18 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 		return {"variant", "VARIANT", 3};
 	case LogicalTypeId::SQLNULL:
 		return {"unknown", "\"NULL\"", 3};
+	case LogicalTypeId::GEOMETRY: {
+		// a geometry without a coordinate system is in Iceberg's default one
+		auto text = type.ToText();
+		std::string crs = "OGC:CRS84";
+		auto start = text.find('\'');
+		auto end = text.rfind('\'');
+		if (start != std::string::npos && end > start) {
+			crs = text.substr(start + 1, end - start - 1);
+		}
+		auto iceberg_crs = Lower(crs) == "ogc:crs84" ? std::string("ogc:crs84") : crs;
+		return {"geometry(" + iceberg_crs + ")", "GEOMETRY(" + SQLString(crs) + ")", 3};
+	}
 	default:
 		throw InvalidInputException("Column type " + type.ToText() + " is not a valid Iceberg Type.");
 	}
@@ -1063,6 +1075,8 @@ std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
 	       ", SANITIZE_FIELD_NAMES true";
 }
 
+static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSummary> &summaries);
+
 std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<IcebergWrittenManifest> &manifests,
                               const std::string &previous_list) {
 	std::string rows;
@@ -1105,11 +1119,8 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 		                  std::to_string(manifest.deleted_files) + "::INTEGER AS deleted_files_count, " +
 		                  std::to_string(manifest.added_rows) + "::BIGINT AS added_rows_count, " +
 		                  std::to_string(manifest.existing_rows) + "::BIGINT AS existing_rows_count, " +
-		                  std::to_string(manifest.deleted_rows) +
-		                  "::BIGINT AS deleted_rows_count, "
-		                  "NULL::STRUCT(contains_null BOOLEAN, contains_nan BOOLEAN, lower_bound "
-		                  "BLOB, "
-		                  "upper_bound BLOB)[] AS partitions, " +
+		                  std::to_string(manifest.deleted_rows) + "::BIGINT AS deleted_rows_count, " +
+		                  PartitionSummariesSQL(manifest.partitions) + " AS partitions, " +
 		                  std::to_string(manifest.content) + "::INTEGER AS content, " +
 		                  std::to_string(manifest.sequence_number) + "::BIGINT AS sequence_number, " +
 		                  std::to_string(manifest.min_sequence_number) + "::BIGINT AS min_sequence_number";
@@ -1168,6 +1179,124 @@ std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_vers
 	return result + "}";
 }
 
+//! The partition summaries of the files of a manifest: per field of the spec, whether a value is NULL or NaN, and the
+//! bounds of the values
+static std::vector<IcebergPartitionSummary> PartitionSummaries(Connection &connection, const IcebergTableWrite &table,
+                                                               const std::string &files,
+                                                               const ColumnDataCollection *collection,
+                                                               const std::string &collection_name) {
+	std::vector<IcebergPartitionSummary> result;
+	if (table.spec.fields.empty()) {
+		return result;
+	}
+	std::vector<std::string> types;
+	std::string select;
+	for (auto &field : table.spec.fields) {
+		auto type = PartitionResultIcebergType(field, table.schema);
+		types.push_back(type);
+		auto value = "partition_tuple." + SQLIdentifier(field.name);
+		auto floating = type == "float" || type == "double";
+		auto valid = floating ? value + " IS NOT NULL AND NOT isnan(" + value + ")" : value + " IS NOT NULL";
+		// the bounds as text EncodeBound parses, temporal values as their numbers
+		std::string text = value + "::VARCHAR";
+		if (type == "date") {
+			text = "(" + value + "::DATE - DATE '1970-01-01')::VARCHAR";
+		} else if (type == "timestamp" || type == "timestamptz") {
+			text = "epoch_us(" + value + ")::VARCHAR";
+		} else if (type == "timestamp_ns" || type == "timestamptz_ns") {
+			text = "epoch_ns(" + value + ")::VARCHAR";
+		}
+		select += std::string(select.empty() ? "" : ", ") + "bool_or(" + value + " IS NULL), " +
+		          (floating ? "bool_or(isnan(" + value + "))" : std::string("NULL::BOOLEAN")) + ", arg_min(" + text +
+		          ", " + value + ") FILTER (WHERE " + valid + "), arg_max(" + text + ", " + value + ") FILTER (WHERE " +
+		          valid + ")";
+	}
+	// Iceberg compares UUIDs as two signed longs, DuckDB as unsigned bytes: when the lowest or highest values of the
+	// two orders differ, no summary holds for both, and the manifest gets none
+	std::string uuid_checks;
+	for (idx_t i = 0; i < types.size(); i++) {
+		if (types[i] != "uuid") {
+			continue;
+		}
+		auto value = "partition_tuple." + SQLIdentifier(table.spec.fields[i].name);
+		auto hex = "replace(" + value + "::VARCHAR, '-', '')";
+		auto flip = [&](const std::string &digit) {
+			return "translate(" + digit + ", '0123456789abcdef', '89abcdef01234567')";
+		};
+		auto signed_key = flip("substr(" + hex + ", 1, 1)") + " || substr(" + hex + ", 2, 15) || " +
+		                  flip("substr(" + hex + ", 17, 1)") + " || substr(" + hex + ", 18, 15)";
+		uuid_checks += " AND coalesce(arg_min(" + value + ", " + signed_key + ") = min(" + value + ") AND arg_max(" +
+		               value + ", " + signed_key + ") = max(" + value + "), true)";
+	}
+	if (!uuid_checks.empty()) {
+		select += ", true" + uuid_checks;
+	}
+	auto statements = connection.ParseSQL("SELECT " + select + " FROM " + files);
+	auto statement = statements.Next();
+	if (collection) {
+		statement.AddCollection(collection_name, *collection);
+	}
+	auto rows = FetchAll(connection.Execute(statement));
+	if (rows.empty()) {
+		return result;
+	}
+	auto &row = rows[0];
+	if (!uuid_checks.empty()) {
+		auto &orders_agree = row[types.size() * 4];
+		if (orders_agree.IsNull() || !orders_agree.Get<bool>()) {
+			return result;
+		}
+	}
+	for (idx_t i = 0; i < types.size(); i++) {
+		IcebergPartitionSummary summary;
+		auto &type = types[i];
+		summary.contains_null = !row[i * 4].IsNull() && row[i * 4].Get<bool>();
+		if (!row[i * 4 + 1].IsNull()) {
+			summary.contains_nan = row[i * 4 + 1].Get<bool>();
+		}
+		auto encode = [&](const Value &text, bool upper) -> std::optional<std::string> {
+			if (text.IsNull()) {
+				return std::nullopt;
+			}
+			auto string = text.ToText();
+			try {
+				if (type == "date") {
+					return LittleEndian<int32_t>(static_cast<int32_t>(std::stoll(string)));
+				}
+				if (StartsWith(type, "timestamp")) {
+					return LittleEndian<int64_t>(std::stoll(string));
+				}
+			} catch (std::exception &) {
+				return std::nullopt;
+			}
+			MetricsField field {0, std::string(), type == "float" || type == "double", "full", type};
+			return EncodeBound(field, string, upper);
+		};
+		summary.lower_bound = encode(row[i * 4 + 2], false);
+		summary.upper_bound = encode(row[i * 4 + 3], true);
+		result.push_back(std::move(summary));
+	}
+	return result;
+}
+
+//! The partition summaries of a manifest as a SQL list
+static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSummary> &summaries) {
+	constexpr const char *TYPE = "STRUCT(contains_null BOOLEAN, contains_nan BOOLEAN, lower_bound BLOB, "
+	                             "upper_bound BLOB)[]";
+	if (summaries.empty()) {
+		return std::string("NULL::") + TYPE;
+	}
+	std::string result;
+	for (auto &summary : summaries) {
+		result += std::string(result.empty() ? "" : ", ") +
+		          "{'contains_null': " + (summary.contains_null ? "true" : "false") + ", 'contains_nan': " +
+		          (summary.contains_nan ? (*summary.contains_nan ? "true" : "false") : "NULL::BOOLEAN") +
+		          ", 'lower_bound': " + (summary.lower_bound ? BlobLiteral(*summary.lower_bound) : "NULL::BLOB") +
+		          ", 'upper_bound': " + (summary.upper_bound ? BlobLiteral(*summary.upper_bound) : "NULL::BLOB") + "}";
+	}
+	return "[" + result + "]::" + TYPE;
+}
+
 IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                          int64_t snapshot_id, int64_t sequence_number, const std::string &files,
                                          const ColumnDataCollection *collection, const std::string &collection_name,
@@ -1182,6 +1311,7 @@ IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connectio
 		statement.AddCollection(collection_name, *collection);
 	}
 	FetchAll(connection.Execute(statement));
+	result.partitions = PartitionSummaries(connection, table, files, collection, collection_name);
 	result.length = static_cast<int64_t>(FileSize(context, result.path));
 	result.snapshot_id = snapshot_id;
 	result.partition_spec_id = table.spec.spec_id;

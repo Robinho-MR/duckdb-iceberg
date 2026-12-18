@@ -1,6 +1,7 @@
 #include "iceberg_v2.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace iceberg_v2 {
@@ -159,6 +160,10 @@ std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &co
 		return Value::Create(factory, date_t {ReadLittleEndian<int32_t>(bytes)}).ToText();
 	} else if (type == "time") {
 		return Value::Create(factory, dtime_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
+	} else if (bytes.size() == 4 && StartsWith(type, "timestamp")) {
+		// a bound of a date field promoted to a timestamp keeps its days
+		auto days = Value::Create(factory, date_t {ReadLittleEndian<int32_t>(bytes)}).ToText();
+		return days + " 00:00:00" + (EndsWith(type, "tz") || EndsWith(type, "tz_ns") ? "+00" : "");
 	} else if (type == "timestamp") {
 		return Value::Create(factory, timestamp_t {ReadLittleEndian<int64_t>(bytes)}).ToText();
 	} else if (type == "timestamptz") {
@@ -323,6 +328,172 @@ void PartitionSpecsBindReplace(TableFunction::BindReplaceInput &input) {
 	                                   rows));
 }
 
+//! The partition spec of a manifest
+const IcebergPartitionSpec &ManifestSpec(const IcebergTableMetadata &metadata, const IcebergManifest &manifest) {
+	auto spec = metadata.partition_specs.find(manifest.partition_spec_id);
+	if (spec == metadata.partition_specs.end()) {
+		throw InvalidInputException("Manifest " + manifest.manifest_path + " references 'partition_spec_id' " +
+		                            std::to_string(manifest.partition_spec_id) + " which doesn't exist");
+	}
+	return spec->second;
+}
+
+//! The field the bound of a partition field is serialized as: the source column for identity, truncate and void,
+//! an int for the other transforms
+std::optional<IcebergColumn> PartitionBoundColumn(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	auto source = schema.FindColumn(field.source_id);
+	if (!source) {
+		return std::nullopt;
+	}
+	IcebergColumn column = *source;
+	auto &transform = field.transform;
+	if (transform != "identity" && transform != "void" && !StartsWith(transform, "truncate")) {
+		column.type = "int";
+		column.duckdb_type = "INTEGER";
+	}
+	return column;
+}
+
+//! A partition value as the transform shows it: dates and times for the temporal transforms
+std::string PartitionValueText(const IcebergPartitionField &field, const std::string &text) {
+	auto &transform = field.transform;
+	if (transform != "year" && transform != "month" && transform != "day" && transform != "hour") {
+		return text;
+	}
+	auto value = std::stoll(text);
+	if (transform == "year") {
+		return std::to_string(1970 + value);
+	}
+	if (transform == "month") {
+		auto year = 1970 + (value >= 0 ? value : value - 11) / 12;
+		auto month = ((value % 12) + 12) % 12 + 1;
+		char buffer[32];
+		snprintf(buffer, sizeof(buffer), "%04lld-%02lld", static_cast<long long>(year), static_cast<long long>(month));
+		return buffer;
+	}
+	if (transform == "day") {
+		return "DATE:" + text;
+	}
+	return "HOUR:" + text;
+}
+
+void ManifestsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto scan = table.GetSnapshot(options);
+	std::vector<std::vector<std::string>> rows;
+	if (scan.snapshot) {
+		auto &schema = table.metadata.GetSchema(scan.schema_id);
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			auto &spec = ManifestSpec(table.metadata, manifest);
+			std::string summaries;
+			for (idx_t i = 0; i < manifest.partitions.size() && i < spec.fields.size(); i++) {
+				auto &summary = manifest.partitions[i];
+				auto &field = spec.fields[i];
+				auto column = PartitionBoundColumn(field, schema);
+				auto bound = [&](const std::optional<std::string> &bytes) -> std::string {
+					if (!column || !bytes) {
+						return "NULL";
+					}
+					auto text = DecodeIcebergBound(factory, *column, *bytes);
+					if (!text) {
+						return "NULL";
+					}
+					auto shown = PartitionValueText(field, *text);
+					if (StartsWith(shown, "DATE:")) {
+						return "(DATE '1970-01-01' + " + shown.substr(5) + "::INTEGER)::VARCHAR";
+					}
+					if (StartsWith(shown, "HOUR:")) {
+						return "(TIMESTAMP '1970-01-01' + to_hours(" + shown.substr(5) + "::BIGINT))::VARCHAR";
+					}
+					return SQLString(shown);
+				};
+				summaries += std::string(summaries.empty() ? "" : ", ") +
+				             "{'contains_null': " + (summary.contains_null ? "true" : "false") + ", 'contains_nan': " +
+				             (summary.contains_nan ? (*summary.contains_nan ? "true" : "false") : "NULL") +
+				             ", 'lower_bound': " + bound(summary.lower_bound) +
+				             ", 'upper_bound': " + bound(summary.upper_bound) + "}";
+			}
+			auto is_data = manifest.content == ManifestContent::DATA;
+			auto count = [&](const std::optional<int64_t> &value, bool matches) {
+				return matches ? Literal(value) : std::string("0");
+			};
+			rows.push_back({Literal(static_cast<int64_t>(manifest.content)), SQLString(manifest.manifest_path),
+			                Literal(manifest.manifest_length), Literal(manifest.partition_spec_id),
+			                Literal(manifest.added_snapshot_id), count(manifest.added_files_count, is_data),
+			                count(manifest.existing_files_count, is_data), count(manifest.deleted_files_count, is_data),
+			                count(manifest.added_files_count, !is_data), count(manifest.existing_files_count, !is_data),
+			                count(manifest.deleted_files_count, !is_data), "[" + summaries + "]"});
+		}
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"content", "INTEGER"},
+	                                    {"path", "VARCHAR"},
+	                                    {"length", "BIGINT"},
+	                                    {"partition_spec_id", "INTEGER"},
+	                                    {"added_snapshot_id", "BIGINT"},
+	                                    {"added_data_files_count", "INTEGER"},
+	                                    {"existing_data_files_count", "INTEGER"},
+	                                    {"deleted_data_files_count", "INTEGER"},
+	                                    {"added_delete_files_count", "INTEGER"},
+	                                    {"existing_delete_files_count", "INTEGER"},
+	                                    {"deleted_delete_files_count", "INTEGER"},
+	                                    {"partition_summaries", "STRUCT(contains_null BOOLEAN, contains_nan BOOLEAN, "
+	                                                            "lower_bound VARCHAR, upper_bound VARCHAR)[]"}},
+	                                   rows));
+}
+
+void PartitionStatsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto scan = table.GetSnapshot(options);
+	std::vector<std::vector<std::string>> rows;
+	if (scan.snapshot) {
+		auto &schema = table.metadata.GetSchema(scan.schema_id);
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			auto &spec = ManifestSpec(table.metadata, manifest);
+			for (idx_t i = 0; i < manifest.partitions.size() && i < spec.fields.size(); i++) {
+				auto &summary = manifest.partitions[i];
+				auto &field = spec.fields[i];
+				auto column = PartitionBoundColumn(field, schema);
+				if (!column) {
+					throw InvalidInputException("The source column of partition field '" + field.name +
+					                            "' is not in the schema");
+				}
+				auto bound = [&](const std::optional<std::string> &bytes) -> std::string {
+					if (!bytes) {
+						return "NULL";
+					}
+					auto text = DecodeIcebergBound(factory, *column, *bytes);
+					return text ? SQLString(*text) : std::string("NULL");
+				};
+				rows.push_back({SQLString(manifest.manifest_path), Literal(manifest.added_snapshot_id),
+				                Literal(manifest.partition_spec_id), Literal(field.field_id), SQLString(field.name),
+				                "[" + SQLString(column->name) + "]", SQLString(field.transform),
+				                SQLString(factory.ParseType(column->duckdb_type).ToText()), bound(summary.lower_bound),
+				                bound(summary.upper_bound), summary.contains_null ? "true" : "false",
+				                summary.contains_nan ? (*summary.contains_nan ? "true" : "false") : "NULL"});
+			}
+		}
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"manifest_path", "VARCHAR"},
+	                                    {"added_snapshot_id", "BIGINT"},
+	                                    {"partition_spec_id", "INTEGER"},
+	                                    {"partition_field_id", "UBIGINT"},
+	                                    {"partition_field_name", "VARCHAR"},
+	                                    {"partition_source_columns", "VARCHAR[]"},
+	                                    {"partition_field_transform", "VARCHAR"},
+	                                    {"partition_field_type", "VARCHAR"},
+	                                    {"lower_bound", "VARCHAR"},
+	                                    {"upper_bound", "VARCHAR"},
+	                                    {"contains_null", "BOOLEAN"},
+	                                    {"contains_nan", "BOOLEAN"}},
+	                                   rows));
+}
+
 void UnreachableBind(TableFunction::BindInput &) {
 	throw InvalidInputException("Iceberg metadata functions are replaced by "
 	                            "queries before they are bound");
@@ -347,11 +518,17 @@ void RegisterBindReplace(Extension &extension, Factory &factory, const std::stri
 
 } // namespace
 
+std::optional<std::string> DecodeIcebergBound(Factory &factory, const IcebergColumn &column, const std::string &bytes) {
+	return DecodeBound(factory, column, bytes);
+}
+
 void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_metadata", MetadataBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_snapshots", SnapshotsBindReplace, false);
 	RegisterBindReplace(extension, factory, "iceberg_column_stats", ColumnStatsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_partition_specs", PartitionSpecsBindReplace, false);
+	RegisterBindReplace(extension, factory, "iceberg_manifests", ManifestsBindReplace, true);
+	RegisterBindReplace(extension, factory, "iceberg_partition_stats", PartitionStatsBindReplace, true);
 }
 
 } // namespace iceberg_v2

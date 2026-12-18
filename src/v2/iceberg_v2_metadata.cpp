@@ -525,7 +525,16 @@ std::string IcebergPrimitiveToDuckDB(const std::string &type) {
 		return "DECIMAL(" + type.substr(start + 1, end - start - 1) + ")";
 	}
 	if (StartsWith(type, "geometry")) {
-		return "GEOMETRY";
+		// an omitted coordinate system is OGC:CRS84, not DuckDB's unspecified one
+		if (type == "geometry") {
+			return "GEOMETRY('OGC:CRS84')";
+		}
+		if (type.size() > 10 && type[8] == '(' && type.back() == ')') {
+			// DuckDB only knows the coordinate systems its extensions define: others are left out
+			auto crs = type.substr(9, type.size() - 10);
+			return Lower(crs) == "ogc:crs84" ? "GEOMETRY('OGC:CRS84')" : "GEOMETRY";
+		}
+		throw InvalidConfigurationException("Invalid geometry type format: " + type);
 	}
 	if (StartsWith(type, "geography")) {
 		throw NotImplementedException("Geography support");

@@ -124,6 +124,35 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 			manifest.min_sequence_number = RowInt(rows, r, "min_sequence_number").value_or(*sequence_number);
 		}
 		manifest.added_snapshot_id = RowInt(rows, r, "added_snapshot_id").value_or(snapshot.snapshot_id);
+		auto count = [&](const char *name, const char *v1_name) {
+			auto value = RowInt(rows, r, name);
+			return value ? value : RowInt(rows, r, v1_name);
+		};
+		manifest.added_files_count = count("added_files_count", "added_data_files_count");
+		manifest.existing_files_count = count("existing_files_count", "existing_data_files_count");
+		manifest.deleted_files_count = count("deleted_files_count", "deleted_data_files_count");
+		auto partitions_column = rows.Find("partitions");
+		if (partitions_column) {
+			auto &partitions = rows.rows[r][*partitions_column];
+			for (idx_t i = 0; !partitions.IsNull() && i < partitions.GetChildCount(); i++) {
+				auto field = partitions.GetChild(i);
+				IcebergPartitionSummary summary;
+				auto contains_null = StructGet(field, "contains_null");
+				summary.contains_null = contains_null && !contains_null->IsNull() && contains_null->Get<bool>();
+				auto contains_nan = StructGet(field, "contains_nan");
+				if (contains_nan && !contains_nan->IsNull()) {
+					summary.contains_nan = contains_nan->Get<bool>();
+				}
+				for (auto bound : {std::make_pair("lower_bound", &summary.lower_bound),
+				                   std::make_pair("upper_bound", &summary.upper_bound)}) {
+					auto value = StructGet(field, bound.first);
+					if (value && !value->IsNull()) {
+						*bound.second = std::string(value->Get<blob_t>());
+					}
+				}
+				manifest.partitions.push_back(std::move(summary));
+			}
+		}
 		result.push_back(std::move(manifest));
 	}
 	return result;
@@ -224,6 +253,11 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 }
 
 } // namespace
+
+std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
+                                                      const IcebergSnapshot &snapshot, const IcebergOptions &options) {
+	return ReadManifestList(context, table, snapshot, options);
+}
 
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,

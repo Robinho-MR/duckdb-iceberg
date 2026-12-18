@@ -148,6 +148,65 @@ IdentityValues(const IcebergTableMetadata &metadata, const IcebergSchema &schema
 	return result;
 }
 
+//! Whether DuckDB keeps min/max statistics for the Iceberg primitive type
+bool HasNumericStatistics(const std::string &type) {
+	static constexpr const char *TYPES[] = {"int",  "long",      "float",       "double",       "date",
+	                                        "time", "timestamp", "timestamptz", "timestamp_ns", "timestamptz_ns"};
+	for (auto candidate : TYPES) {
+		if (type == candidate) {
+			return true;
+		}
+	}
+	return StartsWith(type, "decimal");
+}
+
+//! The statistics of the top-level primitive columns of a data file, from the metrics its manifest entry records.
+//! The scan skips the files they prove a filter false for.
+std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>>
+FileColumnStatistics(Factory &factory, const IcebergSchema &schema, const IcebergDataFile &file) {
+	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> result;
+	for (auto &column : schema.columns) {
+		if (!column.children.empty() || column.type == "struct" || column.type == "list" || column.type == "map") {
+			continue;
+		}
+		std::vector<std::pair<std::string, std::string>> stats;
+		auto value_count = file.value_counts.find(column.id);
+		auto null_count = file.null_value_counts.find(column.id);
+		if (null_count != file.null_value_counts.end()) {
+			stats.emplace_back("count", std::to_string(value_count != file.value_counts.end() ? value_count->second
+			                                                                                  : file.record_count));
+			stats.emplace_back("null_count", std::to_string(null_count->second));
+		}
+		if (HasNumericStatistics(column.type)) {
+			auto lower = file.lower_bounds.find(column.id);
+			auto upper = file.upper_bounds.find(column.id);
+			// NaN sorts above every number in DuckDB, and Iceberg bounds leave it out
+			bool may_have_nan = false;
+			if (column.type == "float" || column.type == "double") {
+				auto nan_count = file.nan_value_counts.find(column.id);
+				may_have_nan = nan_count == file.nan_value_counts.end() || nan_count->second != 0;
+			}
+			if (lower != file.lower_bounds.end() && upper != file.upper_bounds.end() && !may_have_nan) {
+				auto min = DecodeIcebergBound(factory, column, lower->second);
+				auto max = DecodeIcebergBound(factory, column, upper->second);
+				if (min && max) {
+					stats.emplace_back("min", *min);
+					stats.emplace_back("max", *max);
+				}
+			}
+		}
+		if (stats.empty()) {
+			continue;
+		}
+		std::string key = "\"";
+		for (auto c : column.name) {
+			key += c == '"' ? std::string("\"\"") : std::string(1, c);
+		}
+		result.emplace_back(key + "\"", std::move(stats));
+	}
+	return result;
+}
+
 std::string DeletedPositionsQuery(const IcebergOptions &options, const std::string &table_location,
                                   const IcebergDataFile &data_file,
                                   const std::vector<const IcebergDataFile *> &deletes) {
@@ -212,6 +271,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 		IcebergScanFile file;
 		file.path = options.ResolvePath(table.table_location, data_file.file_path);
 		file.column_values = IdentityValues(metadata, schema, data);
+		file.column_statistics = FileColumnStatistics(factory, schema, data_file);
 		std::vector<const IcebergDataFile *> positional;
 		std::vector<const IcebergDataFile *> equality;
 		for (auto &deletes : delete_entries) {
@@ -289,7 +349,8 @@ struct ScanState {
 };
 
 constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGINT, filter_query VARCHAR, "
-                                       "column_values MAP(VARCHAR, VARCHAR))";
+                                       "column_values MAP(VARCHAR, VARCHAR), "
+                                       "column_statistics MAP(VARCHAR, MAP(VARCHAR, VARCHAR)))";
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	input.SetGlobalState<ScanState>();
@@ -323,6 +384,21 @@ void ScanExec(TableFunction::ExecInput &input) {
 				                                 : Value::CreateNull(factory, varchar));
 			}
 			fields.emplace_back("column_values", Value::CreateMap(factory, values));
+		}
+		if (file.column_statistics.empty()) {
+			fields.emplace_back("column_statistics",
+			                    Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, MAP(VARCHAR, VARCHAR))")));
+		} else {
+			std::vector<std::pair<Value, Value>> columns;
+			for (auto &column : file.column_statistics) {
+				std::vector<std::pair<Value, Value>> stats;
+				for (auto &stat : column.second) {
+					stats.emplace_back(Value::Create(factory, varchar_t(stat.first)),
+					                   Value::Create(factory, varchar_t(stat.second)));
+				}
+				columns.emplace_back(Value::Create(factory, varchar_t(column.first)), Value::CreateMap(factory, stats));
+			}
+			fields.emplace_back("column_statistics", Value::CreateMap(factory, columns));
 		}
 		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}

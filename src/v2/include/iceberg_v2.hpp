@@ -227,6 +227,15 @@ enum class ManifestContent : uint8_t { DATA = 0, DELETES = 1 };
 enum class EntryStatus : uint8_t { EXISTING = 0, ADDED = 1, DELETED = 2 };
 enum class FileContent : uint8_t { DATA = 0, POSITION_DELETES = 1, EQUALITY_DELETES = 2 };
 
+//! The summary of the values of a partition field in the files of a manifest
+struct IcebergPartitionSummary {
+	bool contains_null = false;
+	std::optional<bool> contains_nan;
+	//! In the binary single-value serialization of the partition field's type
+	std::optional<std::string> lower_bound;
+	std::optional<std::string> upper_bound;
+};
+
 struct IcebergManifest {
 	std::string manifest_path;
 	int64_t manifest_length = 0;
@@ -235,6 +244,12 @@ struct IcebergManifest {
 	int64_t sequence_number = 0;
 	int64_t min_sequence_number = 0;
 	int64_t added_snapshot_id = 0;
+	//! The file counts of the manifest list, optional in v1
+	std::optional<int64_t> added_files_count;
+	std::optional<int64_t> existing_files_count;
+	std::optional<int64_t> deleted_files_count;
+	//! One per field of the partition spec
+	std::vector<IcebergPartitionSummary> partitions;
 };
 
 struct IcebergDataFile {
@@ -272,6 +287,9 @@ struct IcebergManifestWithEntries {
 	std::vector<IcebergManifestEntry> entries;
 };
 
+//! Reads the manifest list of a snapshot
+std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
+                                                      const IcebergSnapshot &snapshot, const IcebergOptions &options);
 //! Reads the manifest list and the manifests of a snapshot
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,
@@ -279,6 +297,8 @@ std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, 
 std::string ManifestContentToString(ManifestContent content);
 std::string EntryStatusToString(EntryStatus status);
 std::string FileContentToString(FileContent content);
+//! The text of a bound in the binary single-value serialization of the type of a field, nullopt if unreadable
+std::optional<std::string> DecodeIcebergBound(Factory &factory, const IcebergColumn &column, const std::string &bytes);
 
 //===--------------------------------------------------------------------===//
 // Scan
@@ -290,6 +310,8 @@ struct IcebergScanFile {
 	std::optional<std::string> filter_query;
 	//! Identity partition values as text by column name, nullopt for NULL
 	std::vector<std::pair<std::string, std::optional<std::string>>> column_values;
+	//! Statistics of the columns from the manifest, by quoted column path and statistic name
+	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> column_statistics;
 };
 
 struct IcebergScanPlan {
@@ -325,6 +347,8 @@ IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, co
 std::string PartitionSpecJSON(const IcebergPartitionSpec &spec);
 //! The JSON of the sort order of the keys of SORTED BY over a schema
 std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id);
+//! The Iceberg type of the value of a partition field
+std::string PartitionResultIcebergType(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! The DuckDB type of the value of a partition field, as SQL
 std::string PartitionResultType(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! SQL computing the value of a partition field from the columns of a row
@@ -367,6 +391,8 @@ struct IcebergWrittenManifest {
 	int64_t existing_rows = 0;
 	int64_t deleted_rows = 0;
 	std::optional<int64_t> first_row_id;
+	//! One per field of the partition spec
+	std::vector<IcebergPartitionSummary> partitions;
 };
 
 //! A snapshot to add to the metadata of a table

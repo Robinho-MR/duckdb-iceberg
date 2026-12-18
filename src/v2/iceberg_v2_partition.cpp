@@ -305,6 +305,18 @@ std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSch
 	return "{\"order-id\": " + std::to_string(order_id) + ", \"fields\": [" + fields + "]}";
 }
 
+std::string PartitionResultIcebergType(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	auto &transform = field.transform;
+	if (transform == "year" || transform == "month" || transform == "hour" || StartsWith(transform, "bucket")) {
+		return "int";
+	}
+	if (transform == "day") {
+		return "date";
+	}
+	auto source = schema.FindColumn(field.source_id);
+	return source ? source->type : std::string();
+}
+
 std::string PartitionResultType(const IcebergPartitionField &field, const IcebergSchema &schema) {
 	auto &transform = field.transform;
 	if (transform == "year" || transform == "month" || transform == "hour" || StartsWith(transform, "bucket")) {

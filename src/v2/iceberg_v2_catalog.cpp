@@ -14,7 +14,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <random>
 #include <set>
+#include <thread>
 
 namespace iceberg_v2 {
 
@@ -271,12 +274,14 @@ std::string EncodeNamespace(const RestOptions &options, const std::vector<std::s
 
 struct RestResponse {
 	bool missing = false;
+	//! The catalog rejected a commit with 409 Conflict: `body` is the error message
+	bool conflict = false;
 	std::string body;
 };
 
 RestResponse Request(Context &context, const RestOptions &options, const std::string &url, bool load_table = false,
                      bool allow_missing = false, HttpMethod method = HttpMethod::HTTP_GET,
-                     const std::string &body = std::string()) {
+                     const std::string &body = std::string(), bool allow_conflict = false) {
 	HttpRequest request;
 	request.method = method;
 	request.url = url;
@@ -308,6 +313,11 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 				message = JsonString(error, "message");
 			}
 		} catch (std::exception &) {
+		}
+		if (allow_conflict && response.status == 409) {
+			result.conflict = true;
+			result.body = "Request to '" + url + "' returned status 409 (Conflict_409): " + message;
+			return result;
 		}
 		throw IOException("Request to '" + url + "' returned status " + std::to_string(response.status) + ": " +
 		                  message);
@@ -408,6 +418,21 @@ struct LoadedTable {
 //! A table by namespace (encoded) and name
 using TableKey = std::pair<std::string, std::string>;
 
+//! A snapshot a statement adds: its manifests, and what it adds to the totals of the table
+struct StagedSnapshot {
+	int64_t snapshot_id = 0;
+	std::vector<IcebergWrittenManifest> manifests;
+	int64_t data_files = 0;
+	int64_t added_rows = 0;
+	int64_t added_size = 0;
+	int64_t delete_files = 0;
+	int64_t deleted_positions = 0;
+	int64_t delete_size = 0;
+	int64_t changed_partitions = 0;
+	//! The manifest list, written for the parent the snapshot was last staged on
+	std::string manifest_list;
+};
+
 //! The changes a transaction commits to a table: the requirements of the state it started from, and the updates
 struct PendingTable {
 	std::vector<std::string> levels;
@@ -419,6 +444,12 @@ struct PendingTable {
 	std::vector<std::string> updates;
 	//! The snapshot `main` ends up at, set once after the other updates
 	std::optional<int64_t> main_snapshot_id;
+	//! The table as the transaction first saw it
+	std::shared_ptr<LoadedTable> base;
+	//! Whether the transaction only adds snapshots to the table, so a conflicting commit can add them to a newer
+	//! state of the table and commit again
+	bool append_only = true;
+	std::vector<StagedSnapshot> appends;
 };
 
 //! A transaction stages its changes and commits them to the catalog at once, as one request
@@ -433,7 +464,8 @@ public:
 
 	//! Makes the changes of a statement to a table part of the transaction, and the transaction see them
 	void StageUpdates(IcebergRestSchema &schema, const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
-	                  const std::vector<std::string> &requirements, const std::vector<std::string> &updates);
+	                  const std::vector<std::string> &requirements, const std::vector<std::string> &updates,
+	                  const StagedSnapshot *append = nullptr);
 	//! The state of a table as the transaction sees it now, or `fallback` when it has none
 	std::shared_ptr<LoadedTable> GetState(const TableKey &key, const std::shared_ptr<LoadedTable> &fallback) {
 		std::lock_guard<std::mutex> guard(lock);
@@ -445,6 +477,8 @@ public:
 
 	enum class Change : uint8_t { NONE, UPDATE, DROP, RENAME };
 
+	//! When the transaction began, in milliseconds since the epoch
+	int64_t start_ms = 0;
 	std::mutex lock;
 	//! The state of the tables the transaction used, by namespace and name; null when there is no such table
 	std::map<TableKey, std::shared_ptr<LoadedTable>> tables;
@@ -540,8 +574,10 @@ class IcebergRestDatabase : public VirtualDatabase {
 public:
 	explicit IcebergRestDatabase(VirtualCatalog::AttachInput &input);
 
-	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
-		return std::make_unique<IcebergRestTransaction>(*this);
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &input) override {
+		auto result = std::make_unique<IcebergRestTransaction>(*this);
+		result->start_ms = input.GetStartTime().micros / 1000;
+		return result;
 	}
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override;
 	void ListSchemas(SchemaListInput &input) override;
@@ -563,6 +599,9 @@ public:
 	std::vector<std::string> SchemaLevels(const std::string &name) const;
 	//! Sends the changes of a transaction to the catalog
 	void CommitTransaction(Context &context, IcebergRestTransaction &transaction);
+	//! Adds the appends of a transaction to the table as the catalog has it now, after a conflicting commit
+	void RestageAppends(Context &context, Connection &connection, IcebergRestTransaction &transaction,
+	                    const TableKey &key, PendingTable &table);
 	//! The name of the table as the original qualifies it in messages: database, namespace and table
 	std::string QualifiedName(const std::vector<std::string> &levels, const std::string &name) const;
 
@@ -829,6 +868,60 @@ void CreateVendedSecret(Context &context, const RestOptions &options, const std:
 	context.CreateSecret(secret, SecretOnConflict::REPLACE);
 }
 
+//! Makes the table what it was when the transaction began, by its metadata-log, unless iceberg_use_metadata_log is
+//! disabled: a transaction sees the tables as of its start
+void PinToTransactionStart(Context &context, int64_t start_ms, LoadedTable &table, const std::string &name) {
+	auto &config = context.GetConfig();
+	auto use_log = config.TryGetOption("iceberg_use_metadata_log");
+	if (use_log && !use_log->value.IsNull() && !use_log->value.Get<bool>()) {
+		return;
+	}
+	int64_t skew_ms = 0;
+	auto skew = config.TryGetOption(METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE);
+	if (skew && !skew->value.IsNull()) {
+		skew_ms = skew->value.Get<int64_t>();
+	}
+	auto cutoff = start_ms > std::numeric_limits<int64_t>::max() - skew_ms ? std::numeric_limits<int64_t>::max()
+	                                                                       : start_ms + skew_ms;
+	std::string path;
+	{
+		JsonDocument doc(table.metadata_json, "table metadata");
+		auto root = doc.Root();
+		if (JsonInt(root, "last-updated-ms", 0) <= cutoff) {
+			return;
+		}
+		auto log = yyjson_obj_get(root, "metadata-log");
+		if (!yyjson_is_arr(log) || yyjson_arr_size(log) == 0) {
+			throw InvalidConfigurationException(
+			    "Cannot reconstruct table '" + name +
+			    "' at the transaction start because iceberg_use_metadata_log is enabled, but the table metadata does "
+			    "not contain a metadata-log. Set iceberg_use_metadata_log = false to accept the latest table state "
+			    "resolved by this transaction instead");
+		}
+		size_t index, max;
+		yyjson_val *entry;
+		yyjson_arr_foreach(log, index, max, entry) {
+			if (JsonInt(entry, "timestamp-ms", std::numeric_limits<int64_t>::max()) <= cutoff) {
+				path = JsonString(entry, "metadata-file");
+			}
+		}
+	}
+	if (path.empty()) {
+		throw InvalidConfigurationException(
+		    "Cannot reconstruct table '" + name +
+		    "' at the transaction start because its metadata-log has no entry from that time or earlier, including "
+		    "the clock-skew allowance. Set iceberg_use_metadata_log = false to accept the latest table state resolved "
+		    "by this transaction instead");
+	}
+	table.metadata_json = EndsWith(path, ".gz.metadata.json") || EndsWith(path, ".metadata.json.gz")
+	                          ? ReadGzipFile(context, path)
+	                          : ReadFile(context, path);
+	table.metadata_location = path;
+	table.version = path;
+	table.table.metadata = ParseTableMetadata(table.metadata_json);
+	table.table.table_location = table.table.metadata.location;
+}
+
 std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, IcebergRestTransaction &transaction,
                                                             IcebergRestSchema &schema, const std::string &name) {
 	auto key = std::make_pair(schema.encoded, name);
@@ -844,6 +937,7 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	std::shared_ptr<LoadedTable> result;
 	if (!response.missing) {
 		result = ParseLoadResult(context, response.body, name);
+		PinToTransactionStart(context, transaction.start_ms, *result, QualifiedName(schema.levels, name));
 	}
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
@@ -1459,6 +1553,16 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	if (input.GetKind() != Modification::INSERT_ROWS) {
 		auto &metadata = loaded->table.metadata;
 		CheckWritable(metadata, name);
+		// DuckDB writes positional delete files only, which a copy-on-write table refuses
+		auto mode_property = input.GetKind() == Modification::DELETE_ROWS ? "write.delete.mode" : "write.update.mode";
+		auto mode = metadata.properties.find(mode_property);
+		if (mode != metadata.properties.end() && !mode->second.empty() && mode->second != "merge-on-read") {
+			throw NotImplementedException(std::string("Table property '") + mode_property + "' is set to '" +
+			                              mode->second + "' for table " + name +
+			                              ", and only merge-on-read is supported for deletes, updates and merges. Set "
+			                              "it with ALTER TABLE " +
+			                              name + " SET ('" + mode_property + "' = 'merge-on-read')");
+		}
 		if (metadata.format_version >= 3) {
 			throw NotImplementedException("Deleting rows of the Iceberg v3 table '" + name +
 			                              "' takes deletion vectors, which are not supported yet");
@@ -1507,11 +1611,11 @@ void IcebergRestTable::StageUpdates(IcebergRestTransaction &transaction, const s
 	transaction.StageUpdates(GetRestSchema(), name, loaded, requirements, updates);
 }
 
-void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &transaction,
-                                    const IcebergFileChanges &changes) {
-	// a statement may change the table more than once, e.g. a MERGE: each snapshot follows the one before
-	auto state = transaction.GetState(TableKey(GetRestSchema().encoded, name), loaded);
-	auto &metadata = state->table.metadata;
+//! Adds the staged snapshot to the table in `metadata`: writes its manifest list on the current snapshot of the table,
+//! and returns the requirement on that snapshot and the updates that add the new one
+std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &connection, const std::string &name,
+                                                                 const IcebergTableMetadata &metadata,
+                                                                 StagedSnapshot &staged) {
 	auto write = TableWrite(metadata);
 	const IcebergSnapshot *current =
 	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
@@ -1519,55 +1623,18 @@ void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &tr
 		throw NotImplementedException("Changing the Iceberg table '" + name +
 		                              "', whose snapshot has no manifest list, is not supported");
 	}
-	auto &files = changes.data_files;
-	int64_t added_rows = 0;
-	int64_t added_size = 0;
-	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
-	for (auto &file : files) {
-		added_rows += file.record_count;
-		added_size += file.file_size;
-		partitions.emplace(write.spec.spec_id, file.partition);
-	}
-	int64_t delete_file_count = 0;
-	int64_t deleted_positions = 0;
-	int64_t delete_size = 0;
-	for (auto &spec_files : changes.delete_files) {
-		for (auto &file : spec_files.second) {
-			delete_file_count++;
-			deleted_positions += file.record_count;
-			delete_size += file.file_size;
-			partitions.emplace(spec_files.first, file.partition);
-		}
-	}
-	auto connection = context.ConnectInTransaction();
-	auto snapshot_id = GenerateSnapshotId();
 	auto sequence_number = metadata.last_sequence_number + 1;
 	auto first_row_id = metadata.next_row_id.value_or(0);
-	std::vector<IcebergWrittenManifest> manifests;
-	if (!files.empty()) {
-		auto manifest = WriteDataManifest(context, connection, write, snapshot_id, sequence_number,
-		                                  DataFilesRelation(write, files), nullptr, "");
-		manifest.added_files = static_cast<int32_t>(files.size());
-		manifest.added_rows = added_rows;
-		if (write.format_version >= 3) {
+	for (auto &manifest : staged.manifests) {
+		manifest.sequence_number = sequence_number;
+		manifest.min_sequence_number = sequence_number;
+		if (manifest.content == 0 && write.format_version >= 3) {
 			manifest.first_row_id = first_row_id;
 		}
-		manifests.push_back(std::move(manifest));
-	}
-	for (auto &spec_files : changes.delete_files) {
-		auto delete_write = write;
-		delete_write.spec = metadata.GetPartitionSpec(spec_files.first);
-		auto manifest = WriteDataManifest(context, connection, delete_write, snapshot_id, sequence_number,
-		                                  DataFilesRelation(delete_write, spec_files.second), nullptr, "", true);
-		manifest.added_files = static_cast<int32_t>(spec_files.second.size());
-		for (auto &file : spec_files.second) {
-			manifest.added_rows += file.record_count;
-		}
-		manifests.push_back(std::move(manifest));
 	}
 
 	IcebergNewSnapshot snapshot;
-	snapshot.snapshot_id = snapshot_id;
+	snapshot.snapshot_id = staged.snapshot_id;
 	if (current) {
 		snapshot.parent_snapshot_id = current->snapshot_id;
 	}
@@ -1575,43 +1642,94 @@ void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &tr
 	snapshot.timestamp_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	snapshot.operation = delete_file_count == 0 ? "append" : files.empty() ? "delete" : "overwrite";
+	snapshot.operation = staged.delete_files == 0 ? "append" : staged.data_files == 0 ? "delete" : "overwrite";
 	snapshot.schema_id = metadata.current_schema_id;
 	snapshot.first_row_id = first_row_id;
-	snapshot.added_rows = added_rows;
+	snapshot.added_rows = staged.added_rows;
 	snapshot.manifest_list = JoinPath(JoinPath(metadata.location, "metadata"),
-	                                  "snap-" + std::to_string(snapshot_id) + "-1-" + GenerateUUID() + ".avro");
+	                                  "snap-" + std::to_string(staged.snapshot_id) + "-1-" + GenerateUUID() + ".avro");
 	auto total = [&](const char *key, int64_t added) {
 		return std::to_string(SummaryValue(current, key) + added);
 	};
-	if (!files.empty()) {
-		snapshot.summary = {{"added-data-files", std::to_string(files.size())},
-		                    {"added-records", std::to_string(added_rows)},
-		                    {"added-files-size", std::to_string(added_size)}};
+	if (staged.data_files > 0) {
+		snapshot.summary = {{"added-data-files", std::to_string(staged.data_files)},
+		                    {"added-records", std::to_string(staged.added_rows)},
+		                    {"added-files-size", std::to_string(staged.added_size)}};
 	}
-	if (delete_file_count > 0) {
-		snapshot.summary.emplace_back("added-delete-files", std::to_string(delete_file_count));
-		snapshot.summary.emplace_back("added-position-delete-files", std::to_string(delete_file_count));
-		snapshot.summary.emplace_back("added-position-deletes", std::to_string(deleted_positions));
-		if (files.empty()) {
-			snapshot.summary.emplace_back("added-files-size", std::to_string(delete_size));
+	if (staged.delete_files > 0) {
+		snapshot.summary.emplace_back("added-delete-files", std::to_string(staged.delete_files));
+		snapshot.summary.emplace_back("added-position-delete-files", std::to_string(staged.delete_files));
+		snapshot.summary.emplace_back("added-position-deletes", std::to_string(staged.deleted_positions));
+		if (staged.data_files == 0) {
+			snapshot.summary.emplace_back("added-files-size", std::to_string(staged.delete_size));
 		}
 	}
-	snapshot.summary.emplace_back("changed-partition-count", std::to_string(partitions.size()));
-	snapshot.summary.emplace_back("total-data-files", total("total-data-files", static_cast<int64_t>(files.size())));
-	snapshot.summary.emplace_back("total-records", total("total-records", added_rows));
-	snapshot.summary.emplace_back("total-files-size", total("total-files-size", added_size + delete_size));
-	snapshot.summary.emplace_back("total-delete-files", total("total-delete-files", delete_file_count));
-	snapshot.summary.emplace_back("total-position-deletes", total("total-position-deletes", deleted_positions));
+	snapshot.summary.emplace_back("changed-partition-count", std::to_string(staged.changed_partitions));
+	snapshot.summary.emplace_back("total-data-files", total("total-data-files", staged.data_files));
+	snapshot.summary.emplace_back("total-records", total("total-records", staged.added_rows));
+	snapshot.summary.emplace_back("total-files-size",
+	                              total("total-files-size", staged.added_size + staged.delete_size));
+	snapshot.summary.emplace_back("total-delete-files", total("total-delete-files", staged.delete_files));
+	snapshot.summary.emplace_back("total-position-deletes", total("total-position-deletes", staged.deleted_positions));
 	snapshot.summary.emplace_back("total-equality-deletes", total("total-equality-deletes", 0));
-	WriteManifestList(connection, write, manifests, snapshot.manifest_list, current ? current->manifest_list : "");
+	WriteManifestList(connection, write, staged.manifests, snapshot.manifest_list,
+	                  current ? current->manifest_list : "");
+	staged.manifest_list = snapshot.manifest_list;
 
 	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
-	StageUpdates(transaction,
-	             {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " + current_id + "}"},
-	             {"{\"action\": \"add-snapshot\", \"snapshot\": " + SnapshotJSON(snapshot, write.format_version) + "}",
-	              "{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": \"branch\", \"snapshot-id\": " +
-	                  std::to_string(snapshot_id) + "}"});
+	return {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " + current_id + "}",
+	        {"{\"action\": \"add-snapshot\", \"snapshot\": " + SnapshotJSON(snapshot, write.format_version) + "}",
+	         "{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": \"branch\", \"snapshot-id\": " +
+	             std::to_string(staged.snapshot_id) + "}"}};
+}
+
+void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &transaction,
+                                    const IcebergFileChanges &changes) {
+	// a statement may change the table more than once, e.g. a MERGE: each snapshot follows the one before
+	auto state = transaction.GetState(TableKey(GetRestSchema().encoded, name), loaded);
+	auto &metadata = state->table.metadata;
+	auto write = TableWrite(metadata);
+	auto &files = changes.data_files;
+	StagedSnapshot staged;
+	staged.snapshot_id = GenerateSnapshotId();
+	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
+	for (auto &file : files) {
+		staged.added_rows += file.record_count;
+		staged.added_size += file.file_size;
+		partitions.emplace(write.spec.spec_id, file.partition);
+	}
+	staged.data_files = static_cast<int64_t>(files.size());
+	for (auto &spec_files : changes.delete_files) {
+		for (auto &file : spec_files.second) {
+			staged.delete_files++;
+			staged.deleted_positions += file.record_count;
+			staged.delete_size += file.file_size;
+			partitions.emplace(spec_files.first, file.partition);
+		}
+	}
+	staged.changed_partitions = static_cast<int64_t>(partitions.size());
+	auto connection = context.ConnectInTransaction();
+	auto sequence_number = metadata.last_sequence_number + 1;
+	if (!files.empty()) {
+		auto manifest = WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
+		                                  DataFilesRelation(write, files), nullptr, "");
+		manifest.added_files = static_cast<int32_t>(files.size());
+		manifest.added_rows = staged.added_rows;
+		staged.manifests.push_back(std::move(manifest));
+	}
+	for (auto &spec_files : changes.delete_files) {
+		auto delete_write = write;
+		delete_write.spec = metadata.GetPartitionSpec(spec_files.first);
+		auto manifest = WriteDataManifest(context, connection, delete_write, staged.snapshot_id, sequence_number,
+		                                  DataFilesRelation(delete_write, spec_files.second), nullptr, "", true);
+		manifest.added_files = static_cast<int32_t>(spec_files.second.size());
+		for (auto &file : spec_files.second) {
+			manifest.added_rows += file.record_count;
+		}
+		staged.manifests.push_back(std::move(manifest));
+	}
+	auto updates = SnapshotUpdates(connection, name, metadata, staged);
+	transaction.StageUpdates(GetRestSchema(), name, loaded, {updates.first}, updates.second, &staged);
 }
 
 void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction &transaction,
@@ -1780,10 +1898,15 @@ void IcebergRestTransaction::CheckChange(const TableKey &key, bool drop_or_renam
 	}
 }
 
+std::string SchemaRequirement(const IcebergTableMetadata &metadata) {
+	return "{\"type\": \"assert-current-schema-id\", \"current-schema-id\": " +
+	       std::to_string(metadata.current_schema_id) + "}";
+}
+
 void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::string &name,
                                           const std::shared_ptr<LoadedTable> &loaded,
                                           const std::vector<std::string> &requirements,
-                                          const std::vector<std::string> &updates) {
+                                          const std::vector<std::string> &updates, const StagedSnapshot *append) {
 	TableKey key(schema.encoded, name);
 	std::lock_guard<std::mutex> guard(lock);
 	CheckChange(key, false);
@@ -1794,9 +1917,19 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	if (table.name.empty()) {
 		table.levels = schema.levels;
 		table.name = name;
+		table.base = current;
 		table.requirements.push_back(
 		    "{\"type\": \"assert-table-uuid\", \"uuid\": " + JsonQuote(current->table.metadata.table_uuid) + "}");
 		table.requirement_types.insert("assert-table-uuid");
+	}
+	// the files of an append are written with the schema the transaction started from
+	if (append && table.append_only && table.requirement_types.insert("assert-current-schema-id").second) {
+		table.requirements.push_back(SchemaRequirement(current->table.metadata));
+	}
+	if (append) {
+		table.appends.push_back(*append);
+	} else {
+		table.append_only = false;
 	}
 	// the requirements are those of the state the transaction started from
 	for (auto &requirement : requirements) {
@@ -1830,6 +1963,134 @@ void IcebergRestTransaction::Commit(Context &context) {
 	}
 }
 
+//! The commit.retry.* properties of a table
+struct RetryConfig {
+	int64_t num_retries = 4;
+	int64_t min_wait_ms = 100;
+	int64_t max_wait_ms = 60 * 1000;
+	int64_t total_wait_ms = 30 * 60 * 1000;
+
+	//! The config of tables committed at once: the one that retries the most
+	RetryConfig MostLenient(const RetryConfig &other) const {
+		RetryConfig result;
+		result.num_retries = std::max(num_retries, other.num_retries);
+		result.min_wait_ms = std::min(min_wait_ms, other.min_wait_ms);
+		result.max_wait_ms = std::max(max_wait_ms, other.max_wait_ms);
+		result.total_wait_ms = std::max(total_wait_ms, other.total_wait_ms);
+		result.min_wait_ms = std::min(result.min_wait_ms, result.max_wait_ms);
+		return result;
+	}
+};
+
+//! A non-negative integer table property, or `fallback` when it is not set or not valid
+int64_t RetryProperty(const IcebergTableMetadata &metadata, const char *key, int64_t fallback, bool allow_zero) {
+	auto entry = metadata.properties.find(key);
+	if (entry == metadata.properties.end() || entry->second.empty()) {
+		return fallback;
+	}
+	try {
+		auto value = std::stoll(entry->second);
+		return value < 0 || (value == 0 && !allow_zero) ? fallback : value;
+	} catch (std::exception &) {
+		return fallback;
+	}
+}
+
+RetryConfig TableRetryConfig(const IcebergTableMetadata &metadata) {
+	RetryConfig result;
+	result.num_retries = RetryProperty(metadata, "commit.retry.num-retries", result.num_retries, true);
+	result.min_wait_ms = RetryProperty(metadata, "commit.retry.min-wait-ms", result.min_wait_ms, false);
+	result.max_wait_ms = RetryProperty(metadata, "commit.retry.max-wait-ms", result.max_wait_ms, false);
+	result.total_wait_ms = RetryProperty(metadata, "commit.retry.total-timeout-ms", result.total_wait_ms, false);
+	result.min_wait_ms = std::min(result.min_wait_ms, result.max_wait_ms);
+	return result;
+}
+
+//! Throws unless deletes staged on `base` may be added to `now` as they are: the table asks for snapshot
+//! isolation, and only appends were committed since
+void VerifyDeletesReapply(const std::string &name, const IcebergTableMetadata &base, const IcebergTableMetadata &now) {
+	auto scanned = base.current_snapshot_id;
+	auto tip = now.current_snapshot_id;
+	if (!scanned || !tip || *scanned == *tip) {
+		return;
+	}
+	auto reapply = false;
+	auto isolation = base.properties.find("write.delete.isolation-level");
+	auto base_snapshot = now.FindSnapshot(*scanned);
+	auto tip_snapshot = now.FindSnapshot(*tip);
+	if (isolation != base.properties.end() && Lower(isolation->second) == "snapshot" && base_snapshot && tip_snapshot &&
+	    base_snapshot->sequence_number && tip_snapshot->sequence_number) {
+		reapply = true;
+		for (auto &snapshot : now.snapshots) {
+			auto sequence = snapshot.sequence_number.value_or(0);
+			if (sequence > *base_snapshot->sequence_number && sequence <= *tip_snapshot->sequence_number &&
+			    snapshot.operation != "append") {
+				reapply = false;
+			}
+		}
+	}
+	if (!reapply) {
+		throw TransactionError("DELETE on \"" + name + "\" conflicts with a concurrent commit (scanned snapshot " +
+		                       std::to_string(*scanned) + ", now at " + std::to_string(*tip) +
+		                       "); re-run the DELETE. Set 'write.delete.isolation-level'='snapshot' to allow "
+		                       "re-applying deletes over concurrent appends.");
+	}
+}
+
+void IcebergRestDatabase::RestageAppends(Context &context, Connection &connection, IcebergRestTransaction &transaction,
+                                         const TableKey &key, PendingTable &table) {
+	auto incompatible = [&]() {
+		return TransactionError("Table " + QualifiedName(table.levels, table.name) +
+		                        " changed incompatibly while retrying commit");
+	};
+	auto response =
+	    Request(context, options, Url("namespaces/" + key.first + "/tables/" + UrlEncode(table.name)), true, true);
+	if (response.missing) {
+		throw incompatible();
+	}
+	auto fresh = ParseLoadResult(context, response.body, table.name);
+	auto &base = table.base->table.metadata;
+	auto &now = fresh->table.metadata;
+	if (base.table_uuid != now.table_uuid || base.current_schema_id != now.current_schema_id ||
+	    base.default_spec_id != now.default_spec_id || base.default_sort_order_id != now.default_sort_order_id) {
+		throw incompatible();
+	}
+	auto deletes = false;
+	for (auto &append : table.appends) {
+		deletes = deletes || append.delete_files > 0;
+	}
+	if (deletes) {
+		VerifyDeletesReapply(table.name, base, now);
+	}
+	auto fs = context.GetFileSystem();
+	auto state = fresh;
+	std::string requirement;
+	table.updates.clear();
+	for (auto &append : table.appends) {
+		auto rejected_list = append.manifest_list;
+		auto staged = SnapshotUpdates(connection, table.name, state->table.metadata, append);
+		try {
+			fs.Remove(rejected_list);
+		} catch (std::exception &) {
+		}
+		if (requirement.empty()) {
+			requirement = staged.first;
+		}
+		auto next = std::make_shared<LoadedTable>(*state);
+		next->metadata_json = ApplyTableUpdates(state->metadata_json, staged.second);
+		next->version = NewLocalVersion();
+		next->table.metadata = ParseTableMetadata(next->metadata_json);
+		next->table.table_location = next->table.metadata.location;
+		state = std::move(next);
+		table.updates.push_back(staged.second[0]);
+		table.main_snapshot_id = append.snapshot_id;
+	}
+	table.requirements = {"{\"type\": \"assert-table-uuid\", \"uuid\": " + JsonQuote(now.table_uuid) + "}", requirement,
+	                      SchemaRequirement(now)};
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	transaction.tables[key] = std::move(state);
+}
+
 void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransaction &transaction) {
 	for (auto &schema : transaction.created_schemas) {
 		auto body = "{\"namespace\": " + NamespaceJSON(schema.second) + ", \"properties\": {}}";
@@ -1851,51 +2112,90 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 	}
 	switch (transaction.change) {
 	case IcebergRestTransaction::Change::UPDATE: {
-		std::vector<std::pair<const PendingTable *, std::string>> changes;
-		auto creates = false;
-		for (auto &entry : transaction.pending) {
-			auto &table = entry.second;
-			auto updates = table.updates;
-			if (table.main_snapshot_id) {
-				updates.push_back("{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": \"branch\", "
-				                  "\"snapshot-id\": " +
-				                  std::to_string(*table.main_snapshot_id) + "}");
+		RetryConfig retry;
+		auto retryable = true;
+		int64_t waited_ms = 0;
+		int64_t previous_wait_ms = 0;
+		std::mt19937_64 random(std::random_device {}());
+		for (idx_t attempt = 0;; attempt++) {
+			std::vector<std::pair<const PendingTable *, std::string>> changes;
+			auto creates = false;
+			for (auto &entry : transaction.pending) {
+				auto &table = entry.second;
+				auto updates = table.updates;
+				if (table.main_snapshot_id) {
+					updates.push_back("{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
+					                  "\"branch\", \"snapshot-id\": " +
+					                  std::to_string(*table.main_snapshot_id) + "}");
+				}
+				if (updates.empty() && !table.assert_create) {
+					continue;
+				}
+				creates = creates || table.assert_create;
+				if (attempt == 0) {
+					retryable = retryable && !table.assert_create && table.append_only && !table.appends.empty();
+					auto config = TableRetryConfig(transaction.GetState(entry.first, table.base)->table.metadata);
+					retry = changes.empty() ? config : retry.MostLenient(config);
+				}
+				auto requirements = table.assert_create ? std::vector<std::string> {"{\"type\": \"assert-create\"}"}
+				                                        : table.requirements;
+				std::string requirement_list, update_list;
+				for (auto &requirement : requirements) {
+					requirement_list += (requirement_list.empty() ? "" : ", ") + requirement;
+				}
+				for (auto &update : updates) {
+					update_list += (update_list.empty() ? "" : ", ") + update;
+				}
+				changes.emplace_back(&table, "{\"identifier\": {\"namespace\": " + NamespaceJSON(table.levels) +
+				                                 ", \"name\": " + JsonQuote(table.name) + "}, \"requirements\": [" +
+				                                 requirement_list + "], \"updates\": [" + update_list + "]}");
 			}
-			if (updates.empty() && !table.assert_create) {
-				continue;
+			if (changes.empty()) {
+				break;
 			}
-			creates = creates || table.assert_create;
-			auto requirements =
-			    table.assert_create ? std::vector<std::string> {"{\"type\": \"assert-create\"}"} : table.requirements;
-			std::string requirement_list, update_list;
-			for (auto &requirement : requirements) {
-				requirement_list += (requirement_list.empty() ? "" : ", ") + requirement;
+			RestResponse response;
+			if (multi_table_commit && !creates) {
+				std::string list;
+				for (auto &change : changes) {
+					list += (list.empty() ? "" : ", ") + change.second;
+				}
+				response = Request(context, options, Url("transactions/commit"), false, false, HttpMethod::HTTP_POST,
+				                   "{\"table-changes\": [" + list + "]}", true);
+			} else if (changes.size() == 1) {
+				auto &table = *changes[0].first;
+				response = Request(
+				    context, options,
+				    Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name)),
+				    false, false, HttpMethod::HTTP_POST, changes[0].second, true);
+			} else {
+				throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because it "
+				                       "would require multiple table commit requests without atomic multi-table "
+				                       "commit support");
 			}
-			for (auto &update : updates) {
-				update_list += (update_list.empty() ? "" : ", ") + update;
+			if (!response.conflict) {
+				break;
 			}
-			changes.emplace_back(&table, "{\"identifier\": {\"namespace\": " + NamespaceJSON(table.levels) +
-			                                 ", \"name\": " + JsonQuote(table.name) + "}, \"requirements\": [" +
-			                                 requirement_list + "], \"updates\": [" + update_list + "]}");
-		}
-		if (changes.empty()) {
-			break;
-		}
-		if (multi_table_commit && !creates) {
-			std::string list;
-			for (auto &change : changes) {
-				list += (list.empty() ? "" : ", ") + change.second;
+			if (!retryable || attempt >= static_cast<idx_t>(retry.num_retries)) {
+				throw TransactionError(response.body);
 			}
-			Request(context, options, Url("transactions/commit"), false, false, HttpMethod::HTTP_POST,
-			        "{\"table-changes\": [" + list + "]}");
-		} else if (changes.size() == 1) {
-			auto &table = *changes[0].first;
-			Request(context, options,
-			        Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name)),
-			        false, false, HttpMethod::HTTP_POST, changes[0].second);
-		} else {
-			throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because it would "
-			                       "require multiple table commit requests without atomic multi-table commit support");
+			// decorrelated jitter: between the minimum and three times the previous wait
+			auto low = retry.min_wait_ms;
+			auto high = std::min(
+			    retry.max_wait_ms,
+			    std::max(low, previous_wait_ms > retry.max_wait_ms / 3 ? retry.max_wait_ms : previous_wait_ms * 3));
+			auto wait_ms = low + static_cast<int64_t>(random() % static_cast<uint64_t>(high - low + 1));
+			if (waited_ms + wait_ms > retry.total_wait_ms) {
+				throw TransactionError(response.body);
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+			waited_ms += wait_ms;
+			previous_wait_ms = wait_ms;
+			auto connection = context.Connect();
+			for (auto &entry : transaction.pending) {
+				if (!entry.second.appends.empty()) {
+					RestageAppends(context, connection, transaction, entry.first, entry.second);
+				}
+			}
 		}
 		break;
 	}
@@ -2236,6 +2536,74 @@ void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &
 	}
 }
 
+void VerifyNotReservedProperty(const std::string &key, const std::string &function);
+
+//! `ALTER TABLE ... SET (...)` upgrades the format version and sets properties, `RESET (...)` removes properties
+void AlterTableOptions(VirtualSchemaEntry::TableAlterInput &input, IcebergRestTransaction &transaction,
+                       IcebergRestTable &rest_table, const IcebergTableMetadata &metadata) {
+	auto &factory = input.GetContext().GetFactory();
+	std::vector<std::string> updates;
+	if (input.GetKind() == VirtualSchemaEntry::Alteration::RESET_OPTIONS) {
+		std::string removals;
+		for (auto &name : input.GetOptionNames()) {
+			removals += (removals.empty() ? "" : ", ") + JsonQuote(name);
+		}
+		if (!removals.empty()) {
+			updates.push_back("{\"action\": \"remove-properties\", \"removals\": [" + removals + "]}");
+		}
+		rest_table.StageUpdates(transaction, {}, updates);
+		return;
+	}
+	std::optional<int64_t> format_version;
+	std::string properties;
+	for (auto &option : input.GetOptions()) {
+		auto &key = option.first;
+		auto &value = option.second;
+		if (value.IsNull()) {
+			throw BinderException("NULL is not supported as a valid option for '" + key + "'");
+		}
+		if (Lower(key) == "format-version") {
+			std::optional<Value> version;
+			try {
+				version = value.Cast(factory, factory.ParseType("INTEGER"));
+			} catch (std::exception &) {
+			}
+			if (!version) {
+				throw InvalidInputException("Can't cast 'format-version' property (" + value.ToText() + ") to INTEGER");
+			}
+			format_version = version->Get<int32_t>();
+			continue;
+		}
+		VerifyNotReservedProperty(key, "ALTER TABLE ... SET");
+		if (Lower(key) == "encryption.key-id") {
+			throw NotImplementedException("Iceberg table encryption is not supported (encryption.key-id is set)");
+		}
+		properties += (properties.empty() ? "" : ", ") + JsonQuote(key) + ": " + JsonQuote(value.ToText());
+	}
+	if (format_version) {
+		if (*format_version < metadata.format_version) {
+			throw InvalidInputException("Cannot downgrade format-version from " +
+			                            std::to_string(metadata.format_version) + " to " +
+			                            std::to_string(*format_version));
+		}
+		if (*format_version > MAX_ICEBERG_FORMAT_VERSION) {
+			throw InvalidInputException("Cannot upgrade format-version to " + std::to_string(*format_version) +
+			                            ", the highest supported version is " +
+			                            std::to_string(MAX_ICEBERG_FORMAT_VERSION));
+		}
+		if (*format_version > metadata.format_version) {
+			updates.push_back("{\"action\": \"upgrade-format-version\", \"format-version\": " +
+			                  std::to_string(*format_version) + "}");
+		}
+	}
+	if (!properties.empty()) {
+		updates.push_back("{\"action\": \"set-properties\", \"updates\": {" + properties + "}}");
+	}
+	if (!updates.empty()) {
+		rest_table.StageUpdates(transaction, {}, updates);
+	}
+}
+
 void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
@@ -2253,6 +2621,10 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	if (kind == Alteration::RENAME_TABLE || kind == Alteration::RENAME_COLUMN || kind == Alteration::RENAME_FIELD ||
 	    kind == Alteration::ADD_COLUMN || kind == Alteration::ADD_FIELD) {
 		new_name = std::string(input.GetNewName());
+	}
+	if (kind == Alteration::SET_OPTIONS || kind == Alteration::RESET_OPTIONS) {
+		AlterTableOptions(input, transaction, rest_table, metadata);
+		return;
 	}
 	std::vector<std::string> path;
 	if (kind != Alteration::RENAME_TABLE && kind != Alteration::ADD_COLUMN && kind != Alteration::SET_PARTITIONED_BY &&
@@ -2492,10 +2864,31 @@ std::vector<std::string> NameLevels(const IcebergRestDatabase &database, const s
 	return levels;
 }
 
+//! The name with the current database, and for a table the current schema, in front of the components it leaves out
+std::vector<std::string> QualifyName(Context &context, std::vector<std::string> parts, bool table) {
+	idx_t missing = (table ? 3 : 2) - std::min<idx_t>(parts.size(), table ? 3 : 2);
+	if (parts.empty() || missing == 0) {
+		return parts;
+	}
+	// a path names files, not a table
+	for (auto &part : parts) {
+		if (part.find('/') != std::string::npos || part.find('\\') != std::string::npos) {
+			return parts;
+		}
+	}
+	auto rows = QueryInTransaction(context, "SELECT current_database(), current_schema()");
+	if (rows.empty() || rows[0].size() < 2 || rows[0][0].IsNull() || rows[0][1].IsNull()) {
+		return parts;
+	}
+	std::vector<std::string> prefix {rows[0][0].ToText(), rows[0][1].ToText()};
+	parts.insert(parts.begin(), prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(missing));
+	return parts;
+}
+
 //! The table `database.schema.table` of an attached Iceberg catalog, or of a schema `database.schema`; nullopt when
 //! the name has too few components or names no attached Iceberg catalog
 std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table) {
-	auto parts = ParseQualifiedName(name);
+	auto parts = QualifyName(context, ParseQualifiedName(name), table);
 	if (parts.size() < (table ? 3 : 2)) {
 		return std::nullopt;
 	}
@@ -2526,6 +2919,16 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 		auto parts = ParseQualifiedName(name);
 		if (parts.size() == 1 && context.GetFileSystem().Exists(name)) {
 			throw InvalidInputException("Cannot call " + function + "() on a file/directory");
+		}
+		auto qualified = QualifyName(context, parts, true);
+		if (qualified.size() == 3) {
+			auto rows = QueryInTransaction(
+			    context, "SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(qualified[0]) +
+			                 " AND schema_name = " + SQLString(qualified[1]) +
+			                 " AND table_name = " + SQLString(qualified[2]));
+			if (rows.empty() || GetInt(rows[0][0], 0) == 0) {
+				throw CatalogError("Table with name " + name + " does not exist!");
+			}
 		}
 		throw InvalidInputException("Cannot call " + function + " on non-iceberg table");
 	}
@@ -2687,6 +3090,9 @@ void PropertyChangeBind(TableFunction::BindInput &input, bool table, bool set) {
 	if (table) {
 		for (auto &update : change.updates) {
 			VerifyNotReservedProperty(update.first, function);
+			if (Lower(update.first) == "encryption.key-id") {
+				throw NotImplementedException("Iceberg table encryption is not supported (encryption.key-id is set)");
+			}
 		}
 		for (auto &removal : change.removals) {
 			VerifyNotReservedProperty(removal, function);
