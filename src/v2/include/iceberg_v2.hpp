@@ -132,6 +132,12 @@ struct IcebergPartitionSpec {
 	bool IsUnpartitioned() const;
 };
 
+struct IcebergSortOrder {
+	int32_t order_id = 0;
+	//! The source column of each field
+	std::vector<int32_t> source_ids;
+};
+
 struct IcebergSnapshot {
 	int64_t snapshot_id = 0;
 	std::optional<int64_t> parent_snapshot_id;
@@ -157,6 +163,10 @@ struct IcebergTableMetadata {
 	std::map<int32_t, IcebergSchema> schemas;
 	int32_t default_spec_id = 0;
 	std::map<int32_t, IcebergPartitionSpec> partition_specs;
+	//! The highest partition field id assigned
+	int32_t last_partition_id = 999;
+	std::vector<IcebergSortOrder> sort_orders;
+	int32_t default_sort_order_id = 0;
 	std::optional<int64_t> current_snapshot_id;
 	//! In the order of the metadata
 	std::vector<IcebergSnapshot> snapshots;
@@ -356,6 +366,8 @@ struct IcebergDataFileWritten {
 	std::string column_statistics;
 	//! The value of each field of the partition spec as text, nullopt for NULL
 	std::vector<std::optional<std::string>> partition;
+	//! For a positional delete file, the data file its deletes are in
+	std::optional<std::string> referenced_data_file;
 };
 
 //! The path a manifest records for a file a COPY into `directory` reported
@@ -370,6 +382,9 @@ std::string QualifyTableLocation(Context &context, const std::string &path);
 IcebergSchema BuildIcebergSchema(const std::vector<std::string> &names, const std::vector<LogicalType> &types,
                                  int32_t format_version, int32_t &last_column_id);
 std::string SchemaToJSON(const IcebergSchema &schema);
+//! A new column of a schema, with field ids after `last_column_id`, which it advances
+IcebergColumn MakeIcebergColumn(const std::string &name, const LogicalType &type, int32_t format_version,
+                                int32_t &last_column_id);
 //! The FIELD_IDS option of a parquet COPY, as a SQL literal
 std::string ParquetFieldIds(const IcebergSchema &schema);
 //! The FIELD_IDS option of a parquet write, as a value
@@ -390,13 +405,15 @@ std::string DataFilesRelation(const IcebergTableWrite &table, const std::vector<
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties);
 //! A select list that casts the columns of a query to the types of the schema
 std::string CastToSchema(const IcebergSchema &schema);
-//! Writes a manifest of added data files. `files` is a relation with the
+//! Writes a manifest of added data files, or of positional delete files for
+//! `deletes`. `files` is a relation with the
 //! columns file_path, record_count, file_size and column_statistics (of a
 //! parquet COPY ... (RETURN_STATS)), optionally reading the collection by its
 //! name.
 IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                          int64_t snapshot_id, int64_t sequence_number, const std::string &files,
-                                         const ColumnDataCollection *collection, const std::string &collection_name);
+                                         const ColumnDataCollection *collection, const std::string &collection_name,
+                                         bool deletes = false);
 //! Writes a manifest list of the manifests of the snapshot before, at
 //! `previous_list` unless empty, and `manifests`
 void WriteManifestList(Connection &connection, const IcebergTableWrite &table,

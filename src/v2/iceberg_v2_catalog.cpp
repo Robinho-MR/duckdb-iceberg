@@ -1,8 +1,9 @@
 //===----------------------------------------------------------------------===//
 // ATTACH '<warehouse>' AS c (TYPE iceberg, ENDPOINT '<url>', ...): an Iceberg
 // REST catalog as a virtual catalog. Namespaces are schemas, tables are read
-// with the scan of iceberg_scan. Unpartitioned tables take INSERT and
-// CREATE TABLE ... AS, whose files a write stage writes, and DROP TABLE.
+// with the scan of iceberg_scan. Tables take INSERT and CREATE TABLE ... AS,
+// whose files a write stage writes, DELETE and UPDATE through positional
+// delete files (v2), ALTER TABLE and DROP TABLE.
 //===----------------------------------------------------------------------===//
 #include "iceberg_v2.hpp"
 
@@ -244,6 +245,19 @@ public:
 
 class IcebergRestSchema;
 
+//! The files a snapshot adds
+struct IcebergFileChanges {
+	//! Written with the default spec
+	std::vector<IcebergDataFileWritten> data_files;
+	//! Positional delete files, by the spec of the data files they delete from
+	std::map<int32_t, std::vector<IcebergDataFileWritten>> delete_files;
+};
+
+//! The names of the row identity of a table among the columns of a DELETE or
+//! UPDATE
+constexpr const char *FILENAME_COLUMN = "__iceberg_filename";
+constexpr const char *POSITION_COLUMN = "__iceberg_position";
+
 class IcebergRestTable : public VirtualTableEntry {
 public:
 	IcebergRestTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::string name_p,
@@ -259,9 +273,14 @@ public:
 	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
 
 	IcebergRestSchema &GetRestSchema();
-	//! Adds a snapshot with the data files to the table, in the catalog
-	void CommitAppend(Context &context, IcebergRestTransaction &transaction,
-	                  const std::vector<IcebergDataFileWritten> &files);
+	//! Adds a snapshot with the files to the table, in the catalog
+	void CommitChanges(Context &context, IcebergRestTransaction &transaction, const IcebergFileChanges &changes);
+	//! Writes the delete files of the rows of a DELETE or UPDATE, and the new rows of an UPDATE, and commits them
+	void CommitRowChanges(Context &context, IcebergRestTransaction &transaction, const ColumnDataCollection &rows,
+	                      const std::vector<std::string> &names, bool update);
+	//! Commits updates of the metadata of the table, with requirements besides its uuid, to the catalog
+	void CommitUpdates(Context &context, IcebergRestTransaction &transaction, const std::string &requirements,
+	                   const std::string &updates);
 
 	std::string name;
 	std::shared_ptr<LoadedTable> loaded;
@@ -277,6 +296,7 @@ public:
 	VirtualTableEntry &CreateTable(TableCreateInput &input) override;
 	void PlanCreateTableAs(ModifyPlanInput &input) override;
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
+	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
 
 	IcebergRestDatabase &GetRestDatabase();
 	VirtualTableEntry &GetTableEntry(Context &context, const std::string &name,
@@ -314,6 +334,8 @@ public:
 	//! Makes the transaction see the table as it is now, or as missing for null
 	void CacheTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema, const std::string &name,
 	                std::shared_ptr<LoadedTable> table);
+	//! Makes the transaction load the table again
+	void ForgetTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema, const std::string &name);
 	IcebergRestSchema &GetSchemaEntry(const std::vector<std::string> &levels);
 
 	RestOptions options;
@@ -599,6 +621,12 @@ void IcebergRestDatabase::CacheTable(IcebergRestTransaction &transaction, Iceber
 	transaction.tables[std::make_pair(schema.encoded, name)] = std::move(table);
 }
 
+void IcebergRestDatabase::ForgetTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema,
+                                      const std::string &name) {
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	transaction.tables.erase(std::make_pair(schema.encoded, name));
+}
+
 IcebergRestSchema &IcebergRestDatabase::GetSchemaEntry(const std::vector<std::string> &levels) {
 	std::string name;
 	for (idx_t i = 0; i < levels.size(); i++) {
@@ -682,6 +710,18 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, const std:
 			}
 		}
 		info.SetScanFunction(GetRestDatabase().scan_function);
+		// DELETE and UPDATE find their rows by the file and position the reader read them at
+		bool has_reader_names = false;
+		for (auto &column : schema.columns) {
+			auto lower = Lower(column.name);
+			has_reader_names = has_reader_names || lower == "filename" || lower == "file_row_number";
+		}
+		if (!has_reader_names) {
+			auto filename = info.AddVirtualColumn("filename", factory.ParseType("VARCHAR"));
+			auto position = info.AddVirtualColumn("file_row_number", factory.ParseType("BIGINT"));
+			info.SetRowIdentity({filename, position});
+			info.SetUpdateAllColumns();
+		}
 		// Pin the scan to the snapshot the entry was built for
 		IcebergOptions pinned = options;
 		if (snapshot.snapshot) {
@@ -871,6 +911,81 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	}
 }
 
+//! The partition tuple of a file written with a spec, from the statistics and
+//! the partition keys the copy reported: NULL where the source column is
+std::vector<std::optional<std::string>>
+PartitionValues(const IcebergPartitionSpec &spec, const IcebergSchema &schema,
+                const std::map<std::string, std::map<std::string, std::string>> &statistics,
+                const std::map<std::string, std::string> &partition_keys, idx_t row_count) {
+	std::vector<std::optional<std::string>> result;
+	for (auto &field : spec.fields) {
+		auto stats = statistics.find(PartitionSourceStatsKey(field, schema));
+		bool all_null = false;
+		if (stats != statistics.end()) {
+			auto null_count = stats->second.find("null_count");
+			all_null = null_count != stats->second.end() && null_count->second == std::to_string(row_count);
+		}
+		auto value = partition_keys.find(field.name);
+		if (field.transform == "void" || all_null || value == partition_keys.end()) {
+			result.emplace_back(std::nullopt);
+		} else {
+			result.emplace_back(value->second);
+		}
+	}
+	return result;
+}
+
+//! The entries of a MAP value with VARCHAR keys, without the NULL values
+std::map<std::string, Value> MapEntries(const Value &value) {
+	std::map<std::string, Value> result;
+	if (value.IsNull()) {
+		return result;
+	}
+	for (idx_t i = 0; i + 1 < value.GetChildCount(); i += 2) {
+		auto entry = value.GetChild(i + 1);
+		if (!entry.IsNull()) {
+			result.emplace(value.GetChild(i).ToText(), std::move(entry));
+		}
+	}
+	return result;
+}
+
+//! A file a COPY ... (RETURN_STATS) wrote
+struct CopiedFile {
+	IcebergDataFileWritten file;
+	std::map<std::string, std::map<std::string, std::string>> statistics;
+	std::map<std::string, std::string> partition_keys;
+};
+
+//! Runs a COPY ... (RETURN_STATS) of a query over `rows`, named
+//! `__iceberg_rows` with the column names `names`, into `directory`
+std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql, const ColumnDataCollection &rows,
+                                 const std::vector<std::string> &names, const std::string &directory) {
+	auto statements = connection.ParseSQL(sql);
+	auto statement = statements.Next();
+	statement.AddCollection("__iceberg_rows", rows, names);
+	std::vector<CopiedFile> result;
+	for (auto &stats : FetchAll(connection.Execute(statement))) {
+		CopiedFile copied;
+		copied.file.path = WrittenFilePath(directory, GetText(stats[0]));
+		copied.file.record_count = GetInt(stats[1]);
+		copied.file.file_size = GetInt(stats[2]);
+		copied.file.column_statistics = "CAST(" + stats[4].ToSQLString() + " AS MAP(VARCHAR, MAP(VARCHAR, VARCHAR)))";
+		for (auto &column : MapEntries(stats[4])) {
+			for (auto &statistic : MapEntries(column.second)) {
+				copied.statistics[column.first][statistic.first] = statistic.second.ToText();
+			}
+		}
+		if (stats.size() > 5) {
+			for (auto &key : MapEntries(stats[5])) {
+				copied.partition_keys[key.first] = key.second.ToText();
+			}
+		}
+		result.push_back(std::move(copied));
+	}
+	return result;
+}
+
 class IcebergRestInsert : public VirtualTableModification {
 public:
 	explicit IcebergRestInsert(IcebergRestTable &table) : table(table) {
@@ -886,23 +1001,8 @@ public:
 			written.record_count = static_cast<int64_t>(file.row_count);
 			written.file_size = static_cast<int64_t>(file.file_size);
 			written.column_statistics = ColumnStatisticsSQL(file.column_statistics);
-			for (auto &field : spec.fields) {
-				// a file holds one partition: its value is NULL where its source column
-				// is
-				auto stats = file.column_statistics.find(PartitionSourceStatsKey(field, schema));
-				bool all_null = false;
-				if (stats != file.column_statistics.end()) {
-					auto null_count = stats->second.find("null_count");
-					all_null =
-					    null_count != stats->second.end() && null_count->second == std::to_string(file.row_count);
-				}
-				auto value = file.partition_keys.find(field.name);
-				if (field.transform == "void" || all_null || value == file.partition_keys.end()) {
-					written.partition.emplace_back(std::nullopt);
-				} else {
-					written.partition.emplace_back(value->second);
-				}
-			}
+			written.partition =
+			    PartitionValues(spec, schema, file.column_statistics, file.partition_keys, file.row_count);
 			files.push_back(std::move(written));
 		}
 	}
@@ -911,12 +1011,60 @@ public:
 		if (files.empty()) {
 			return;
 		}
-		table.CommitAppend(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>(), files);
+		IcebergFileChanges changes;
+		changes.data_files = std::move(files);
+		table.CommitChanges(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>(), changes);
 	}
 
 private:
 	IcebergRestTable &table;
 	std::vector<IcebergDataFileWritten> files;
+};
+
+//! A DELETE or UPDATE: collects the rows, then writes positional delete files
+//! for them, and data files with the new rows of an update
+class IcebergRestRowChange : public VirtualTableModification {
+public:
+	IcebergRestRowChange(IcebergRestTable &table, VirtualTableEntry::ModifyBeginInput &input)
+	    : table(table), update(input.GetKind() == VirtualTableEntry::Modification::UPDATE_ROWS) {
+		auto &factory = input.GetContext().GetFactory();
+		auto column_count = input.GetColumnCount();
+		if (input.GetIdentityCount() != 2 || (update && column_count != table.GetColumnCount())) {
+			throw InternalException("A change of the Iceberg table '" + table.name +
+			                        "' does not receive every column and the row identity");
+		}
+		for (idx_t position = 0; position < column_count; position++) {
+			auto index = input.GetColumnIndex(position);
+			names.emplace_back(table.GetColumnName(index));
+			types.push_back(table.GetColumnType(index));
+		}
+		names.emplace_back(FILENAME_COLUMN);
+		types.push_back(factory.ParseType("VARCHAR"));
+		names.emplace_back(POSITION_COLUMN);
+		types.push_back(factory.ParseType("BIGINT"));
+		rows.emplace(factory, types);
+	}
+
+	void Sink(SinkInput &input) override {
+		std::lock_guard<std::mutex> guard(lock);
+		rows->Append(input.GetChunk());
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		if (rows->GetRowCount() == 0) {
+			return;
+		}
+		table.CommitRowChanges(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>(), *rows, names,
+		                       update);
+	}
+
+private:
+	IcebergRestTable &table;
+	bool update;
+	std::vector<std::string> names;
+	std::vector<LogicalType> types;
+	std::mutex lock;
+	std::optional<ColumnDataCollection> rows;
 };
 
 IcebergRestSchema &IcebergRestTable::GetRestSchema() {
@@ -932,7 +1080,13 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
 	if (input.GetKind() != Modification::INSERT_ROWS) {
-		throw NotImplementedException("UPDATE and DELETE of the Iceberg table '" + name + "' are not supported yet");
+		auto &metadata = loaded->table.metadata;
+		CheckWritable(metadata, name);
+		if (metadata.format_version >= 3) {
+			throw NotImplementedException("Deleting rows of the Iceberg v3 table '" + name +
+			                              "' takes deletion vectors, which are not supported yet");
+		}
+		return std::make_unique<IcebergRestRowChange>(*this, input);
 	}
 	if (!input.WritesFiles()) {
 		throw InternalException("An insert into the Iceberg table '" + name + "' was planned without a write stage");
@@ -971,34 +1125,75 @@ std::string NamespaceJSON(const std::vector<std::string> &levels) {
 	return "[" + result + "]";
 }
 
-void IcebergRestTable::CommitAppend(Context &context, IcebergRestTransaction &transaction,
-                                    const std::vector<IcebergDataFileWritten> &files) {
+void IcebergRestTable::CommitUpdates(Context &context, IcebergRestTransaction &transaction,
+                                     const std::string &requirements, const std::string &updates) {
+	auto &metadata = loaded->table.metadata;
+	auto &schema = GetRestSchema();
+	auto &database = schema.GetRestDatabase();
+	auto body = "{\"identifier\": {\"namespace\": " + NamespaceJSON(schema.levels) + ", \"name\": " + JsonQuote(name) +
+	            "}, \"requirements\": [{\"type\": \"assert-table-uuid\", \"uuid\": " + JsonQuote(metadata.table_uuid) +
+	            "}" + requirements + "], \"updates\": [" + updates + "]}";
+	auto response =
+	    Request(context, database.options, database.Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)),
+	            false, false, HttpMethod::HTTP_POST, body);
+	database.CacheTable(transaction, schema, name, database.ParseLoadResult(context, response.body, name));
+}
+
+void IcebergRestTable::CommitChanges(Context &context, IcebergRestTransaction &transaction,
+                                     const IcebergFileChanges &changes) {
 	auto &metadata = loaded->table.metadata;
 	auto write = TableWrite(metadata);
 	const IcebergSnapshot *current =
 	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
 	if (current && current->manifest_list.empty()) {
-		throw NotImplementedException("Appending to the Iceberg table '" + name +
+		throw NotImplementedException("Changing the Iceberg table '" + name +
 		                              "', whose snapshot has no manifest list, is not supported");
 	}
+	auto &files = changes.data_files;
 	int64_t added_rows = 0;
 	int64_t added_size = 0;
-	std::set<std::vector<std::optional<std::string>>> partitions;
+	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
 	for (auto &file : files) {
 		added_rows += file.record_count;
 		added_size += file.file_size;
-		partitions.insert(file.partition);
+		partitions.emplace(write.spec.spec_id, file.partition);
+	}
+	int64_t delete_file_count = 0;
+	int64_t deleted_positions = 0;
+	int64_t delete_size = 0;
+	for (auto &spec_files : changes.delete_files) {
+		for (auto &file : spec_files.second) {
+			delete_file_count++;
+			deleted_positions += file.record_count;
+			delete_size += file.file_size;
+			partitions.emplace(spec_files.first, file.partition);
+		}
 	}
 	auto connection = context.ConnectInTransaction();
 	auto snapshot_id = GenerateSnapshotId();
 	auto sequence_number = metadata.last_sequence_number + 1;
 	auto first_row_id = metadata.next_row_id.value_or(0);
-	auto manifest = WriteDataManifest(context, connection, write, snapshot_id, sequence_number,
-	                                  DataFilesRelation(write, files), nullptr, "");
-	manifest.added_files = static_cast<int32_t>(files.size());
-	manifest.added_rows = added_rows;
-	if (write.format_version >= 3) {
-		manifest.first_row_id = first_row_id;
+	std::vector<IcebergWrittenManifest> manifests;
+	if (!files.empty()) {
+		auto manifest = WriteDataManifest(context, connection, write, snapshot_id, sequence_number,
+		                                  DataFilesRelation(write, files), nullptr, "");
+		manifest.added_files = static_cast<int32_t>(files.size());
+		manifest.added_rows = added_rows;
+		if (write.format_version >= 3) {
+			manifest.first_row_id = first_row_id;
+		}
+		manifests.push_back(std::move(manifest));
+	}
+	for (auto &spec_files : changes.delete_files) {
+		auto delete_write = write;
+		delete_write.spec = metadata.GetPartitionSpec(spec_files.first);
+		auto manifest = WriteDataManifest(context, connection, delete_write, snapshot_id, sequence_number,
+		                                  DataFilesRelation(delete_write, spec_files.second), nullptr, "", true);
+		manifest.added_files = static_cast<int32_t>(spec_files.second.size());
+		for (auto &file : spec_files.second) {
+			manifest.added_rows += file.record_count;
+		}
+		manifests.push_back(std::move(manifest));
 	}
 
 	IcebergNewSnapshot snapshot;
@@ -1010,7 +1205,7 @@ void IcebergRestTable::CommitAppend(Context &context, IcebergRestTransaction &tr
 	snapshot.timestamp_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	snapshot.operation = "append";
+	snapshot.operation = delete_file_count == 0 ? "append" : files.empty() ? "delete" : "overwrite";
 	snapshot.schema_id = metadata.current_schema_id;
 	snapshot.first_row_id = first_row_id;
 	snapshot.added_rows = added_rows;
@@ -1019,34 +1214,139 @@ void IcebergRestTable::CommitAppend(Context &context, IcebergRestTransaction &tr
 	auto total = [&](const char *key, int64_t added) {
 		return std::to_string(SummaryValue(current, key) + added);
 	};
-	snapshot.summary = {{"added-data-files", std::to_string(files.size())},
-	                    {"added-records", std::to_string(added_rows)},
-	                    {"added-files-size", std::to_string(added_size)},
-	                    {"changed-partition-count", std::to_string(partitions.size())},
-	                    {"total-data-files", total("total-data-files", static_cast<int64_t>(files.size()))},
-	                    {"total-records", total("total-records", added_rows)},
-	                    {"total-files-size", total("total-files-size", added_size)},
-	                    {"total-delete-files", total("total-delete-files", 0)},
-	                    {"total-position-deletes", total("total-position-deletes", 0)},
-	                    {"total-equality-deletes", total("total-equality-deletes", 0)}};
-	WriteManifestList(connection, write, {manifest}, snapshot.manifest_list, current ? current->manifest_list : "");
+	if (!files.empty()) {
+		snapshot.summary = {{"added-data-files", std::to_string(files.size())},
+		                    {"added-records", std::to_string(added_rows)},
+		                    {"added-files-size", std::to_string(added_size)}};
+	}
+	if (delete_file_count > 0) {
+		snapshot.summary.emplace_back("added-delete-files", std::to_string(delete_file_count));
+		snapshot.summary.emplace_back("added-position-delete-files", std::to_string(delete_file_count));
+		snapshot.summary.emplace_back("added-position-deletes", std::to_string(deleted_positions));
+		if (files.empty()) {
+			snapshot.summary.emplace_back("added-files-size", std::to_string(delete_size));
+		}
+	}
+	snapshot.summary.emplace_back("changed-partition-count", std::to_string(partitions.size()));
+	snapshot.summary.emplace_back("total-data-files", total("total-data-files", static_cast<int64_t>(files.size())));
+	snapshot.summary.emplace_back("total-records", total("total-records", added_rows));
+	snapshot.summary.emplace_back("total-files-size", total("total-files-size", added_size + delete_size));
+	snapshot.summary.emplace_back("total-delete-files", total("total-delete-files", delete_file_count));
+	snapshot.summary.emplace_back("total-position-deletes", total("total-position-deletes", deleted_positions));
+	snapshot.summary.emplace_back("total-equality-deletes", total("total-equality-deletes", 0));
+	WriteManifestList(connection, write, manifests, snapshot.manifest_list, current ? current->manifest_list : "");
 
-	auto &schema = GetRestSchema();
-	auto &database = schema.GetRestDatabase();
 	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
-	auto body = "{\"identifier\": {\"namespace\": " + NamespaceJSON(schema.levels) + ", \"name\": " + JsonQuote(name) +
-	            "}, \"requirements\": [{\"type\": \"assert-table-uuid\", \"uuid\": " + JsonQuote(metadata.table_uuid) +
-	            "}, {\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", "
-	            "\"snapshot-id\": " +
-	            current_id + "}], \"updates\": [{\"action\": \"add-snapshot\", \"snapshot\": " +
-	            SnapshotJSON(snapshot, write.format_version) +
-	            "}, {\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
-	            "\"branch\", \"snapshot-id\": " +
-	            std::to_string(snapshot_id) + "}]}";
-	auto response =
-	    Request(context, database.options, database.Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)),
-	            false, false, HttpMethod::HTTP_POST, body);
-	database.CacheTable(transaction, schema, name, database.ParseLoadResult(context, response.body, name));
+	CommitUpdates(context, transaction,
+	              ", {\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " + current_id + "}",
+	              "{\"action\": \"add-snapshot\", \"snapshot\": " + SnapshotJSON(snapshot, write.format_version) +
+	                  "}, {\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
+	                  "\"branch\", \"snapshot-id\": " +
+	                  std::to_string(snapshot_id) + "}");
+}
+
+void IcebergRestTable::CommitRowChanges(Context &context, IcebergRestTransaction &transaction,
+                                        const ColumnDataCollection &rows, const std::vector<std::string> &names,
+                                        bool update) {
+	auto &metadata = loaded->table.metadata;
+	const IcebergSnapshot *current =
+	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	if (!current) {
+		throw InternalException("Rows of the Iceberg table '" + name + "', which has no snapshot, were changed");
+	}
+	// the data files of the snapshot, by the path the scan read them at
+	struct DataFileEntry {
+		int32_t spec_id;
+		const IcebergDataFile *file;
+	};
+	auto manifests = ReadSnapshotManifests(context, loaded->table, *current, options);
+	std::vector<DataFileEntry> data_files;
+	std::string paths;
+	for (auto &manifest : manifests) {
+		if (manifest.manifest.content != ManifestContent::DATA) {
+			continue;
+		}
+		for (auto &entry : manifest.entries) {
+			if (entry.status == EntryStatus::DELETED || entry.data_file.content != FileContent::DATA) {
+				continue;
+			}
+			paths += (paths.empty() ? "" : ", ") + std::string("(") +
+			         SQLString(options.ResolvePath(loaded->table.table_location, entry.data_file.file_path)) + ", " +
+			         SQLString(entry.data_file.file_path) + ", " + std::to_string(data_files.size()) + ")";
+			data_files.push_back({manifest.manifest.partition_spec_id, &entry.data_file});
+		}
+	}
+	if (data_files.empty()) {
+		throw InternalException("Rows of the Iceberg table '" + name + "' were changed in a snapshot without files");
+	}
+	auto connection = context.ConnectInTransaction();
+	auto directory = DataDirectory(metadata);
+	auto fs = context.GetFileSystem();
+	if (!fs.Exists(directory)) {
+		fs.CreateDirectory(directory);
+	}
+	IcebergFileChanges changes;
+	// a positional delete file for each data file rows are deleted from, in its partition
+	auto deletes_sql = "COPY (SELECT m.file_path AS file_path, r." + std::string(POSITION_COLUMN) +
+	                   " AS pos, m.file_index AS __iceberg_file FROM __iceberg_rows r JOIN (VALUES " + paths +
+	                   ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN +
+	                   " = m.scan_path ORDER BY file_path, pos) TO " + SQLString(directory) +
+	                   " (FORMAT parquet, FIELD_IDS {file_path: 2147483546, pos: 2147483545}, "
+	                   "PARTITION_BY (__iceberg_file), WRITE_PARTITION_COLUMNS false, "
+	                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, RETURN_STATS)";
+	int64_t deleted = 0;
+	for (auto &copied : CopyRows(connection, deletes_sql, rows, names, directory)) {
+		auto key = copied.partition_keys.find("__iceberg_file");
+		if (key == copied.partition_keys.end()) {
+			throw InternalException("A delete file of the Iceberg table '" + name + "' has no data file");
+		}
+		auto &data = data_files.at(std::stoull(key->second));
+		auto &spec = metadata.GetPartitionSpec(data.spec_id);
+		auto &file = copied.file;
+		file.referenced_data_file = data.file->file_path;
+		file.column_statistics = "NULL::MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
+		for (auto &field : spec.fields) {
+			std::optional<std::string> value;
+			for (auto &partition : data.file->partition) {
+				if (partition.first == field.name) {
+					value = partition.second;
+				}
+			}
+			file.partition.push_back(value);
+		}
+		deleted += file.record_count;
+		changes.delete_files[spec.spec_id].push_back(std::move(file));
+	}
+	if (deleted != static_cast<int64_t>(rows.GetRowCount())) {
+		throw InternalException("The Iceberg table '" + name +
+		                        "' had rows changed in files its snapshot does not list");
+	}
+	if (update) {
+		auto write = TableWrite(metadata);
+		auto select = CastToSchema(write.schema);
+		auto copy_options = ParquetWriteOptions(write.schema, write.properties) + ", RETURN_STATS";
+		std::string target;
+		if (write.spec.fields.empty()) {
+			target = JoinPath(directory, GenerateUUID() + ".parquet");
+		} else {
+			std::string partition_by;
+			for (auto &field : write.spec.fields) {
+				select += ", " + PartitionExpression(field, write.schema) + " AS " + SQLIdentifier(field.name);
+				partition_by += (partition_by.empty() ? "" : ", ") + SQLIdentifier(field.name);
+			}
+			target = directory;
+			copy_options += ", PARTITION_BY (" + partition_by +
+			                "), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
+		}
+		auto sql =
+		    "COPY (SELECT " + select + " FROM __iceberg_rows) TO " + SQLString(target) + " (" + copy_options + ")";
+		for (auto &copied : CopyRows(connection, sql, rows, names, directory)) {
+			copied.file.partition = PartitionValues(write.spec, write.schema, copied.statistics, copied.partition_keys,
+			                                        static_cast<idx_t>(copied.file.record_count));
+			changes.data_files.push_back(std::move(copied.file));
+		}
+	}
+	CommitChanges(context, transaction, changes);
 }
 
 VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) {
@@ -1133,6 +1433,334 @@ void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &inpu
 	}
 	Request(context, database.options, url, false, false, HttpMethod::HTTP_DELETE);
 	database.CacheTable(transaction, *this, rest_table.name, nullptr);
+}
+
+//===--------------------------------------------------------------------===//
+// ALTER TABLE: a new schema, partition spec or sort order, or a rename
+//===--------------------------------------------------------------------===//
+//! A Catalog Error
+Exception CatalogError(const std::string &message) {
+	return Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, message);
+}
+
+//! Rebuilds the DuckDB type of a nested field from its children
+void RefreshDuckDBType(IcebergColumn &column) {
+	for (auto &child : column.children) {
+		RefreshDuckDBType(child);
+	}
+	if (column.type == "struct") {
+		std::string children;
+		for (auto &child : column.children) {
+			children += (children.empty() ? "" : ", ") + SQLIdentifier(child.name) + " " + child.duckdb_type;
+		}
+		column.duckdb_type = "STRUCT(" + children + ")";
+	} else if (column.type == "list") {
+		column.duckdb_type = column.children[0].duckdb_type + "[]";
+	} else if (column.type == "map") {
+		column.duckdb_type = "MAP(" + column.children[0].duckdb_type + ", " + column.children[1].duckdb_type + ")";
+	}
+}
+
+std::string DottedPath(const std::vector<std::string> &path) {
+	std::string result;
+	for (auto &name : path) {
+		result += (result.empty() ? "" : ".") + name;
+	}
+	return result;
+}
+
+//! The column or field at a path of a schema, with the columns or fields it is
+//! in
+IcebergColumn &FindField(IcebergSchema &schema, const std::vector<std::string> &path, const std::string &table) {
+	auto *fields = &schema.columns;
+	IcebergColumn *result = nullptr;
+	for (idx_t i = 0; i < path.size(); i++) {
+		if (result && result->type == "map" && Lower(path[i]) == "key") {
+			throw CatalogError("Cannot alter '" + DottedPath(path) + "': map keys can't be changed");
+		}
+		result = nullptr;
+		for (auto &field : *fields) {
+			if (Lower(field.name) == Lower(path[i])) {
+				result = &field;
+			}
+		}
+		if (!result) {
+			throw BinderException("Table \"" + table + "\" does not have a column with name \"" + DottedPath(path) +
+			                      "\"");
+		}
+		fields = &result->children;
+	}
+	return *result;
+}
+
+//! Removes the column or field at a path of a schema
+void RemoveField(IcebergSchema &schema, const std::vector<std::string> &path, const std::string &table) {
+	auto *fields = &schema.columns;
+	if (path.size() > 1) {
+		auto parent = path;
+		parent.pop_back();
+		fields = &FindField(schema, parent, table).children;
+	}
+	for (idx_t i = 0; i < fields->size(); i++) {
+		if (Lower((*fields)[i].name) == Lower(path.back())) {
+			fields->erase(fields->begin() + static_cast<std::ptrdiff_t>(i));
+			return;
+		}
+	}
+	throw BinderException("Table \"" + table + "\" does not have a column with name \"" + DottedPath(path) + "\"");
+}
+
+bool ReferencesField(const IcebergColumn &column, int32_t field_id) {
+	if (column.id == field_id) {
+		return true;
+	}
+	for (auto &child : column.children) {
+		if (ReferencesField(child, field_id)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Throws unless a primitive may be promoted to a type, as the Iceberg spec allows
+void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &column, const IcebergColumn &target) {
+	std::string extra_info;
+	auto source = column.type;
+	auto allowed = false;
+	if (source == "int") {
+		allowed = target.type == "long";
+	} else if (source == "float") {
+		allowed = target.type == "double";
+	} else if (StartsWith(source, "decimal") && StartsWith(target.type, "decimal")) {
+		auto scale = [](const std::string &type) {
+			return std::stoi(type.substr(type.find(',') + 1));
+		};
+		auto precision = [](const std::string &type) {
+			return std::stoi(type.substr(type.find('(') + 1));
+		};
+		if (scale(source) != scale(target.type)) {
+			extra_info = "(DECIMAL evolution has to preserve the original scale, for reference: DECIMAL(width, scale))";
+		} else if (precision(target.type) < precision(source)) {
+			extra_info =
+			    "(DECIMAL evolution can only increase the width, not lower it, for reference: DECIMAL(width, scale))";
+		} else {
+			allowed = true;
+		}
+	} else if (source == "date" && (target.type == "timestamp" || target.type == "timestamp_ns")) {
+		auto &spec = metadata.GetPartitionSpec(metadata.default_spec_id);
+		for (auto &field : spec.fields) {
+			if (field.source_id == column.id) {
+				extra_info = " (there is a partition field that refers to the column (name: " + field.name +
+				             ", partition_field_id: " + std::to_string(field.field_id) + "))";
+			}
+		}
+		if (extra_info.empty()) {
+			allowed = metadata.format_version >= 3;
+			if (!allowed) {
+				extra_info = std::string(" (DATE to ") +
+				             (target.type == "timestamp_ns" ? "TIMESTAMP_NS" : "TIMESTAMP") +
+				             " is an Iceberg V3 feature)";
+			}
+		}
+	}
+	for (auto &order : metadata.sort_orders) {
+		if (order.order_id != metadata.default_sort_order_id) {
+			continue;
+		}
+		for (auto source_id : order.source_ids) {
+			if (source_id == column.id) {
+				allowed = false;
+				extra_info = " (there is a sort order that refers to the column (sort_order_id: " +
+				             std::to_string(order.order_id) + "))";
+			}
+		}
+	}
+	if (!allowed) {
+		throw CatalogError("Column '" + column.name + "' of type '" + column.duckdb_type +
+		                   "' can't be altered to type '" + target.duckdb_type + "'" + extra_info);
+	}
+}
+
+void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	auto &database = GetRestDatabase();
+	auto table_name = table.Cast<IcebergRestTable>().name;
+	auto loaded = database.LoadTable(context, transaction, *this, table_name);
+	if (!loaded) {
+		throw CatalogError("Table with name " + table_name + " does not exist!");
+	}
+	auto &metadata = loaded->table.metadata;
+	auto &rest_table = GetTableEntry(context, table_name, loaded, IcebergOptions()).Cast<IcebergRestTable>();
+	auto kind = input.GetKind();
+	// only some alterations have a new name and a column
+	std::string new_name;
+	if (kind == Alteration::RENAME_TABLE || kind == Alteration::RENAME_COLUMN || kind == Alteration::RENAME_FIELD ||
+	    kind == Alteration::ADD_COLUMN || kind == Alteration::ADD_FIELD) {
+		new_name = std::string(input.GetNewName());
+	}
+	std::vector<std::string> path;
+	if (kind != Alteration::RENAME_TABLE && kind != Alteration::ADD_COLUMN && kind != Alteration::SET_PARTITIONED_BY &&
+	    kind != Alteration::SET_SORTED_BY) {
+		for (auto &name : input.GetColumnPath()) {
+			path.emplace_back(name);
+		}
+	}
+	if (kind == Alteration::RENAME_TABLE) {
+		auto identifier = [&](const std::string &name) {
+			return "{\"namespace\": " + NamespaceJSON(levels) + ", \"name\": " + JsonQuote(name) + "}";
+		};
+		auto body = "{\"source\": " + identifier(table_name) + ", \"destination\": " + identifier(new_name) + "}";
+		Request(context, database.options, database.Url("tables/rename"), false, false, HttpMethod::HTTP_POST, body);
+		database.CacheTable(transaction, *this, table_name, nullptr);
+		database.ForgetTable(transaction, *this, new_name);
+		return;
+	}
+	auto requirement = [](const char *type, const char *key, int64_t value) {
+		return ", {\"type\": \"" + std::string(type) + "\", \"" + key + "\": " + std::to_string(value) + "}";
+	};
+	std::vector<std::string> key_sql;
+	if (kind == Alteration::SET_PARTITIONED_BY || kind == Alteration::SET_SORTED_BY) {
+		for (auto &key : input.GetKeys()) {
+			key_sql.emplace_back(key);
+		}
+	}
+	auto schema = metadata.GetSchema(metadata.current_schema_id);
+	if (kind == Alteration::SET_PARTITIONED_BY) {
+		if (metadata.format_version < 2) {
+			throw NotImplementedException("Partition evolution on Iceberg V" + std::to_string(metadata.format_version) +
+			                              " tables");
+		}
+		int32_t spec_id = 0;
+		for (auto &spec : metadata.partition_specs) {
+			spec_id = std::max(spec_id, spec.first + 1);
+		}
+		auto spec = BuildPartitionSpec(key_sql, schema, spec_id, metadata.last_partition_id + 1);
+		rest_table.CommitUpdates(
+		    context, transaction,
+		    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id) +
+		        requirement("assert-last-assigned-partition-id", "last-assigned-partition-id",
+		                    metadata.last_partition_id),
+		    "{\"action\": \"add-spec\", \"spec\": " + PartitionSpecJSON(spec) +
+		        "}, {\"action\": \"set-default-spec\", \"spec-id\": -1}");
+		return;
+	}
+	if (kind == Alteration::SET_SORTED_BY) {
+		auto requirements = requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id);
+		if (key_sql.empty()) {
+			rest_table.CommitUpdates(context, transaction, requirements,
+			                         "{\"action\": \"set-default-sort-order\", \"sort-order-id\": 0}");
+			return;
+		}
+		int32_t order_id = 1;
+		for (auto &order : metadata.sort_orders) {
+			order_id = std::max(order_id, order.order_id + 1);
+		}
+		rest_table.CommitUpdates(
+		    context, transaction, requirements,
+		    "{\"action\": \"add-sort-order\", \"sort-order\": " + SortOrderJSON(key_sql, schema, order_id) +
+		        "}, {\"action\": \"set-default-sort-order\", \"sort-order-id\": -1}");
+		return;
+	}
+	auto last_column_id = metadata.last_column_id;
+	auto has_default = [&]() {
+		auto value = input.GetColumnDefault();
+		return value && Lower(std::string(*value)) != "null";
+	};
+	switch (kind) {
+	case Alteration::ADD_COLUMN:
+	case Alteration::ADD_FIELD: {
+		if (has_default()) {
+			throw NotImplementedException("Column defaults and generated columns are not supported for Iceberg "
+			                              "tables yet");
+		}
+		auto type = input.GetColumnType();
+		auto nested = type.GetTypeId() == LogicalTypeId::STRUCT || type.GetTypeId() == LogicalTypeId::LIST ||
+		              type.GetTypeId() == LogicalTypeId::MAP || type.GetTypeId() == LogicalTypeId::ARRAY;
+		if (kind == Alteration::ADD_COLUMN && nested) {
+			throw NotImplementedException("ADD COLUMN for Nested Types not supported for Iceberg tables");
+		}
+		auto column = MakeIcebergColumn(new_name, type, metadata.format_version, last_column_id);
+		if (kind == Alteration::ADD_COLUMN) {
+			schema.columns.push_back(std::move(column));
+		} else {
+			auto &parent = FindField(schema, path, table_name);
+			if (parent.type != "struct") {
+				throw CatalogError("Can't add field '" + new_name + "' to column '" + DottedPath(path) +
+				                   "', because the parent is not a struct");
+			}
+			parent.children.push_back(std::move(column));
+		}
+		break;
+	}
+	case Alteration::DROP_COLUMN:
+	case Alteration::DROP_FIELD: {
+		auto &field = FindField(schema, path, table_name);
+		auto &spec = metadata.GetPartitionSpec(metadata.default_spec_id);
+		for (auto &partition_field : spec.fields) {
+			if (ReferencesField(field, partition_field.source_id)) {
+				throw CatalogError("Can't drop column '" + DottedPath(path) +
+				                   "' as it is referenced by the current partition spec's field: '" +
+				                   partition_field.name + "' (field id: " + std::to_string(partition_field.field_id) +
+				                   ")");
+			}
+		}
+		for (auto &order : metadata.sort_orders) {
+			if (order.order_id != metadata.default_sort_order_id) {
+				continue;
+			}
+			for (auto source_id : order.source_ids) {
+				if (ReferencesField(field, source_id)) {
+					throw CatalogError("Can't drop column '" + DottedPath(path) +
+					                   "' as it is referenced by sort order " + std::to_string(order.order_id));
+				}
+			}
+		}
+		RemoveField(schema, path, table_name);
+		if (schema.columns.empty()) {
+			throw CatalogError("Cannot drop column: table '" + table_name + "' only has one column remaining!");
+		}
+		break;
+	}
+	case Alteration::RENAME_COLUMN:
+	case Alteration::RENAME_FIELD:
+		FindField(schema, path, table_name).name = new_name;
+		break;
+	case Alteration::SET_COLUMN_TYPE: {
+		if (input.GetUsingExpression()) {
+			throw NotImplementedException("ALTER TYPE with a USING expression is not supported for Iceberg tables");
+		}
+		auto &column = FindField(schema, path, table_name);
+		int32_t unused_id = 0;
+		auto target = MakeIcebergColumn(column.name, input.GetColumnType(), metadata.format_version, unused_id);
+		VerifyPromotion(metadata, column, target);
+		column.type = target.type;
+		column.duckdb_type = target.duckdb_type;
+		break;
+	}
+	case Alteration::SET_COLUMN_NOT_NULL:
+		throw InvalidInputException("Cannot change nullable column to non-nullable");
+	case Alteration::DROP_COLUMN_NOT_NULL:
+		FindField(schema, path, table_name).required = false;
+		break;
+	case Alteration::SET_COLUMN_DEFAULT:
+		throw NotImplementedException("Column defaults and generated columns are not supported for Iceberg tables yet");
+	default:
+		throw NotImplementedException("This ALTER TABLE is not supported for Iceberg tables");
+	}
+	for (auto &column : schema.columns) {
+		RefreshDuckDBType(column);
+	}
+	int32_t schema_id = 0;
+	for (auto &existing : metadata.schemas) {
+		schema_id = std::max(schema_id, existing.first + 1);
+	}
+	schema.schema_id = schema_id;
+	rest_table.CommitUpdates(context, transaction,
+	                         requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id),
+	                         "{\"action\": \"add-schema\", \"schema\": " + SchemaToJSON(schema) +
+	                             ", \"last-column-id\": " + std::to_string(last_column_id) +
+	                             "}, {\"action\": \"set-current-schema\", \"schema-id\": -1}");
 }
 
 } // namespace

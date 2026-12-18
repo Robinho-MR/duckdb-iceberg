@@ -267,13 +267,40 @@ std::string PartitionSpecJSON(const IcebergPartitionSpec &spec) {
 
 std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id) {
 	std::string fields;
-	for (auto &key_sql : keys) {
+	for (auto &item : keys) {
+		// an ORDER BY item: the key, then its direction and null order
+		auto key_sql = item;
+		std::string direction = "asc";
+		std::string null_order;
+		auto strip = [&](const std::string &suffix) {
+			if (key_sql.size() > suffix.size() && Lower(key_sql.substr(key_sql.size() - suffix.size())) == suffix) {
+				key_sql = key_sql.substr(0, key_sql.size() - suffix.size());
+				while (!key_sql.empty() && key_sql.back() == ' ') {
+					key_sql.pop_back();
+				}
+				return true;
+			}
+			return false;
+		};
+		if (strip(" nulls first")) {
+			null_order = "nulls-first";
+		} else if (strip(" nulls last")) {
+			null_order = "nulls-last";
+		}
+		if (strip(" desc")) {
+			direction = "desc";
+		} else {
+			strip(" asc");
+		}
+		if (null_order.empty()) {
+			null_order = "nulls-last";
+		}
 		auto key = KeyParser(key_sql).Parse();
 		auto transform = TransformOf(key);
 		auto &source = FindPath(schema, key.column);
 		fields += (fields.empty() ? "" : ", ") + std::string("{\"transform\": ") + JsonQuote(transform) +
-		          ", \"source-id\": " + std::to_string(source.id) +
-		          ", \"direction\": \"asc\", \"null-order\": \"nulls-last\"}";
+		          ", \"source-id\": " + std::to_string(source.id) + ", \"direction\": " + JsonQuote(direction) +
+		          ", \"null-order\": " + JsonQuote(null_order) + "}";
 	}
 	return "{\"order-id\": " + std::to_string(order_id) + ", \"fields\": [" + fields + "]}";
 }

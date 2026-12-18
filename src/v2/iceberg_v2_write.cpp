@@ -389,6 +389,20 @@ IcebergSchema BuildIcebergSchema(const std::vector<std::string> &names, const st
 	return schema;
 }
 
+IcebergColumn MakeIcebergColumn(const std::string &name, const LogicalType &type, int32_t format_version,
+                                int32_t &last_column_id) {
+	int32_t next_id = last_column_id + 1;
+	int32_t minimum = 1;
+	auto column = MakeColumn(name, type, next_id, minimum);
+	if (minimum > format_version) {
+		throw InvalidInputException("Column '" + name + "' of type " + type.ToText() +
+		                            " requires Iceberg format-version " + std::to_string(minimum) +
+		                            ", the table uses " + std::to_string(format_version));
+	}
+	last_column_id = next_id - 1;
+	return column;
+}
+
 std::string SchemaToJSON(const IcebergSchema &schema) {
 	std::string fields;
 	for (auto &column : schema.columns) {
@@ -495,11 +509,13 @@ std::string DataFilesRelation(const IcebergTableWrite &table, const std::vector<
 	for (auto &file : files) {
 		rows += (rows.empty() ? "" : ", ") + std::string("(") + SQLString(file.path) + ", " +
 		        std::to_string(file.record_count) + ", " + std::to_string(file.file_size) + ", " +
-		        file.column_statistics + ", " + PartitionTupleSQL(table, file) + ")";
+		        file.column_statistics + ", " + PartitionTupleSQL(table, file) + ", " +
+		        (file.referenced_data_file ? SQLString(*file.referenced_data_file) : std::string("NULL")) +
+		        "::VARCHAR)";
 	}
 	return "(SELECT * FROM (VALUES " + rows +
 	       ") t(file_path, record_count, file_size, column_statistics, "
-	       "partition_tuple))";
+	       "partition_tuple, referenced_data_file))";
 }
 
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties) {
@@ -524,12 +540,16 @@ std::string CastToSchema(const IcebergSchema &schema) {
 	return result;
 }
 
-std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapshot_id, const std::string &files) {
+std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapshot_id, const std::string &files,
+                                 bool deletes) {
 	std::vector<MetricsField> metrics;
 	auto entry = table.properties.find("write.metadata.metrics.default");
 	auto mode = entry != table.properties.end() ? Lower(entry->second) : std::string("truncate(16)");
+	// the metrics of a delete file are those of its file_path and pos, which are optional
 	for (auto &column : table.schema.columns) {
-		CollectMetricsFields(column, "", "", table.properties, mode, metrics);
+		if (!deletes) {
+			CollectMetricsFields(column, "", "", table.properties, mode, metrics);
+		}
 	}
 	std::string data_file = "{'file_path': file_path, 'file_format': 'PARQUET', 'partition': "
 	                        "partition_tuple, "
@@ -543,7 +563,9 @@ std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapsho
 	             "NULL::MAP(INTEGER, BLOB)"
 	             ", 'split_offsets': NULL::BIGINT[], 'equality_ids': "
 	             "NULL::INTEGER[], 'sort_order_id': 0"
-	             ", 'content': 0, 'referenced_data_file': NULL::VARCHAR";
+	             ", 'content': " +
+	             std::string(deletes ? "1, 'referenced_data_file': referenced_data_file::VARCHAR"
+	                                 : "0, 'referenced_data_file': NULL::VARCHAR");
 	if (table.format_version >= 3) {
 		data_file += ", 'first_row_id': NULL::BIGINT, 'content_offset': NULL::BIGINT"
 		             ", 'content_size_in_bytes': NULL::BIGINT";
@@ -562,7 +584,7 @@ std::string PartitionFieldsJSON(const IcebergPartitionSpec &spec) {
 	return json.substr(start, json.rfind(']') - start + 1);
 }
 
-std::string ManifestCopyOptions(const IcebergTableWrite &table) {
+std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
 	std::string partition_ids;
 	for (auto &field : table.spec.fields) {
 		partition_ids += SQLString(field.name) + ": " + FieldIdLiteral(field.field_id, true) + ", ";
@@ -590,7 +612,8 @@ std::string ManifestCopyOptions(const IcebergTableWrite &table) {
 	                ", 'schema-id': " + SQLString(std::to_string(table.schema.schema_id)) +
 	                ", 'partition-spec': " + SQLString(PartitionFieldsJSON(table.spec)) +
 	                ", 'partition-spec-id': " + SQLString(std::to_string(table.spec.spec_id)) +
-	                ", 'format-version': " + SQLString(std::to_string(table.format_version)) + ", 'content': 'data'}";
+	                ", 'format-version': " + SQLString(std::to_string(table.format_version)) +
+	                ", 'content': " + SQLString(deletes ? "deletes" : "data") + "}";
 	return "FORMAT avro, ROOT_NAME 'manifest_entry', FIELD_IDS " + field_ids + ", METADATA " + metadata +
 	       ", SANITIZE_FIELD_NAMES true";
 }
@@ -702,11 +725,12 @@ std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_vers
 
 IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                          int64_t snapshot_id, int64_t sequence_number, const std::string &files,
-                                         const ColumnDataCollection *collection, const std::string &collection_name) {
+                                         const ColumnDataCollection *collection, const std::string &collection_name,
+                                         bool deletes) {
 	IcebergWrittenManifest result;
 	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
-	auto sql = "COPY (" + ManifestEntriesQuery(table, snapshot_id, files) + ") TO " + SQLString(result.path) + " (" +
-	           ManifestCopyOptions(table) + ")";
+	auto sql = "COPY (" + ManifestEntriesQuery(table, snapshot_id, files, deletes) + ") TO " + SQLString(result.path) +
+	           " (" + ManifestCopyOptions(table, deletes) + ")";
 	auto statements = connection.ParseSQL(sql);
 	auto statement = statements.Next();
 	if (collection) {
@@ -718,6 +742,7 @@ IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connectio
 	result.partition_spec_id = table.spec.spec_id;
 	result.sequence_number = sequence_number;
 	result.min_sequence_number = sequence_number;
+	result.content = deletes ? 1 : 0;
 	return result;
 }
 

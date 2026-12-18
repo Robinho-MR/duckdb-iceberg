@@ -588,6 +588,32 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		metadata.partition_specs[metadata.default_spec_id] = IcebergPartitionSpec();
 		metadata.partition_specs[metadata.default_spec_id].spec_id = metadata.default_spec_id;
 	}
+	metadata.last_partition_id = 999;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			metadata.last_partition_id = std::max(metadata.last_partition_id, field.field_id);
+		}
+	}
+	if (auto last_partition_id = GetOptInt(root, "last-partition-id")) {
+		metadata.last_partition_id = std::max(metadata.last_partition_id, static_cast<int32_t>(*last_partition_id));
+	}
+	if (auto orders = Get(root, "sort-orders")) {
+		size_t idx, max;
+		yyjson_val *order;
+		yyjson_arr_foreach(orders, idx, max, order) {
+			IcebergSortOrder sort_order;
+			sort_order.order_id = static_cast<int32_t>(GetOptInt(order, "order-id").value_or(0));
+			if (auto fields = Get(order, "fields")) {
+				size_t field_idx, field_max;
+				yyjson_val *field;
+				yyjson_arr_foreach(fields, field_idx, field_max, field) {
+					sort_order.source_ids.push_back(static_cast<int32_t>(GetOptInt(field, "source-id").value_or(-1)));
+				}
+			}
+			metadata.sort_orders.push_back(std::move(sort_order));
+		}
+	}
+	metadata.default_sort_order_id = static_cast<int32_t>(GetOptInt(root, "default-sort-order-id").value_or(0));
 
 	auto current_snapshot_id = GetOptInt(root, "current-snapshot-id");
 	if (current_snapshot_id && *current_snapshot_id != -1) {
