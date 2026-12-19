@@ -329,8 +329,13 @@ IcebergColumn ParseStructField(yyjson_val *field) {
 	if (!type) {
 		throw InvalidConfigurationException("StructField required property 'type' is missing");
 	}
-	return ParseField(type, id, name, GetBool(field, "required", false), Get(field, "initial-default"),
-	                  Get(field, "write-default"));
+	auto column = ParseField(type, id, name, GetBool(field, "required", false), Get(field, "initial-default"),
+	                         Get(field, "write-default"));
+	auto doc = Get(field, "doc");
+	if (doc && yyjson_is_str(doc)) {
+		column.doc = yyjson_get_str(doc);
+	}
+	return column;
 }
 
 IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, bool required,
@@ -656,6 +661,21 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	auto current_snapshot_id = GetOptInt(root, "current-snapshot-id");
 	if (current_snapshot_id && *current_snapshot_id != -1) {
 		metadata.current_snapshot_id = *current_snapshot_id;
+	}
+	if (auto refs = Get(root, "refs")) {
+		size_t idx, max;
+		yyjson_val *key, *value;
+		yyjson_obj_foreach(refs, idx, max, key, value) {
+			IcebergRef ref;
+			ref.name = yyjson_get_str(key);
+			auto type = Get(value, "type");
+			ref.type = type && yyjson_is_str(type) ? yyjson_get_str(type) : "branch";
+			ref.snapshot_id = GetRequiredInt(value, "snapshot-id", "SnapshotReference");
+			ref.max_ref_age_ms = GetOptInt(value, "max-ref-age-ms");
+			ref.min_snapshots_to_keep = GetOptInt(value, "min-snapshots-to-keep");
+			ref.max_snapshot_age_ms = GetOptInt(value, "max-snapshot-age-ms");
+			metadata.refs.push_back(std::move(ref));
+		}
 	}
 	if (auto snapshots = Get(root, "snapshots")) {
 		size_t idx, max;

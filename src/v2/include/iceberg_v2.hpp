@@ -34,6 +34,11 @@ constexpr const char *METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE = "iceberg_metadat
 constexpr const char *UNKNOWN_TABLE_VERSION = "?";
 constexpr const char *DEFAULT_TABLE_VERSION_FORMAT = "v%s%s.metadata.json,%s%s.metadata.json";
 constexpr const char *DEFAULT_VERSION_HINT_FILE = "version-hint.text";
+//! v3 row lineage: the virtual columns, and the reserved field ids a data file stores them under
+constexpr const char *ROW_ID_COLUMN_NAME = "_row_id";
+constexpr const char *LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME = "_last_updated_sequence_number";
+constexpr int32_t ROW_ID_FIELD_ID = 2147483540;
+constexpr int32_t LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID = 2147483539;
 
 //===--------------------------------------------------------------------===//
 // SigV4
@@ -138,6 +143,8 @@ struct IcebergColumn {
 	//! The initial and write defaults as the metadata serializes them (JSON single values)
 	std::optional<std::string> initial_default_json;
 	std::optional<std::string> write_default_json;
+	//! The documentation of the field, a column comment in DuckDB
+	std::optional<std::string> doc;
 	std::vector<IcebergColumn> children;
 };
 
@@ -185,6 +192,16 @@ struct IcebergSnapshot {
 	std::optional<int32_t> schema_id;
 };
 
+//! A branch or tag of a table
+struct IcebergRef {
+	std::string name;
+	std::string type;
+	int64_t snapshot_id = 0;
+	std::optional<int64_t> max_ref_age_ms;
+	std::optional<int64_t> min_snapshots_to_keep;
+	std::optional<int64_t> max_snapshot_age_ms;
+};
+
 struct IcebergTableMetadata {
 	int32_t format_version = 1;
 	std::string table_uuid;
@@ -207,6 +224,8 @@ struct IcebergTableMetadata {
 	//! (snapshot id, timestamp ms), oldest first
 	std::vector<std::pair<int64_t, int64_t>> snapshot_log;
 	std::map<std::string, std::string> properties;
+	//! The branches and tags, by name
+	std::vector<IcebergRef> refs;
 
 	const IcebergSnapshot *FindSnapshot(int64_t snapshot_id) const;
 	const IcebergSnapshot *GetSnapshotByTimestamp(int64_t timestamp_ms) const;
@@ -224,6 +243,10 @@ struct IcebergSnapshotScan {
 struct IcebergResolvedTable {
 	std::string table_location;
 	IcebergTableMetadata metadata;
+	//! The snapshots a transaction added and has not committed: the rows of their files have no row ids yet
+	std::set<int64_t> pending_snapshot_ids;
+	//! The data manifests such a snapshot gives row ids, after an upgrade to v3: theirs are not assigned yet either
+	std::set<std::string> pending_row_id_manifests;
 
 	IcebergSnapshotScan GetSnapshot(const IcebergOptions &options) const;
 };
@@ -356,6 +379,9 @@ struct IcebergScanPlan {
 	idx_t cardinality = 0;
 };
 
+//! Whether a scan of the table with this schema has the row lineage columns: from format version 3 on, unless the
+//! schema has columns of their names
+bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &schema);
 //! Plans the files of a scan of a snapshot
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
                          const IcebergOptions &options);
@@ -490,7 +516,7 @@ struct IcebergDataFileWritten {
 	//! For a positional delete file, the data file its deletes are in
 	std::optional<std::string> referenced_data_file;
 	//! PARQUET, or PUFFIN for a deletion vector, which also has the offset and size of its blob
-	std::string file_format = "PARQUET";
+	std::string file_format = "parquet";
 	std::optional<int64_t> content_offset;
 	std::optional<int64_t> content_size_in_bytes;
 };

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <type_traits>
 
 namespace iceberg_v2 {
 
@@ -243,6 +244,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 	auto &metadata = table.metadata;
 	auto &schema = metadata.GetSchema(scan.schema_id);
 	auto manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
+	auto row_lineage = HasRowLineage(metadata, schema);
 	std::vector<BoundEntry> data_entries;
 	std::vector<BoundEntry> delete_entries;
 	for (auto &manifest : manifests) {
@@ -280,6 +282,18 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 		file.path = options.ResolvePath(table.table_location, data_file.file_path);
 		file.manifest_index = manifest_indexes[data.manifest];
 		file.column_values = IdentityValues(metadata, schema, data);
+		if (row_lineage) {
+			// the bases of the row lineage columns, which the reader computes: a file of a snapshot the transaction
+			// has not committed has no row ids or sequence number yet, only those its rows store
+			bool pending = (data.entry->status == EntryStatus::ADDED &&
+			                table.pending_snapshot_ids.count(data.entry->snapshot_id) > 0) ||
+			               table.pending_row_id_manifests.count(data.manifest->manifest_path) > 0;
+			if (!pending && data_file.first_row_id) {
+				file.column_values.emplace_back(ROW_ID_COLUMN_NAME, std::to_string(*data_file.first_row_id));
+				file.column_values.emplace_back(LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME,
+				                                std::to_string(data.entry->sequence_number));
+			}
+		}
 		file.column_statistics = FileColumnStatistics(factory, schema, data_file);
 		std::vector<const IcebergDataFile *> positional;
 		std::vector<const IcebergDataFile *> equality;
@@ -354,7 +368,68 @@ struct ScanData {
 	std::vector<IcebergManifest> manifests;
 	IcebergSchema schema;
 	std::map<int32_t, IcebergPartitionSpec> specs;
+	//! The field ids `schema.name-mapping.default` gives the columns of files written without them, by column path
+	std::vector<std::pair<std::string, int32_t>> mapped_field_ids;
 };
+
+//! Adds the column paths and field ids of a list of name mappings to `result`
+void CollectNameMapping(duckdb_yyjson::yyjson_val *fields, const std::string &prefix,
+                        std::vector<std::pair<std::string, int32_t>> &result) {
+	using namespace duckdb_yyjson; // NOLINT
+	if (!yyjson_is_arr(fields)) {
+		return;
+	}
+	size_t index, max;
+	yyjson_val *field;
+	yyjson_arr_foreach(fields, index, max, field) {
+		auto field_id = yyjson_obj_get(field, "field-id");
+		auto names = yyjson_obj_get(field, "names");
+		size_t name_index, name_max;
+		yyjson_val *name;
+		yyjson_arr_foreach(names, name_index, name_max, name) {
+			if (!yyjson_is_str(name)) {
+				continue;
+			}
+			std::string text = yyjson_get_str(name);
+			// writers name the elements of a list and the entries of a map differently, and the reader keeps their
+			// names: a path the file does not have is ignored
+			std::vector<std::string> paths;
+			if (!prefix.empty() && text == "element") {
+				for (auto alias : {"element", "list", "item", "array"}) {
+					paths.push_back(prefix + SQLIdentifier(alias));
+				}
+			} else if (!prefix.empty() && (text == "key" || text == "value")) {
+				paths.push_back(prefix + SQLIdentifier(text));
+				paths.push_back(prefix + SQLIdentifier("key_value") + "." + SQLIdentifier(text));
+			} else {
+				paths.push_back(prefix + SQLIdentifier(text));
+			}
+			for (auto &path : paths) {
+				if (yyjson_is_int(field_id)) {
+					result.emplace_back(path, static_cast<int32_t>(yyjson_get_sint(field_id)));
+				}
+				CollectNameMapping(yyjson_obj_get(field, "fields"), path + ".", result);
+			}
+		}
+	}
+}
+
+//! The field ids of the table's name mapping, by the column path the core reader names the columns of a file by
+std::vector<std::pair<std::string, int32_t>> NameMappingFieldIds(const IcebergTableMetadata &metadata) {
+	using namespace duckdb_yyjson; // NOLINT
+	std::vector<std::pair<std::string, int32_t>> result;
+	auto property = metadata.properties.find("schema.name-mapping.default");
+	if (property == metadata.properties.end()) {
+		return result;
+	}
+	auto doc = yyjson_read(property->second.data(), property->second.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		throw InvalidConfigurationException("The 'schema.name-mapping.default' of the table is not valid JSON");
+	}
+	CollectNameMapping(yyjson_doc_get_root(doc), "", result);
+	yyjson_doc_free(doc);
+	return result;
+}
 
 //===--------------------------------------------------------------------===//
 // Manifest pruning: the partition summaries of a manifest bound the partition values of its files, so a filter on a
@@ -629,7 +704,8 @@ struct ScanState {
 
 constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGINT, filter_query VARCHAR, "
                                        "column_values MAP(VARCHAR, VARCHAR), "
-                                       "column_statistics MAP(VARCHAR, MAP(VARCHAR, VARCHAR)))";
+                                       "column_statistics MAP(VARCHAR, MAP(VARCHAR, VARCHAR)), "
+                                       "field_ids MAP(VARCHAR, INTEGER))";
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	input.SetGlobalState<ScanState>();
@@ -678,6 +754,16 @@ void ScanExec(TableFunction::ExecInput &input) {
 				columns.emplace_back(Value::Create(factory, varchar_t(column.first)), Value::CreateMap(factory, stats));
 			}
 			fields.emplace_back("column_statistics", Value::CreateMap(factory, columns));
+		}
+		if (data.mapped_field_ids.empty()) {
+			fields.emplace_back("field_ids", Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, INTEGER)")));
+		} else {
+			std::vector<std::pair<Value, Value>> field_ids;
+			for (auto &entry : data.mapped_field_ids) {
+				field_ids.emplace_back(Value::Create(factory, varchar_t(entry.first)),
+				                       Value::Create(factory, entry.second));
+			}
+			fields.emplace_back("field_ids", Value::CreateMap(factory, field_ids));
 		}
 		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}
@@ -978,6 +1064,19 @@ TableFunction MakeScanFunction(Factory &factory, const std::string &name) {
 	return function;
 }
 
+bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &schema) {
+	if (metadata.format_version < 3) {
+		return false;
+	}
+	for (auto &column : schema.columns) {
+		auto lower = Lower(column.name);
+		if (lower == ROW_ID_COLUMN_NAME || lower == LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME) {
+			return false;
+		}
+	}
+	return true;
+}
+
 template <class INPUT>
 static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, const IcebergOptions &options) {
 	auto &context = input.GetContext();
@@ -988,11 +1087,38 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	input.SetReaderOption("schema", MakeReaderSchema(context.GetFactory(), schema));
 	// manifest pruning may leave no file
 	input.SetReaderOption("allow_empty", Value::Create(context.GetFactory(), true));
+	if (HasRowLineage(table.metadata, schema)) {
+		auto &factory = context.GetFactory();
+		if constexpr (std::is_same<INPUT, TableFunction::BindInput>::value) {
+			// a catalog table declares them itself
+			std::vector<std::pair<Value, Value>> declared;
+			for (auto name : {ROW_ID_COLUMN_NAME, LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME}) {
+				declared.emplace_back(Value::Create(factory, varchar_t(std::string(name))),
+				                      Value::Create(factory, varchar_t(std::string("BIGINT"))));
+			}
+			input.SetReaderOption("virtual_columns", Value::CreateMap(factory, declared));
+		}
+		// a row id is the first row id of the file plus the position, and the sequence number that of the file, unless
+		// the file stores them (rows an update rewrote)
+		auto computed = [&](bool add_file_row_number, int32_t field_id) {
+			std::vector<std::pair<std::string, Value>> fields;
+			fields.emplace_back("add_file_row_number", Value::Create(factory, add_file_row_number));
+			fields.emplace_back("file_field_id", Value::Create(factory, field_id));
+			return Value::CreateStruct(factory, fields);
+		};
+		std::vector<std::pair<Value, Value>> columns;
+		columns.emplace_back(Value::Create(factory, varchar_t(std::string(ROW_ID_COLUMN_NAME))),
+		                     computed(true, ROW_ID_FIELD_ID));
+		columns.emplace_back(Value::Create(factory, varchar_t(std::string(LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME))),
+		                     computed(false, LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID));
+		input.SetReaderOption("computed_virtual_columns", Value::CreateMap(factory, columns));
+	}
 	ScanData data;
 	data.files = std::move(plan.files);
 	data.manifests = std::move(plan.manifests);
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
+	data.mapped_field_ids = NameMappingFieldIds(table.metadata);
 	input.template SetBindData<ScanData>(std::move(data));
 }
 

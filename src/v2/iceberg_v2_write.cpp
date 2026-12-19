@@ -163,6 +163,9 @@ std::string FieldJSON(const IcebergColumn &column) {
 	if (column.write_default_json) {
 		defaults += ", \"write-default\": " + *column.write_default_json;
 	}
+	if (column.doc) {
+		defaults += ", \"doc\": " + JsonQuote(*column.doc);
+	}
 	return "{\"id\": " + std::to_string(column.id) + ", \"name\": " + JsonQuote(column.name) +
 	       ", \"required\": " + (column.required ? "true" : "false") + ", \"type\": " + FieldTypeJSON(column) +
 	       defaults + "}";
@@ -910,9 +913,16 @@ ParquetPropertyOptions(const IcebergSchema &schema, const std::map<std::string, 
 	std::vector<std::pair<std::string, std::string>> result;
 	for (auto &mapping : MAPPING) {
 		auto entry = properties.find(mapping.first);
-		if (entry != properties.end()) {
-			result.emplace_back(mapping.second, entry->second);
+		if (entry == properties.end()) {
+			continue;
 		}
+		auto value = entry->second;
+		// Iceberg gives a byte count, DuckDB a memory size with a unit
+		if (std::string(mapping.second) == "row_group_size_bytes" && !value.empty() &&
+		    value.find_first_not_of("0123456789") == std::string::npos) {
+			value += " bytes";
+		}
+		result.emplace_back(mapping.second, value);
 	}
 	return result;
 }

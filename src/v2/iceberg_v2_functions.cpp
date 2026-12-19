@@ -1,6 +1,7 @@
 #include "iceberg_v2.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -301,6 +302,54 @@ void SnapshotsBindReplace(TableFunction::BindReplaceInput &input) {
 	                                    {"manifest_list", "VARCHAR"},
 	                                    {"operation", "VARCHAR"},
 	                                    {"summary", "MAP(VARCHAR, VARCHAR)"}},
+	                                   rows));
+}
+
+void HistoryBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto &metadata = table.metadata;
+	// the snapshots the current one descends from, itself included
+	std::set<int64_t> ancestors;
+	auto snapshot = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	while (snapshot && ancestors.insert(snapshot->snapshot_id).second) {
+		snapshot = snapshot->parent_snapshot_id ? metadata.FindSnapshot(*snapshot->parent_snapshot_id) : nullptr;
+	}
+	std::vector<std::vector<std::string>> rows;
+	for (auto &entry : metadata.snapshot_log) {
+		auto logged = metadata.FindSnapshot(entry.first);
+		std::optional<int64_t> parent;
+		if (logged) {
+			parent = logged->parent_snapshot_id;
+		}
+		rows.push_back({"epoch_ms(" + Literal(entry.second) + ")", Literal(entry.first), Literal(parent),
+		                ancestors.count(entry.first) ? "true" : "false"});
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"made_current_at", "TIMESTAMP_MS"},
+	                                    {"snapshot_id", "BIGINT"},
+	                                    {"parent_id", "BIGINT"},
+	                                    {"is_current_ancestor", "BOOLEAN"}},
+	                                   rows));
+}
+
+void RefsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	std::vector<std::vector<std::string>> rows;
+	for (auto &ref : table.metadata.refs) {
+		auto type = ref.type;
+		std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) { return std::toupper(c); });
+		rows.push_back({SQLString(ref.name), SQLString(type), Literal(ref.snapshot_id), Literal(ref.max_ref_age_ms),
+		                Literal(ref.min_snapshots_to_keep), Literal(ref.max_snapshot_age_ms)});
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"name", "VARCHAR"},
+	                                    {"type", "VARCHAR"},
+	                                    {"snapshot_id", "BIGINT"},
+	                                    {"max_reference_age_in_ms", "BIGINT"},
+	                                    {"min_snapshots_to_keep", "INTEGER"},
+	                                    {"max_snapshot_age_in_ms", "BIGINT"}},
 	                                   rows));
 }
 
@@ -736,6 +785,8 @@ std::optional<std::string> DecodeIcebergBound(Factory &factory, const IcebergCol
 void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_metadata", MetadataBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_snapshots", SnapshotsBindReplace, false);
+	RegisterBindReplace(extension, factory, "iceberg_refs", RefsBindReplace, false);
+	RegisterBindReplace(extension, factory, "iceberg_history", HistoryBindReplace, false);
 	RegisterBindReplace(extension, factory, "iceberg_column_stats", ColumnStatsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_partition_specs", PartitionSpecsBindReplace, false);
 	RegisterBindReplace(extension, factory, "iceberg_manifests", ManifestsBindReplace, true);
