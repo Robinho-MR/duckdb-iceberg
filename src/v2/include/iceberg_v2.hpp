@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -272,6 +273,8 @@ struct IcebergManifest {
 	std::optional<int64_t> deleted_files_count;
 	//! One per field of the partition spec
 	std::vector<IcebergPartitionSummary> partitions;
+	//! v3 row lineage: the first row id of the first data file without one
+	std::optional<int64_t> first_row_id;
 };
 
 struct IcebergDataFile {
@@ -287,6 +290,8 @@ struct IcebergDataFile {
 	std::optional<std::string> referenced_data_file;
 	std::optional<int64_t> content_offset;
 	std::optional<int64_t> content_size_in_bytes;
+	//! v3 row lineage: as recorded, or inherited from the manifest
+	std::optional<int64_t> first_row_id;
 	//! The metrics of the file by field id; the bounds in the binary single-value serialization
 	std::map<int32_t, int64_t> column_sizes;
 	std::map<int32_t, int64_t> value_counts;
@@ -299,6 +304,8 @@ struct IcebergDataFile {
 struct IcebergManifestEntry {
 	EntryStatus status = EntryStatus::ADDED;
 	//! After inheritance from the manifest
+	int64_t snapshot_id = 0;
+	//! After inheritance from the manifest
 	int64_t sequence_number = 0;
 	int64_t file_sequence_number = 0;
 	IcebergDataFile data_file;
@@ -307,6 +314,8 @@ struct IcebergManifestEntry {
 struct IcebergManifestWithEntries {
 	IcebergManifest manifest;
 	std::vector<IcebergManifestEntry> entries;
+	//! The fields of the `data_file` struct of the manifest, with their types
+	std::vector<std::pair<std::string, LogicalTypeId>> data_file_fields;
 };
 
 //! Reads the manifest list of a snapshot
@@ -334,10 +343,14 @@ struct IcebergScanFile {
 	std::vector<std::pair<std::string, std::optional<std::string>>> column_values;
 	//! Statistics of the columns from the manifest, by quoted column path and statistic name
 	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> column_statistics;
+	//! The manifest of the plan that lists the file
+	idx_t manifest_index = 0;
 };
 
 struct IcebergScanPlan {
 	std::vector<IcebergScanFile> files;
+	//! The data manifests of the snapshot
+	std::vector<IcebergManifest> manifests;
 	//! Whether every file knows its row count
 	bool exact_count = true;
 	idx_t cardinality = 0;
@@ -348,6 +361,22 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
                          const IcebergOptions &options);
 //! The `schema` option of read_parquet for a schema: its columns by field id
 Value MakeReaderSchema(Factory &factory, const IcebergSchema &schema);
+//! A positional delete file or deletion vector of a snapshot that applies to a data file
+struct IcebergAppliedDelete {
+	const IcebergManifest *manifest = nullptr;
+	const IcebergManifestEntry *entry = nullptr;
+};
+//! The positional delete files and deletion vectors of the manifests that apply to a data file
+std::vector<IcebergAppliedDelete> PositionalDeletesOf(const IcebergTableMetadata &metadata,
+                                                      const std::vector<IcebergManifestWithEntries> &manifests,
+                                                      const IcebergManifest &data_manifest,
+                                                      const IcebergManifestEntry &data_entry);
+//! A query of the column `pos` of the positions of a data file that positional delete files delete
+std::string DeletedPositionsSQL(const IcebergOptions &options, const std::string &table_location,
+                                const IcebergDataFile &data_file, const std::vector<const IcebergDataFile *> &deletes);
+//! A Puffin file with one deletion-vector-v1 blob, at offset 4, of the sorted positions; sets the size of the blob
+std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, const std::string &referenced_data_file,
+                                       int64_t &blob_size);
 //! The table function that lists the data files of a scan for read_parquet
 TableFunction MakeScanFunction(Factory &factory, const std::string &name);
 //! Binds a scan of a resolved table: sets the bind data, cardinality and reader
@@ -375,6 +404,11 @@ std::string PartitionResultIcebergType(const IcebergPartitionField &field, const
 std::string PartitionResultType(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! SQL computing the value of a partition field from the columns of a row
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema);
+//! Whether every field of the spec is void or the identity of a top-level column: files are then partitioned on
+//! the columns themselves, which stay in the files, as the original writes them
+bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchema &schema);
+//! The column a partitioned write routes the rows of a field by: the source column for identity-only specs
+std::string PartitionColumnName(const IcebergPartitionField &field, const IcebergSchema &schema, bool identity_only);
 //! The ORDER BY list that sorts rows by a sort order, empty for an unsorted order
 std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &schema);
 //! The key of the source column of a partition field in the column statistics
@@ -388,12 +422,19 @@ struct IcebergTableWrite {
 	std::string table_uuid;
 	int32_t format_version = 2;
 	IcebergSchema schema;
+	//! The current schema plus the columns an older schema had that a partition spec still refers to: historical
+	//! partition values keep the type of their dropped source. Empty for a new table, where it is `schema`
+	IcebergSchema partition_schema;
 	IcebergPartitionSpec spec;
 	int32_t last_column_id = 0;
 	std::map<std::string, std::string> properties;
 	//! The sort order new files are written in, and its ORDER BY over the columns; unset when unsorted
 	std::optional<int32_t> sort_order_id;
 	std::string order_by;
+
+	const IcebergSchema &PartitionSchema() const {
+		return partition_schema.columns.empty() ? schema : partition_schema;
+	}
 };
 
 //! A manifest written, as its manifest list entry describes it
@@ -415,6 +456,8 @@ struct IcebergWrittenManifest {
 	std::optional<int64_t> first_row_id;
 	//! One per field of the partition spec
 	std::vector<IcebergPartitionSummary> partitions;
+	//! A manifest of an earlier snapshot written again: it keeps its minimum sequence number and gets no first row id
+	bool rewritten = false;
 };
 
 //! A snapshot to add to the metadata of a table
@@ -446,6 +489,10 @@ struct IcebergDataFileWritten {
 	std::vector<std::optional<std::string>> partition;
 	//! For a positional delete file, the data file its deletes are in
 	std::optional<std::string> referenced_data_file;
+	//! PARQUET, or PUFFIN for a deletion vector, which also has the offset and size of its blob
+	std::string file_format = "PARQUET";
+	std::optional<int64_t> content_offset;
+	std::optional<int64_t> content_size_in_bytes;
 };
 
 //! The path a manifest records for a file a COPY into `directory` reported
@@ -491,12 +538,28 @@ std::string CastToSchema(const IcebergSchema &schema);
 IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                          int64_t snapshot_id, int64_t sequence_number, const std::string &files,
                                          const ColumnDataCollection *collection, const std::string &collection_name,
-                                         bool deletes = false);
+                                         bool deletes = false,
+                                         std::optional<int64_t> data_sequence_number = std::nullopt);
 //! Writes a manifest list of the manifests of the snapshot before, at
-//! `previous_list` unless empty, and `manifests`
+//! `previous_list` unless empty, and `manifests`. A v3 list gives the manifests of the list before the first row ids
+//! of `previous_row_ids` when set, and the ones the list before records otherwise
 void WriteManifestList(Connection &connection, const IcebergTableWrite &table,
                        const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
-                       const std::string &previous_list);
+                       const std::string &previous_list, const std::set<std::string> &replaced = {},
+                       const std::optional<std::map<std::string, int64_t>> &previous_row_ids = std::nullopt);
+//! For a manifest list written before an upgrade to v3, which records no first row ids: the first row ids of its
+//! data manifests, from `next_row_id` on in list order, leaving out the `replaced` ones. Unset for a list that
+//! records them
+std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection &connection,
+                                                                     const std::string &previous_list,
+                                                                     const std::set<std::string> &replaced,
+                                                                     int64_t &next_row_id);
+//! Writes a manifest again for a snapshot that removes files: the entries of the `removed` paths become DELETED by
+//! `snapshot_id`, the other live entries EXISTING with their sequence numbers and row ids. `table` has the spec of the
+//! manifest. Its earlier DELETED entries are dropped.
+IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
+                                       const IcebergManifestWithEntries &manifest, const std::string &path,
+                                       const std::set<std::string> &removed, int64_t snapshot_id);
 std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_version);
 //! The metadata JSON of a new table
 std::string TableMetadataJSON(const IcebergTableWrite &table, const std::vector<IcebergNewSnapshot> &snapshots,

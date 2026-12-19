@@ -957,7 +957,7 @@ std::string PartitionTupleSQL(const IcebergTableWrite &table, const IcebergDataF
 		auto &value = file.partition[i];
 		result += (result.empty() ? "" : ", ") + SQLString(field.name) + ": CAST(" +
 		          (value ? SQLString(*value) : std::string("NULL")) + " AS " +
-		          PartitionResultType(field, table.schema) + ")";
+		          PartitionResultType(field, table.PartitionSchema()) + ")";
 	}
 	return "{" + result + "}";
 }
@@ -970,11 +970,16 @@ std::string DataFilesRelation(const IcebergTableWrite &table, const std::vector<
 		        std::to_string(file.record_count) + ", " + std::to_string(file.file_size) + ", " +
 		        file.column_statistics + ", " + PartitionTupleSQL(table, file) + ", " +
 		        (file.referenced_data_file ? SQLString(*file.referenced_data_file) : std::string("NULL")) +
-		        "::VARCHAR, " + BoundsMap(metrics, file, false) + ", " + BoundsMap(metrics, file, true) + ")";
+		        "::VARCHAR, " + BoundsMap(metrics, file, false) + ", " + BoundsMap(metrics, file, true) + ", " +
+		        SQLString(file.file_format) + ", " +
+		        (file.content_offset ? std::to_string(*file.content_offset) : std::string("NULL")) + "::BIGINT, " +
+		        (file.content_size_in_bytes ? std::to_string(*file.content_size_in_bytes) : std::string("NULL")) +
+		        "::BIGINT)";
 	}
 	return "(SELECT * FROM (VALUES " + rows +
 	       ") t(file_path, record_count, file_size, column_statistics, "
-	       "partition_tuple, referenced_data_file, lower_bounds, upper_bounds))";
+	       "partition_tuple, referenced_data_file, lower_bounds, upper_bounds, file_format, content_offset, "
+	       "content_size_in_bytes))";
 }
 
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties) {
@@ -1000,13 +1005,13 @@ std::string CastToSchema(const IcebergSchema &schema) {
 }
 
 std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapshot_id, const std::string &files,
-                                 bool deletes) {
+                                 bool deletes, std::optional<int64_t> data_sequence_number) {
 	// the metrics of a delete file are those of its file_path and pos, which are optional
 	std::vector<MetricsField> metrics;
 	if (!deletes) {
 		metrics = DataMetricsFields(table);
 	}
-	std::string data_file = "{'file_path': file_path, 'file_format': 'PARQUET', 'partition': "
+	std::string data_file = "{'file_path': file_path, 'file_format': file_format, 'partition': "
 	                        "partition_tuple, "
 	                        "'record_count': record_count::BIGINT, 'file_size_in_bytes': "
 	                        "file_size::BIGINT";
@@ -1024,12 +1029,13 @@ std::string ManifestEntriesQuery(const IcebergTableWrite &table, int64_t snapsho
 	             std::string(deletes ? "1, 'referenced_data_file': referenced_data_file::VARCHAR"
 	                                 : "0, 'referenced_data_file': NULL::VARCHAR");
 	if (table.format_version >= 3) {
-		data_file += ", 'first_row_id': NULL::BIGINT, 'content_offset': NULL::BIGINT"
-		             ", 'content_size_in_bytes': NULL::BIGINT";
+		data_file += ", 'first_row_id': NULL::BIGINT, 'content_offset': content_offset::BIGINT"
+		             ", 'content_size_in_bytes': content_size_in_bytes::BIGINT";
 	}
 	data_file += "}";
-	return "SELECT 1::INTEGER AS status, " + std::to_string(snapshot_id) +
-	       "::BIGINT AS snapshot_id, NULL::BIGINT AS sequence_number, "
+	return "SELECT 1::INTEGER AS status, " + std::to_string(snapshot_id) + "::BIGINT AS snapshot_id, " +
+	       (data_sequence_number ? std::to_string(*data_sequence_number) : std::string("NULL")) +
+	       "::BIGINT AS sequence_number, "
 	       "NULL::BIGINT AS file_sequence_number, " +
 	       data_file + " AS data_file FROM " + files;
 }
@@ -1039,6 +1045,21 @@ std::string PartitionFieldsJSON(const IcebergPartitionSpec &spec) {
 	auto json = PartitionSpecJSON(spec);
 	auto start = json.find('[');
 	return json.substr(start, json.rfind(']') - start + 1);
+}
+
+//! The CODEC option of the Avro COPY for `write.manifest.compression-codec`: deflate unless it says none
+static std::string ManifestCodecOption(const IcebergTableWrite &table) {
+	auto entry = table.properties.find("write.manifest.compression-codec");
+	auto codec = entry == table.properties.end() ? std::string("deflate") : Lower(entry->second);
+	if (codec.empty() || codec == "gzip" || codec == "deflate") {
+		return ", CODEC 'deflate'";
+	}
+	if (codec == "none" || codec == "null" || codec == "uncompressed") {
+		return std::string();
+	}
+	throw NotImplementedException("Unsupported value '" + entry->second +
+	                              "' for 'write.manifest.compression-codec'; supported: 'gzip'/'deflate' and "
+	                              "'none'/'uncompressed'");
 }
 
 std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
@@ -1072,13 +1093,14 @@ std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
 	                ", 'format-version': " + SQLString(std::to_string(table.format_version)) +
 	                ", 'content': " + SQLString(deletes ? "deletes" : "data") + "}";
 	return "FORMAT avro, ROOT_NAME 'manifest_entry', FIELD_IDS " + field_ids + ", METADATA " + metadata +
-	       ", SANITIZE_FIELD_NAMES true";
+	       ", SANITIZE_FIELD_NAMES true" + ManifestCodecOption(table);
 }
 
 static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSummary> &summaries);
 
 std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<IcebergWrittenManifest> &manifests,
-                              const std::string &previous_list) {
+                              const std::string &previous_list, const std::set<std::string> &replaced,
+                              const std::optional<std::map<std::string, int64_t>> &previous_row_ids) {
 	std::string rows;
 	if (!previous_list.empty()) {
 		// the manifests of the snapshot before stay in the new one
@@ -1100,14 +1122,32 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 		    {"min_sequence_number", "BIGINT"},
 		    {"first_row_id", "BIGINT"}};
 		for (auto &column : COLUMNS) {
-			if (std::string(column.first) == "first_row_id" && table.format_version < 3) {
-				continue;
+			if (std::string(column.first) == "first_row_id") {
+				if (table.format_version < 3) {
+					continue;
+				}
+				if (previous_row_ids) {
+					std::string cases;
+					for (auto &row_id : *previous_row_ids) {
+						cases += " WHEN " + SQLString(row_id.first) + " THEN " + std::to_string(row_id.second);
+					}
+					rows += ", " + (cases.empty() ? std::string("NULL") : "CASE manifest_path" + cases + " END") +
+					        "::BIGINT AS first_row_id";
+					continue;
+				}
 			}
 			auto name = SQLIdentifier(column.first);
 			rows += (rows.empty() ? "SELECT " : ", ") + std::string("CAST(") + name + " AS " + column.second + ") AS " +
 			        name;
 		}
 		rows += " FROM read_avro(" + SQLString(previous_list) + ")";
+		if (!replaced.empty()) {
+			std::string paths;
+			for (auto &path : replaced) {
+				paths += (paths.empty() ? "" : ", ") + SQLString(path);
+			}
+			rows += " WHERE manifest_path NOT IN (" + paths + ")";
+		}
 	}
 	for (auto &manifest : manifests) {
 		std::string row = "SELECT " + SQLString(manifest.path) + " AS manifest_path, " +
@@ -1156,7 +1196,8 @@ std::string ManifestListCopyOptions(const IcebergTableWrite &table) {
 		field_ids += ", 'first_row_id': " + FieldIdLiteral(520, true);
 	}
 	field_ids += "}";
-	return "FORMAT avro, ROOT_NAME 'manifest_file', FIELD_IDS " + field_ids + ", SANITIZE_FIELD_NAMES true";
+	return "FORMAT avro, ROOT_NAME 'manifest_file', FIELD_IDS " + field_ids + ", SANITIZE_FIELD_NAMES true" +
+	       ManifestCodecOption(table);
 }
 
 std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_version) {
@@ -1192,7 +1233,7 @@ static std::vector<IcebergPartitionSummary> PartitionSummaries(Connection &conne
 	std::vector<std::string> types;
 	std::string select;
 	for (auto &field : table.spec.fields) {
-		auto type = PartitionResultIcebergType(field, table.schema);
+		auto type = PartitionResultIcebergType(field, table.PartitionSchema());
 		types.push_back(type);
 		auto value = "partition_tuple." + SQLIdentifier(field.name);
 		auto floating = type == "float" || type == "double";
@@ -1207,9 +1248,9 @@ static std::vector<IcebergPartitionSummary> PartitionSummaries(Connection &conne
 			text = "epoch_ns(" + value + ")::VARCHAR";
 		}
 		select += std::string(select.empty() ? "" : ", ") + "bool_or(" + value + " IS NULL), " +
-		          (floating ? "bool_or(isnan(" + value + "))" : std::string("NULL::BOOLEAN")) + ", arg_min(" + text +
-		          ", " + value + ") FILTER (WHERE " + valid + "), arg_max(" + text + ", " + value + ") FILTER (WHERE " +
-		          valid + ")";
+		          (floating ? "coalesce(bool_or(isnan(" + value + ")), false)" : std::string("false")) + ", arg_min(" +
+		          text + ", " + value + ") FILTER (WHERE " + valid + "), arg_max(" + text + ", " + value +
+		          ") FILTER (WHERE " + valid + ")";
 	}
 	// Iceberg compares UUIDs as two signed longs, DuckDB as unsigned bytes: when the lowest or highest values of the
 	// two orders differ, no summary holds for both, and the manifest gets none
@@ -1300,11 +1341,11 @@ static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSumma
 IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                          int64_t snapshot_id, int64_t sequence_number, const std::string &files,
                                          const ColumnDataCollection *collection, const std::string &collection_name,
-                                         bool deletes) {
+                                         bool deletes, std::optional<int64_t> data_sequence_number) {
 	IcebergWrittenManifest result;
 	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
-	auto sql = "COPY (" + ManifestEntriesQuery(table, snapshot_id, files, deletes) + ") TO " + SQLString(result.path) +
-	           " (" + ManifestCopyOptions(table, deletes) + ")";
+	auto sql = "COPY (" + ManifestEntriesQuery(table, snapshot_id, files, deletes, data_sequence_number) + ") TO " +
+	           SQLString(result.path) + " (" + ManifestCopyOptions(table, deletes) + ")";
 	auto statements = connection.ParseSQL(sql);
 	auto statement = statements.Next();
 	if (collection) {
@@ -1323,10 +1364,148 @@ IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connectio
 
 void WriteManifestList(Connection &connection, const IcebergTableWrite &table,
                        const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
-                       const std::string &previous_list) {
-	auto sql = "COPY (" + ManifestListQuery(table, manifests, previous_list) + ") TO " + SQLString(path) + " (" +
-	           ManifestListCopyOptions(table) + ")";
+                       const std::string &previous_list, const std::set<std::string> &replaced,
+                       const std::optional<std::map<std::string, int64_t>> &previous_row_ids) {
+	auto sql = "COPY (" + ManifestListQuery(table, manifests, previous_list, replaced, previous_row_ids) + ") TO " +
+	           SQLString(path) + " (" + ManifestListCopyOptions(table) + ")";
 	FetchAll(connection.Execute(sql));
+}
+
+std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection &connection,
+                                                                     const std::string &previous_list,
+                                                                     const std::set<std::string> &replaced,
+                                                                     int64_t &next_row_id) {
+	if (previous_list.empty()) {
+		return std::nullopt;
+	}
+	auto list = "read_avro(" + SQLString(previous_list) + ")";
+	for (auto &row : FetchAll(connection.Execute("SELECT column_name FROM (DESCRIBE SELECT * FROM " + list + ")"))) {
+		if (GetText(row[0]) == "first_row_id") {
+			return std::nullopt;
+		}
+	}
+	std::map<std::string, int64_t> result;
+	auto sql = "SELECT manifest_path, added_rows_count + existing_rows_count FROM " + list + " WHERE content = 0";
+	for (auto &row : FetchAll(connection.Execute(sql))) {
+		auto path = GetText(row[0]);
+		if (replaced.count(path)) {
+			continue;
+		}
+		result[path] = next_row_id;
+		next_row_id += GetInt(row[1]);
+	}
+	return result;
+}
+
+IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
+                                       const IcebergManifestWithEntries &manifest, const std::string &path,
+                                       const std::set<std::string> &removed, int64_t snapshot_id) {
+	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
+	IcebergWrittenManifest result;
+	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.snapshot_id = snapshot_id;
+	result.partition_spec_id = table.spec.spec_id;
+	result.content = deletes ? 1 : 0;
+	result.partitions = manifest.manifest.partitions;
+	result.rewritten = true;
+	// the live entries keep their snapshot, sequence numbers and row ids, which they may have inherited
+	std::string entries;
+	std::optional<int64_t> min_sequence_number;
+	for (auto &entry : manifest.entries) {
+		if (entry.status == EntryStatus::DELETED) {
+			continue;
+		}
+		auto &file = entry.data_file;
+		auto is_removed = removed.count(file.file_path) > 0;
+		if (is_removed) {
+			result.deleted_files++;
+			result.deleted_rows += file.record_count;
+		} else {
+			result.existing_files++;
+			result.existing_rows += file.record_count;
+			min_sequence_number = std::min(min_sequence_number.value_or(entry.sequence_number), entry.sequence_number);
+		}
+		entries += (entries.empty() ? "" : ", ") + std::string("(") + SQLString(file.file_path) + ", " +
+		           std::to_string(is_removed ? 2 : 0) + ", " +
+		           std::to_string(is_removed ? snapshot_id : entry.snapshot_id) + ", " +
+		           std::to_string(entry.sequence_number) + ", " + std::to_string(entry.file_sequence_number) + ", " +
+		           (file.first_row_id ? std::to_string(*file.first_row_id) : std::string("NULL")) + ")";
+	}
+	result.min_sequence_number = min_sequence_number.value_or(manifest.manifest.min_sequence_number);
+	if (entries.empty()) {
+		throw InternalException("The manifest " + manifest.manifest.manifest_path + " has no live entries to rewrite");
+	}
+	auto field_type = [&](const std::string &name) -> std::optional<LogicalTypeId> {
+		for (auto &field : manifest.data_file_fields) {
+			if (field.first == name) {
+				return field.second;
+			}
+		}
+		return std::nullopt;
+	};
+	static const std::pair<const char *, const char *> FIELDS[] = {{"file_path", "VARCHAR"},
+	                                                               {"file_format", "VARCHAR"},
+	                                                               {"partition", ""},
+	                                                               {"record_count", "BIGINT"},
+	                                                               {"file_size_in_bytes", "BIGINT"},
+	                                                               {"column_sizes", "MAP(INTEGER, BIGINT)"},
+	                                                               {"value_counts", "MAP(INTEGER, BIGINT)"},
+	                                                               {"null_value_counts", "MAP(INTEGER, BIGINT)"},
+	                                                               {"nan_value_counts", "MAP(INTEGER, BIGINT)"},
+	                                                               {"lower_bounds", "MAP(INTEGER, BLOB)"},
+	                                                               {"upper_bounds", "MAP(INTEGER, BLOB)"},
+	                                                               {"split_offsets", "BIGINT[]"},
+	                                                               {"equality_ids", "INTEGER[]"},
+	                                                               {"sort_order_id", "INTEGER"},
+	                                                               {"content", "INTEGER"},
+	                                                               {"referenced_data_file", "VARCHAR"},
+	                                                               {"first_row_id", "BIGINT"},
+	                                                               {"content_offset", "BIGINT"},
+	                                                               {"content_size_in_bytes", "BIGINT"}};
+	std::string data_file;
+	for (auto &field : FIELDS) {
+		std::string name = field.first;
+		if (table.format_version < 3 &&
+		    (name == "first_row_id" || name == "content_offset" || name == "content_size_in_bytes")) {
+			continue;
+		}
+		std::string value;
+		if (name == "partition") {
+			if (table.spec.fields.empty()) {
+				value = "{'__duckdb_empty_struct_marker': NULL::INTEGER}";
+			} else {
+				for (idx_t i = 0; i < table.spec.fields.size(); i++) {
+					auto &partition_field = table.spec.fields[i];
+					value += (value.empty() ? "" : ", ") + SQLString(partition_field.name) +
+					         ": CAST(struct_extract_at(a.data_file.partition, " + std::to_string(i + 1) + ") AS " +
+					         PartitionResultType(partition_field, table.PartitionSchema()) + ")";
+				}
+				value = "{" + value + "}";
+			}
+		} else if (name == "first_row_id") {
+			value = deletes ? "NULL::BIGINT" : "m.first_row_id::BIGINT";
+		} else {
+			auto type = field_type(name);
+			auto source = "a.data_file." + SQLIdentifier(name);
+			if (!type) {
+				value = "NULL::" + std::string(field.second);
+			} else if (*type == LogicalTypeId::LIST && StartsWith(field.second, "MAP")) {
+				value = "CAST(map_from_entries(" + source + ") AS " + field.second + ")";
+			} else {
+				value = "CAST(" + source + " AS " + field.second + ")";
+			}
+		}
+		data_file += (data_file.empty() ? "" : ", ") + SQLString(name) + ": " + value;
+	}
+	auto query = "SELECT m.status::INTEGER AS status, m.snapshot_id::BIGINT AS snapshot_id, m.sequence_number::BIGINT "
+	             "AS sequence_number, m.file_sequence_number::BIGINT AS file_sequence_number, {" +
+	             data_file + "} AS data_file FROM read_avro(" + SQLString(path) + ") a JOIN (VALUES " + entries +
+	             ") m(file_path, status, snapshot_id, sequence_number, file_sequence_number, first_row_id) ON "
+	             "a.data_file.file_path = m.file_path WHERE a.status <> 2";
+	auto sql = "COPY (" + query + ") TO " + SQLString(result.path) + " (" + ManifestCopyOptions(table, deletes) + ")";
+	FetchAll(connection.Execute(sql));
+	result.length = static_cast<int64_t>(FileSize(context, result.path));
+	return result;
 }
 
 std::string TableMetadataJSON(const IcebergTableWrite &table, const std::vector<IcebergNewSnapshot> &snapshots,

@@ -9,6 +9,7 @@
 
 #include "yyjson.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -593,6 +594,17 @@ struct StagedSnapshot {
 	int64_t deleted_positions = 0;
 	int64_t delete_size = 0;
 	int64_t changed_partitions = 0;
+	//! Deletion vectors among the delete files, and the files the snapshot removes
+	int64_t added_dvs = 0;
+	int64_t removed_dvs = 0;
+	int64_t removed_delete_files = 0;
+	int64_t removed_positions = 0;
+	int64_t removed_delete_size = 0;
+	int64_t removed_data_files = 0;
+	int64_t removed_rows = 0;
+	int64_t removed_data_size = 0;
+	//! The manifests of the parent that `manifests` holds rewritten copies of
+	std::set<std::string> replaced_manifests;
 	//! The manifest list, written for the parent the snapshot was last staged on
 	std::string manifest_list;
 };
@@ -666,18 +678,31 @@ private:
 	IcebergRestDatabase &database;
 };
 
-//! The files a snapshot adds
+//! The files a snapshot adds and removes
 struct IcebergFileChanges {
 	//! Written with the default spec
 	std::vector<IcebergDataFileWritten> data_files;
 	//! Positional delete files, by the spec of the data files they delete from
 	std::map<int32_t, std::vector<IcebergDataFileWritten>> delete_files;
+	//! Files of the parent snapshot the snapshot removes, by the manifest that lists them
+	std::map<std::string, std::set<std::string>> removed_files;
+	//! The manifests of the parent snapshot, which `removed_files` refers to
+	std::shared_ptr<std::vector<IcebergManifestWithEntries>> manifests;
+	//! The data sequence number of the data files, when it is not the snapshot's: a rewrite keeps the deletes
+	//! applying that applied to the rows before
+	std::optional<int64_t> data_sequence_number;
 };
 
 //! The names of the row identity of a table among the columns of a DELETE or
 //! UPDATE
 constexpr const char *FILENAME_COLUMN = "__iceberg_filename";
 constexpr const char *POSITION_COLUMN = "__iceberg_position";
+
+struct IcebergFileChanges;
+//! Adds a snapshot with the files to a table, in the transaction
+void StageFileChanges(Context &context, IcebergRestTransaction &transaction, IcebergRestSchema &schema,
+                      const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
+                      const IcebergOptions &options, const IcebergFileChanges &changes);
 
 class IcebergRestTable : public VirtualTableEntry {
 public:
@@ -1635,6 +1660,21 @@ IcebergTableWrite TableWrite(const IcebergTableMetadata &metadata) {
 	result.table_uuid = metadata.table_uuid;
 	result.format_version = metadata.format_version;
 	result.schema = metadata.GetSchema(metadata.current_schema_id);
+	result.partition_schema = result.schema;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			if (result.partition_schema.FindColumn(field.source_id)) {
+				continue;
+			}
+			for (auto schema = metadata.schemas.rbegin(); schema != metadata.schemas.rend(); ++schema) {
+				auto column = schema->second.FindColumn(field.source_id);
+				if (column) {
+					result.partition_schema.columns.push_back(*column);
+					break;
+				}
+			}
+		}
+	}
 	result.spec = metadata.GetPartitionSpec(metadata.default_spec_id);
 	result.last_column_id = metadata.last_column_id;
 	result.properties = metadata.properties;
@@ -1790,11 +1830,19 @@ void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, c
 		auto name = SQLIdentifier(column.name);
 		input.AddWriteColumn(column.name, cast ? "CAST(" + name + " AS " + column.duckdb_type + ")" : name);
 	}
+	auto identity_only = IdentityPartitionsOnly(spec, schema);
 	for (auto &field : spec.fields) {
+		if (identity_only) {
+			if (field.transform != "void") {
+				auto name = PartitionColumnName(field, schema, true);
+				input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(name)));
+			}
+			continue;
+		}
 		input.AddWriteColumn(field.name, PartitionExpression(field, schema));
 		input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(field.name)));
 	}
-	input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, false));
+	input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, identity_only));
 }
 
 //! Declares the write stage of an insert: parquet files with the field ids of
@@ -1846,6 +1894,7 @@ PartitionValues(const IcebergPartitionSpec &spec, const IcebergSchema &schema,
                 const std::map<std::string, std::map<std::string, std::string>> &statistics,
                 const std::map<std::string, std::string> &partition_keys, idx_t row_count) {
 	std::vector<std::optional<std::string>> result;
+	auto identity_only = IdentityPartitionsOnly(spec, schema);
 	for (auto &field : spec.fields) {
 		auto stats = statistics.find(PartitionSourceStatsKey(field, schema));
 		bool all_null = false;
@@ -1853,7 +1902,7 @@ PartitionValues(const IcebergPartitionSpec &spec, const IcebergSchema &schema,
 			auto null_count = stats->second.find("null_count");
 			all_null = null_count != stats->second.end() && null_count->second == std::to_string(row_count);
 		}
-		auto value = partition_keys.find(field.name);
+		auto value = partition_keys.find(PartitionColumnName(field, schema, identity_only));
 		if (field.transform == "void" || all_null || value == partition_keys.end()) {
 			result.emplace_back(std::nullopt);
 		} else {
@@ -1887,11 +1936,13 @@ struct CopiedFile {
 
 //! Runs a COPY ... (RETURN_STATS) of a query over `rows`, named
 //! `__iceberg_rows` with the column names `names`, into `directory`
-std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql, const ColumnDataCollection &rows,
+std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql, const ColumnDataCollection *rows,
                                  const std::vector<std::string> &names, const std::string &directory) {
 	auto statements = connection.ParseSQL(sql);
 	auto statement = statements.Next();
-	statement.AddCollection("__iceberg_rows", rows, names);
+	if (rows) {
+		statement.AddCollection("__iceberg_rows", *rows, names);
+	}
 	std::vector<CopiedFile> result;
 	for (auto &stats : FetchAll(connection.Execute(statement))) {
 		CopiedFile copied;
@@ -1911,6 +1962,56 @@ std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql,
 			}
 		}
 		result.push_back(std::move(copied));
+	}
+	return result;
+}
+
+//! Writes the rows of `from` (or of the collection `__iceberg_rows`) to new data files of a table, with its default
+//! partition spec, sort order and write properties, `target_file_size` bytes each when set
+std::vector<IcebergDataFileWritten> WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata,
+                                                   const std::string &directory, const std::string &from,
+                                                   const ColumnDataCollection *rows,
+                                                   const std::vector<std::string> &names,
+                                                   std::optional<int64_t> target_file_size = std::nullopt) {
+	auto write = TableWrite(metadata);
+	auto select = CastToSchema(write.schema);
+	auto copy_options = ParquetWriteOptions(write.schema, write.properties) + ", RETURN_STATS";
+	std::string target;
+	if (write.spec.fields.empty() && !target_file_size) {
+		target = JoinPath(directory, GenerateUUID() + ".parquet");
+	} else {
+		target = directory;
+		copy_options += ", FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
+		if (target_file_size) {
+			copy_options += ", FILE_SIZE_BYTES " + std::to_string(*target_file_size);
+		}
+	}
+	if (!write.spec.fields.empty()) {
+		auto identity_only = IdentityPartitionsOnly(write.spec, write.schema);
+		std::string partition_by;
+		for (auto &field : write.spec.fields) {
+			if (identity_only && field.transform == "void") {
+				continue;
+			}
+			if (!identity_only) {
+				select += ", " + PartitionExpression(field, write.schema) + " AS " + SQLIdentifier(field.name);
+			}
+			auto name = SQLIdentifier(PartitionColumnName(field, write.schema, identity_only));
+			partition_by += (partition_by.empty() ? "" : ", ") + name;
+		}
+		if (!partition_by.empty()) {
+			copy_options +=
+			    ", PARTITION_BY (" + partition_by + "), WRITE_PARTITION_COLUMNS " + (identity_only ? "true" : "false");
+		}
+	}
+	auto order_by = write.order_by.empty() ? std::string() : " ORDER BY " + write.order_by;
+	auto sql =
+	    "COPY (SELECT " + select + " FROM " + from + order_by + ") TO " + SQLString(target) + " (" + copy_options + ")";
+	std::vector<IcebergDataFileWritten> result;
+	for (auto &copied : CopyRows(connection, sql, rows, names, directory)) {
+		copied.file.partition = PartitionValues(write.spec, write.schema, copied.statistics, copied.partition_keys,
+		                                        static_cast<idx_t>(copied.file.record_count));
+		result.push_back(std::move(copied.file));
 	}
 	return result;
 }
@@ -2040,10 +2141,6 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 			                              "it with ALTER TABLE " +
 			                              name + " SET ('" + mode_property + "' = 'merge-on-read')");
 		}
-		if (metadata.format_version >= 3) {
-			throw NotImplementedException("Deleting rows of the Iceberg v3 table '" + name +
-			                              "' takes deletion vectors, which are not supported yet");
-		}
 		return std::make_unique<IcebergRestRowChange>(*this, input);
 	}
 	if (!input.WritesFiles()) {
@@ -2102,11 +2199,16 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	}
 	auto sequence_number = metadata.last_sequence_number + 1;
 	auto first_row_id = metadata.next_row_id.value_or(0);
+	auto next_row_id = first_row_id;
 	for (auto &manifest : staged.manifests) {
 		manifest.sequence_number = sequence_number;
+		if (manifest.rewritten) {
+			continue;
+		}
 		manifest.min_sequence_number = sequence_number;
 		if (manifest.content == 0 && write.format_version >= 3) {
-			manifest.first_row_id = first_row_id;
+			manifest.first_row_id = next_row_id;
+			next_row_id += manifest.added_rows + manifest.existing_rows;
 		}
 	}
 
@@ -2119,10 +2221,21 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	snapshot.timestamp_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	snapshot.operation = staged.delete_files == 0 ? "append" : staged.data_files == 0 ? "delete" : "overwrite";
+	if (staged.removed_data_files > 0 && staged.data_files > 0 && staged.delete_files == 0) {
+		snapshot.operation = "replace";
+	} else if (staged.delete_files == 0 && staged.removed_data_files == 0) {
+		snapshot.operation = "append";
+	} else {
+		snapshot.operation = staged.data_files == 0 ? "delete" : "overwrite";
+	}
 	snapshot.schema_id = metadata.current_schema_id;
+	std::optional<std::map<std::string, int64_t>> previous_row_ids;
+	if (write.format_version >= 3 && current) {
+		previous_row_ids =
+		    PreviousManifestRowIds(connection, current->manifest_list, staged.replaced_manifests, next_row_id);
+	}
 	snapshot.first_row_id = first_row_id;
-	snapshot.added_rows = staged.added_rows;
+	snapshot.added_rows = next_row_id - first_row_id;
 	snapshot.manifest_list = JoinPath(JoinPath(metadata.location, "metadata"),
 	                                  "snap-" + std::to_string(staged.snapshot_id) + "-1-" + GenerateUUID() + ".avro");
 	auto total = [&](const char *key, int64_t added) {
@@ -2135,22 +2248,48 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	}
 	if (staged.delete_files > 0) {
 		snapshot.summary.emplace_back("added-delete-files", std::to_string(staged.delete_files));
-		snapshot.summary.emplace_back("added-position-delete-files", std::to_string(staged.delete_files));
+		auto position_files = staged.delete_files - staged.added_dvs;
+		snapshot.summary.emplace_back("added-position-delete-files", std::to_string(position_files));
+		snapshot.summary.emplace_back("added-dvs", std::to_string(staged.added_dvs));
 		snapshot.summary.emplace_back("added-position-deletes", std::to_string(staged.deleted_positions));
 		if (staged.data_files == 0) {
 			snapshot.summary.emplace_back("added-files-size", std::to_string(staged.delete_size));
 		}
 	}
+	if (staged.removed_data_files > 0) {
+		snapshot.summary.emplace_back("deleted-data-files", std::to_string(staged.removed_data_files));
+		snapshot.summary.emplace_back("deleted-records", std::to_string(staged.removed_rows));
+	}
+	if (staged.removed_delete_files > 0) {
+		snapshot.summary.emplace_back("removed-delete-files", std::to_string(staged.removed_delete_files));
+		auto position_files = staged.removed_delete_files - staged.removed_dvs;
+		snapshot.summary.emplace_back("removed-position-delete-files", std::to_string(position_files));
+		snapshot.summary.emplace_back("removed-dvs", std::to_string(staged.removed_dvs));
+		snapshot.summary.emplace_back("removed-position-deletes", std::to_string(staged.removed_positions));
+	}
+	if (staged.removed_data_files > 0 || staged.removed_delete_files > 0) {
+		snapshot.summary.emplace_back("removed-files-size",
+		                              std::to_string(staged.removed_data_size + staged.removed_delete_size));
+	}
 	snapshot.summary.emplace_back("changed-partition-count", std::to_string(staged.changed_partitions));
-	snapshot.summary.emplace_back("total-data-files", total("total-data-files", staged.data_files));
-	snapshot.summary.emplace_back("total-records", total("total-records", staged.added_rows));
+	auto total_delta = [&](const char *key, int64_t added, int64_t removed) {
+		return std::to_string(std::max<int64_t>(SummaryValue(current, key) + added - removed, 0));
+	};
+	snapshot.summary.emplace_back("total-data-files",
+	                              total_delta("total-data-files", staged.data_files, staged.removed_data_files));
+	snapshot.summary.emplace_back("total-records",
+	                              total_delta("total-records", staged.added_rows, staged.removed_rows));
 	snapshot.summary.emplace_back("total-files-size",
-	                              total("total-files-size", staged.added_size + staged.delete_size));
-	snapshot.summary.emplace_back("total-delete-files", total("total-delete-files", staged.delete_files));
-	snapshot.summary.emplace_back("total-position-deletes", total("total-position-deletes", staged.deleted_positions));
+	                              total_delta("total-files-size", staged.added_size + staged.delete_size,
+	                                          staged.removed_data_size + staged.removed_delete_size));
+	snapshot.summary.emplace_back("total-delete-files",
+	                              total_delta("total-delete-files", staged.delete_files, staged.removed_delete_files));
+	snapshot.summary.emplace_back(
+	    "total-position-deletes",
+	    total_delta("total-position-deletes", staged.deleted_positions, staged.removed_positions));
 	snapshot.summary.emplace_back("total-equality-deletes", total("total-equality-deletes", 0));
 	WriteManifestList(connection, write, staged.manifests, snapshot.manifest_list,
-	                  current ? current->manifest_list : "");
+	                  current ? current->manifest_list : "", staged.replaced_manifests, previous_row_ids);
 	staged.manifest_list = snapshot.manifest_list;
 
 	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
@@ -2165,8 +2304,14 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 
 void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &transaction,
                                     const IcebergFileChanges &changes) {
+	StageFileChanges(context, transaction, GetRestSchema(), name, loaded, options, changes);
+}
+
+void StageFileChanges(Context &context, IcebergRestTransaction &transaction, IcebergRestSchema &schema,
+                      const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
+                      const IcebergOptions &options, const IcebergFileChanges &changes) {
 	// a statement may change the table more than once, e.g. a MERGE: each snapshot follows the one before
-	auto state = transaction.GetState(TableKey(GetRestSchema().encoded, name), loaded);
+	auto state = transaction.GetState(TableKey(schema.encoded, name), loaded);
 	auto &metadata = state->table.metadata;
 	auto write = TableWrite(metadata);
 	auto &files = changes.data_files;
@@ -2183,16 +2328,60 @@ void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &tr
 		for (auto &file : spec_files.second) {
 			staged.delete_files++;
 			staged.deleted_positions += file.record_count;
-			staged.delete_size += file.file_size;
+			// a deletion vector counts the size of its blob
+			staged.delete_size += file.content_size_in_bytes.value_or(file.file_size);
+			staged.added_dvs += file.file_format == "PUFFIN" ? 1 : 0;
 			partitions.emplace(spec_files.first, file.partition);
 		}
 	}
-	staged.changed_partitions = static_cast<int64_t>(partitions.size());
 	auto connection = context.ConnectInTransaction();
 	auto sequence_number = metadata.last_sequence_number + 1;
+	// the manifests listing removed files are written again, with those files DELETED
+	for (auto &removed : changes.removed_files) {
+		const IcebergManifestWithEntries *source = nullptr;
+		for (auto &manifest : *changes.manifests) {
+			if (manifest.manifest.manifest_path == removed.first) {
+				source = &manifest;
+			}
+		}
+		if (!source) {
+			throw InternalException("Files of the Iceberg table '" + name + "' were removed from an unknown manifest");
+		}
+		auto rewrite = write;
+		rewrite.spec = metadata.GetPartitionSpec(source->manifest.partition_spec_id);
+		for (auto &entry : source->entries) {
+			auto &file = entry.data_file;
+			if (entry.status == EntryStatus::DELETED || !removed.second.count(file.file_path)) {
+				continue;
+			}
+			std::vector<std::optional<std::string>> partition;
+			for (auto &value : file.partition) {
+				partition.push_back(value.second);
+			}
+			partitions.emplace(source->manifest.partition_spec_id, partition);
+			if (file.content == FileContent::DATA) {
+				staged.removed_data_files++;
+				staged.removed_rows += file.record_count;
+				staged.removed_data_size += file.file_size_in_bytes;
+			} else {
+				staged.removed_delete_files++;
+				staged.removed_positions += file.record_count;
+				auto is_dv = Lower(file.file_format) == "puffin";
+				staged.removed_dvs += is_dv ? 1 : 0;
+				staged.removed_delete_size +=
+				    is_dv ? file.content_size_in_bytes.value_or(file.file_size_in_bytes) : file.file_size_in_bytes;
+			}
+		}
+		auto path = options.ResolvePath(state->table.table_location, source->manifest.manifest_path);
+		staged.manifests.push_back(
+		    RewriteManifest(context, connection, rewrite, *source, path, removed.second, staged.snapshot_id));
+		staged.replaced_manifests.insert(source->manifest.manifest_path);
+	}
+	staged.changed_partitions = static_cast<int64_t>(partitions.size());
 	if (!files.empty()) {
-		auto manifest = WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
-		                                  DataFilesRelation(write, files), nullptr, "");
+		auto manifest =
+		    WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
+		                      DataFilesRelation(write, files), nullptr, "", false, changes.data_sequence_number);
 		manifest.added_files = static_cast<int32_t>(files.size());
 		manifest.added_rows = staged.added_rows;
 		staged.manifests.push_back(std::move(manifest));
@@ -2209,7 +2398,7 @@ void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &tr
 		staged.manifests.push_back(std::move(manifest));
 	}
 	auto updates = SnapshotUpdates(connection, name, metadata, staged);
-	transaction.StageUpdates(GetRestSchema(), name, loaded, {updates.first}, updates.second, &staged);
+	transaction.StageUpdates(schema, name, loaded, {updates.first}, updates.second, &staged);
 }
 
 void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction &transaction,
@@ -2225,8 +2414,12 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 	struct DataFileEntry {
 		int32_t spec_id;
 		const IcebergDataFile *file;
+		const IcebergManifest *manifest;
+		const IcebergManifestEntry *entry;
 	};
-	auto manifests = ReadSnapshotManifests(context, loaded->table, *current, options);
+	auto manifests_ptr = std::make_shared<std::vector<IcebergManifestWithEntries>>(
+	    ReadSnapshotManifests(context, loaded->table, *current, options));
+	auto &manifests = *manifests_ptr;
 	std::vector<DataFileEntry> data_files;
 	std::string paths;
 	for (auto &manifest : manifests) {
@@ -2240,7 +2433,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			paths += (paths.empty() ? "" : ", ") + std::string("(") +
 			         SQLString(options.ResolvePath(loaded->table.table_location, entry.data_file.file_path)) + ", " +
 			         SQLString(entry.data_file.file_path) + ", " + std::to_string(data_files.size()) + ")";
-			data_files.push_back({manifest.manifest.partition_spec_id, &entry.data_file});
+			data_files.push_back({manifest.manifest.partition_spec_id, &entry.data_file, &manifest.manifest, &entry});
 		}
 	}
 	if (data_files.empty()) {
@@ -2253,69 +2446,130 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		fs.CreateDirectory(directory);
 	}
 	IcebergFileChanges changes;
-	// a positional delete file for each data file rows are deleted from, in its partition
-	auto deletes_sql = "COPY (SELECT m.file_path AS file_path, r." + std::string(POSITION_COLUMN) +
-	                   " AS pos, m.file_index AS __iceberg_file FROM __iceberg_rows r JOIN "
-	                   "(VALUES " +
-	                   paths + ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN +
-	                   " = m.scan_path ORDER BY file_path, pos) TO " + SQLString(directory) +
-	                   " (FORMAT parquet, FIELD_IDS {file_path: 2147483546, pos: 2147483545}, "
-	                   "PARTITION_BY (__iceberg_file), WRITE_PARTITION_COLUMNS false, "
-	                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, "
-	                   "RETURN_STATS)";
-	int64_t deleted = 0;
-	for (auto &copied : CopyRows(connection, deletes_sql, rows, names, directory)) {
-		auto key = copied.partition_keys.find("__iceberg_file");
-		if (key == copied.partition_keys.end()) {
-			throw InternalException("A delete file of the Iceberg table '" + name + "' has no data file");
+	if (metadata.format_version >= 3) {
+		// one deletion vector for each data file rows are deleted from, with the positions deleted before: it
+		// replaces the deletion vector the file had
+		auto positions_sql =
+		    "SELECT m.file_index, r." + std::string(POSITION_COLUMN) + " FROM __iceberg_rows r JOIN (VALUES " + paths +
+		    ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN + " = m.scan_path ORDER BY 1, 2";
+		auto statements = connection.ParseSQL(positions_sql);
+		auto statement = statements.Next();
+		statement.AddCollection("__iceberg_rows", rows, names);
+		std::map<idx_t, std::vector<int64_t>> new_positions;
+		for (auto &row : FetchAll(connection.Execute(statement))) {
+			new_positions[static_cast<idx_t>(GetInt(row[0]))].push_back(GetInt(row[1]));
 		}
-		auto &data = data_files.at(std::stoull(key->second));
-		auto &spec = metadata.GetPartitionSpec(data.spec_id);
-		auto &file = copied.file;
-		file.referenced_data_file = data.file->file_path;
-		file.column_statistics = "NULL::MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
-		for (auto &field : spec.fields) {
-			std::optional<std::string> value;
-			for (auto &partition : data.file->partition) {
-				if (partition.first == field.name) {
-					value = partition.second;
+		idx_t matched = 0;
+		for (auto &entry : new_positions) {
+			matched += entry.second.size();
+		}
+		if (matched != rows.GetRowCount()) {
+			throw InternalException("The Iceberg table '" + name +
+			                        "' had rows changed in files its snapshot does not list");
+		}
+		changes.manifests = manifests_ptr;
+		for (auto &entry : new_positions) {
+			auto &data = data_files.at(entry.first);
+			auto &positions = entry.second;
+			if (std::adjacent_find(positions.begin(), positions.end()) != positions.end()) {
+				throw NotImplementedException(
+				    "The same row was updated multiple times - this is not (yet) supported in "
+				    "Iceberg. Eliminate duplicate matches prior to running the UPDATE");
+			}
+			std::vector<const IcebergDataFile *> previous;
+			for (auto &applied : PositionalDeletesOf(metadata, manifests, *data.manifest, *data.entry)) {
+				auto &delete_file = applied.entry->data_file;
+				previous.push_back(&delete_file);
+				if (Lower(delete_file.file_format) == "puffin") {
+					changes.removed_files[applied.manifest->manifest_path].insert(delete_file.file_path);
 				}
 			}
-			file.partition.push_back(value);
+			if (!previous.empty()) {
+				auto sql = DeletedPositionsSQL(options, loaded->table.table_location, *data.file, previous);
+				for (auto &row : FetchAll(connection.Execute(sql))) {
+					positions.push_back(GetInt(row[0]));
+				}
+				std::sort(positions.begin(), positions.end());
+				positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+			}
+			// next to the data file, as the original places them
+			auto scan_path = options.ResolvePath(loaded->table.table_location, data.file->file_path);
+			auto file_name = GenerateUUID() + "-deletes.puffin";
+			auto scan_slash = scan_path.rfind('/');
+			auto stored_slash = data.file->file_path.rfind('/');
+			if (scan_slash == std::string::npos || stored_slash == std::string::npos) {
+				throw InvalidConfigurationException("Cannot create valid file path for delete file");
+			}
+			int64_t blob_size = 0;
+			auto puffin = EncodeDeletionVectorPuffin(positions, data.file->file_path, blob_size);
+			{
+				auto handle = fs.OpenFile(scan_path.substr(0, scan_slash + 1) + file_name,
+				                          {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
+				handle.Write(puffin.data(), puffin.size());
+				handle.Close();
+			}
+			IcebergDataFileWritten file;
+			file.path = data.file->file_path.substr(0, stored_slash + 1) + file_name;
+			file.record_count = static_cast<int64_t>(positions.size());
+			file.file_size = static_cast<int64_t>(puffin.size());
+			file.column_statistics = "NULL::MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
+			file.referenced_data_file = data.file->file_path;
+			file.file_format = "PUFFIN";
+			file.content_offset = 4;
+			file.content_size_in_bytes = blob_size;
+			auto &spec = metadata.GetPartitionSpec(data.spec_id);
+			for (auto &field : spec.fields) {
+				std::optional<std::string> value;
+				for (auto &partition : data.file->partition) {
+					if (partition.first == field.name) {
+						value = partition.second;
+					}
+				}
+				file.partition.push_back(value);
+			}
+			changes.delete_files[spec.spec_id].push_back(std::move(file));
 		}
-		deleted += file.record_count;
-		changes.delete_files[spec.spec_id].push_back(std::move(file));
-	}
-	if (deleted != static_cast<int64_t>(rows.GetRowCount())) {
-		throw InternalException("The Iceberg table '" + name +
-		                        "' had rows changed in files its snapshot does not list");
+	} else {
+		// a positional delete file for each data file rows are deleted from, in its partition
+		auto deletes_sql = "COPY (SELECT m.file_path AS file_path, r." + std::string(POSITION_COLUMN) +
+		                   " AS pos, m.file_index AS __iceberg_file FROM __iceberg_rows r JOIN "
+		                   "(VALUES " +
+		                   paths + ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN +
+		                   " = m.scan_path ORDER BY file_path, pos) TO " + SQLString(directory) +
+		                   " (FORMAT parquet, FIELD_IDS {file_path: 2147483546, pos: 2147483545}, "
+		                   "PARTITION_BY (__iceberg_file), WRITE_PARTITION_COLUMNS false, "
+		                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, "
+		                   "RETURN_STATS)";
+		int64_t deleted = 0;
+		for (auto &copied : CopyRows(connection, deletes_sql, &rows, names, directory)) {
+			auto key = copied.partition_keys.find("__iceberg_file");
+			if (key == copied.partition_keys.end()) {
+				throw InternalException("A delete file of the Iceberg table '" + name + "' has no data file");
+			}
+			auto &data = data_files.at(std::stoull(key->second));
+			auto &spec = metadata.GetPartitionSpec(data.spec_id);
+			auto &file = copied.file;
+			file.referenced_data_file = data.file->file_path;
+			file.column_statistics = "NULL::MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
+			for (auto &field : spec.fields) {
+				std::optional<std::string> value;
+				for (auto &partition : data.file->partition) {
+					if (partition.first == field.name) {
+						value = partition.second;
+					}
+				}
+				file.partition.push_back(value);
+			}
+			deleted += file.record_count;
+			changes.delete_files[spec.spec_id].push_back(std::move(file));
+		}
+		if (deleted != static_cast<int64_t>(rows.GetRowCount())) {
+			throw InternalException("The Iceberg table '" + name +
+			                        "' had rows changed in files its snapshot does not list");
+		}
 	}
 	if (update) {
-		auto write = TableWrite(metadata);
-		auto select = CastToSchema(write.schema);
-		auto copy_options = ParquetWriteOptions(write.schema, write.properties) + ", RETURN_STATS";
-		std::string target;
-		if (write.spec.fields.empty()) {
-			target = JoinPath(directory, GenerateUUID() + ".parquet");
-		} else {
-			std::string partition_by;
-			for (auto &field : write.spec.fields) {
-				select += ", " + PartitionExpression(field, write.schema) + " AS " + SQLIdentifier(field.name);
-				partition_by += (partition_by.empty() ? "" : ", ") + SQLIdentifier(field.name);
-			}
-			target = directory;
-			copy_options += ", PARTITION_BY (" + partition_by +
-			                "), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN "
-			                "'{uuidv7}', OVERWRITE_OR_IGNORE true";
-		}
-		auto order_by = write.order_by.empty() ? std::string() : " ORDER BY " + write.order_by;
-		auto sql = "COPY (SELECT " + select + " FROM __iceberg_rows" + order_by + ") TO " + SQLString(target) + " (" +
-		           copy_options + ")";
-		for (auto &copied : CopyRows(connection, sql, rows, names, directory)) {
-			copied.file.partition = PartitionValues(write.spec, write.schema, copied.statistics, copied.partition_keys,
-			                                        static_cast<idx_t>(copied.file.record_count));
-			changes.data_files.push_back(std::move(copied.file));
-		}
+		changes.data_files = WriteDataFiles(connection, metadata, directory, "__iceberg_rows", &rows, names);
 	}
 	StageChanges(context, transaction, changes);
 }
@@ -3758,6 +4012,397 @@ void RollbackToSnapshotExec(TableFunction::ExecInput &input) {
 	}
 }
 
+//===--------------------------------------------------------------------===//
+// iceberg_rewrite_data_files: compacts small and large data files into files of the target size, in a `replace`
+// snapshot. The candidates are picked as Spark's SizeBasedFileRewriter picks them.
+//===--------------------------------------------------------------------===//
+constexpr int64_t MIN_TARGET_FILE_SIZE_BYTES = 100;
+constexpr int64_t DEFAULT_TARGET_FILE_SIZE_BYTES = 512LL * 1024 * 1024;
+
+//! A byte count, or a formatted size such as `16MB` or `1 GiB`
+int64_t ParseByteSize(const std::string &text, const std::string &what) {
+	auto error = [&](const std::string &reason) {
+		return InvalidInputException("iceberg_rewrite_data_files: invalid '" + what + "': " + reason);
+	};
+	idx_t pos = 0;
+	while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) {
+		pos++;
+	}
+	auto start = pos;
+	while (pos < text.size() && (std::isdigit(static_cast<unsigned char>(text[pos])) || text[pos] == '.')) {
+		pos++;
+	}
+	if (pos == start) {
+		throw error("Unable to parse '" + text + "' as a number of bytes");
+	}
+	double number;
+	try {
+		number = std::stod(text.substr(start, pos - start));
+	} catch (std::exception &) {
+		throw error("Unable to parse '" + text + "' as a number of bytes");
+	}
+	auto unit = Lower(text.substr(pos));
+	unit.erase(
+	    std::remove_if(unit.begin(), unit.end(), [](char c) { return std::isspace(static_cast<unsigned char>(c)); }),
+	    unit.end());
+	static const std::pair<const char *, double> UNITS[] = {
+	    {"", 1},     {"b", 1},     {"byte", 1},     {"bytes", 1},       {"kb", 1e3},           {"mb", 1e6},
+	    {"gb", 1e9}, {"tb", 1e12}, {"kib", 1024.0}, {"mib", 1048576.0}, {"gib", 1073741824.0}, {"tib", 1099511627776.0},
+	    {"k", 1e3},  {"m", 1e6},   {"g", 1e9},      {"t", 1e12}};
+	for (auto &candidate : UNITS) {
+		if (unit == candidate.first) {
+			auto bytes = number * candidate.second;
+			if (bytes > static_cast<double>(std::numeric_limits<int64_t>::max())) {
+				throw InvalidInputException("iceberg_rewrite_data_files: '" + what + "' is too large");
+			}
+			return static_cast<int64_t>(bytes);
+		}
+	}
+	throw error("Unknown unit for '" + text + "'");
+}
+
+int64_t ByteSizeArgument(const Value &value, const std::string &what) {
+	if (value.IsNull()) {
+		throw InvalidInputException("iceberg_rewrite_data_files: '" + what + "' cannot be NULL");
+	}
+	int64_t bytes;
+	if (value.GetLogicalType().GetTypeId() == LogicalTypeId::VARCHAR) {
+		bytes = ParseByteSize(value.ToText(), what);
+	} else {
+		bytes = GetInt(value);
+	}
+	if (bytes < MIN_TARGET_FILE_SIZE_BYTES) {
+		throw InvalidInputException("iceberg_rewrite_data_files: '" + what +
+		                            "' must be >= " + std::to_string(MIN_TARGET_FILE_SIZE_BYTES) + " bytes, got " +
+		                            std::to_string(bytes));
+	}
+	return bytes;
+}
+
+struct RewriteDataFiles {
+	std::string name;
+	std::optional<int64_t> target_file_size_bytes;
+	std::optional<int64_t> min_file_size_bytes;
+	std::optional<int64_t> max_file_size_bytes;
+	int64_t min_input_files = 5;
+	std::optional<int64_t> max_files_to_rewrite;
+	bool rewrite_all = false;
+	std::optional<int32_t> output_spec_id;
+};
+
+struct RewriteDataFilesState {
+	bool done = false;
+	int64_t rewritten_data_files = 0;
+	int64_t added_data_files = 0;
+	int64_t rewritten_bytes = 0;
+};
+
+void RewriteDataFilesBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	RewriteDataFiles rewrite;
+	rewrite.name = ArgumentText(input, 0);
+	auto parts = ParseQualifiedName(rewrite.name);
+	if (parts.size() != 3) {
+		throw InvalidInputException(
+		    "iceberg_rewrite_data_files: table identifier must be 'catalog.schema.table', got '" + rewrite.name + "'");
+	}
+	for (auto &part : parts) {
+		if (part.empty()) {
+			throw InvalidInputException("iceberg_rewrite_data_files: table identifier '" + rewrite.name +
+			                            "' has an empty component");
+		}
+	}
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		auto option = Lower(input.GetArgName(i));
+		if (option.empty()) {
+			continue;
+		}
+		auto value = input.GetConstantArgument(i);
+		if (option == "target_file_size_bytes" || option == "min_file_size_bytes" || option == "max_file_size_bytes") {
+			auto bytes = ByteSizeArgument(value, option);
+			(option == "target_file_size_bytes" ? rewrite.target_file_size_bytes
+			 : option == "min_file_size_bytes"  ? rewrite.min_file_size_bytes
+			                                    : rewrite.max_file_size_bytes) = bytes;
+		} else if (option == "min_input_files") {
+			auto count = GetInt(value, 0);
+			if (count < 1) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'min_input_files' must be >= 1, got " +
+				                            std::to_string(count));
+			}
+			rewrite.min_input_files = count;
+		} else if (option == "max_files_to_rewrite") {
+			if (value.IsNull()) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'max_files_to_rewrite' cannot be NULL");
+			}
+			auto count = GetInt(value);
+			if (count < 1) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'max_files_to_rewrite' must be >= 1, got " +
+				                            std::to_string(count));
+			}
+			rewrite.max_files_to_rewrite = count;
+		} else if (option == "rewrite_all") {
+			rewrite.rewrite_all = !value.IsNull() && value.Get<bool>();
+		} else if (option == "output_spec_id") {
+			if (value.IsNull()) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'output_spec_id' cannot be NULL");
+			}
+			rewrite.output_spec_id = static_cast<int32_t>(GetInt(value));
+		}
+	}
+	if (rewrite.min_file_size_bytes && rewrite.max_file_size_bytes &&
+	    *rewrite.min_file_size_bytes > *rewrite.max_file_size_bytes) {
+		throw InvalidInputException(
+		    "iceberg_rewrite_data_files: 'min_file_size_bytes' (" + std::to_string(*rewrite.min_file_size_bytes) +
+		    ") must be <= 'max_file_size_bytes' (" + std::to_string(*rewrite.max_file_size_bytes) + ")");
+	}
+	auto catalog = ParseQualifiedName(rewrite.name)[0];
+	auto databases =
+	    QueryInTransaction(context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
+	                                    SQLString(catalog) + ")");
+	if (databases.empty() || GetInt(databases[0][0], 0) == 0) {
+		throw CatalogError("Catalog \"" + catalog + "\" does not exist!");
+	}
+	auto object = RequireCatalogTable(context, rewrite.name, "iceberg_rewrite_data_files");
+	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
+	input.AddResultColumn("rewritten_data_files", factory.ParseType("BIGINT"));
+	input.AddResultColumn("added_data_files", factory.ParseType("BIGINT"));
+	input.AddResultColumn("rewritten_bytes", factory.ParseType("BIGINT"));
+	input.SetBindData<RewriteDataFiles>(std::move(rewrite));
+}
+
+int64_t TargetFileSizeProperty(const IcebergTableMetadata &metadata) {
+	for (auto property : {"write.parquet.target-file-size-bytes", "write.target-file-size-bytes"}) {
+		auto entry = metadata.properties.find(property);
+		if (entry != metadata.properties.end()) {
+			auto bytes = ParseByteSize(entry->second, property);
+			if (bytes < MIN_TARGET_FILE_SIZE_BYTES) {
+				throw InvalidInputException("iceberg_rewrite_data_files: '" + std::string(property) +
+				                            "' must be >= " + std::to_string(MIN_TARGET_FILE_SIZE_BYTES) +
+				                            " bytes, got " + std::to_string(bytes));
+			}
+			return bytes;
+		}
+	}
+	return DEFAULT_TARGET_FILE_SIZE_BYTES;
+}
+
+//! The files of a group the rewrite may pick, and how many files and bytes of it are eligible
+struct RewriteBucket {
+	int64_t eligible_count = 0;
+	int64_t eligible_bytes = 0;
+	std::vector<std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *>> retained;
+};
+
+void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
+	auto &context = input.GetContext();
+	auto &rewrite = input.GetBindData<RewriteDataFiles>();
+	RewriteDataFilesState result;
+	auto object = FindCatalogObject(context, rewrite.name, true);
+	if (!object || !object->loaded) {
+		throw CatalogError("Table with name " + rewrite.name + " does not exist!");
+	}
+	auto key = TableKey(object->schema->encoded, object->name);
+	auto state = object->transaction->GetState(key, object->loaded);
+	auto &metadata = state->table.metadata;
+	if (metadata.format_version < 2) {
+		throw NotImplementedException("iceberg_rewrite_data_files on Iceberg V" +
+		                              std::to_string(metadata.format_version) + " tables");
+	}
+	auto target = rewrite.target_file_size_bytes ? *rewrite.target_file_size_bytes : TargetFileSizeProperty(metadata);
+	// Spark's SizeBasedFileRewriter: files under 75% or over 180% of the target are rewritten
+	auto min_size = rewrite.min_file_size_bytes.value_or(target * 3 / 4);
+	auto max_size = rewrite.max_file_size_bytes.value_or(target * 9 / 5);
+	if (min_size > max_size) {
+		throw InvalidInputException("iceberg_rewrite_data_files: resolved 'min_file_size_bytes' (" +
+		                            std::to_string(min_size) + ") must be <= 'max_file_size_bytes' (" +
+		                            std::to_string(max_size) + ")");
+	}
+	if (metadata.format_version >= 3) {
+		throw NotImplementedException("iceberg_rewrite_data_files does not yet support V3 tables");
+	}
+	auto output_spec_id = rewrite.output_spec_id.value_or(metadata.default_spec_id);
+	if (!metadata.partition_specs.count(output_spec_id)) {
+		throw InvalidInputException("iceberg_rewrite_data_files: 'output_spec_id' " + std::to_string(output_spec_id) +
+		                            " does not exist in the table partition specs");
+	}
+	if (output_spec_id != metadata.default_spec_id) {
+		throw InvalidInputException("iceberg_rewrite_data_files: 'output_spec_id' " + std::to_string(output_spec_id) +
+		                            " is not the table's current default partition spec " +
+		                            std::to_string(metadata.default_spec_id) +
+		                            "; rewriting data files into a historical partition spec is not supported");
+	}
+	const IcebergSnapshot *current =
+	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	if (!current) {
+		input.SetGlobalState<RewriteDataFilesState>(result);
+		return;
+	}
+	if (!current->sequence_number) {
+		throw InvalidConfigurationException("snapshot.sequence_number is not set");
+	}
+	IcebergOptions options;
+	auto manifests = std::make_shared<std::vector<IcebergManifestWithEntries>>(
+	    ReadSnapshotManifests(context, state->table, *current, options));
+
+	auto consider = [&](RewriteBucket &bucket, const IcebergManifestWithEntries &manifest,
+	                    const IcebergManifestEntry &entry) {
+		auto size = entry.data_file.file_size_in_bytes;
+		if (!rewrite.rewrite_all && size >= min_size && size <= max_size) {
+			return;
+		}
+		bucket.eligible_count++;
+		bucket.eligible_bytes += size;
+		if (rewrite.max_files_to_rewrite &&
+		    static_cast<int64_t>(bucket.retained.size()) >= *rewrite.max_files_to_rewrite) {
+			return;
+		}
+		bucket.retained.emplace_back(&manifest, &entry);
+	};
+	auto qualifies = [&](const RewriteBucket &bucket) {
+		if (rewrite.rewrite_all || bucket.eligible_count >= rewrite.min_input_files) {
+			return true;
+		}
+		return bucket.eligible_count >= 2 && bucket.eligible_bytes >= target;
+	};
+	auto live_data = [](const IcebergManifestEntry &entry) {
+		return entry.status != EntryStatus::DELETED && entry.data_file.content == FileContent::DATA;
+	};
+	std::vector<RewriteBucket *> order;
+	RewriteBucket unpartitioned_bucket;
+	std::map<std::string, RewriteBucket> per_partition;
+	RewriteBucket other_specs;
+	if (metadata.GetPartitionSpec(metadata.default_spec_id).IsUnpartitioned()) {
+		auto complete = [&]() {
+			return rewrite.max_files_to_rewrite &&
+			       static_cast<int64_t>(unpartitioned_bucket.retained.size()) >= *rewrite.max_files_to_rewrite &&
+			       qualifies(unpartitioned_bucket);
+		};
+		for (auto &manifest : *manifests) {
+			if (manifest.manifest.content != ManifestContent::DATA || complete()) {
+				continue;
+			}
+			for (auto &entry : manifest.entries) {
+				if (!live_data(entry)) {
+					continue;
+				}
+				consider(unpartitioned_bucket, manifest, entry);
+				if (complete()) {
+					break;
+				}
+			}
+		}
+		order.push_back(&unpartitioned_bucket);
+	} else {
+		for (auto &manifest : *manifests) {
+			if (manifest.manifest.content != ManifestContent::DATA) {
+				continue;
+			}
+			auto &spec = metadata.GetPartitionSpec(manifest.manifest.partition_spec_id);
+			for (auto &entry : manifest.entries) {
+				if (!live_data(entry)) {
+					continue;
+				}
+				if (manifest.manifest.partition_spec_id != output_spec_id) {
+					consider(other_specs, manifest, entry);
+					continue;
+				}
+				// the partition values by field id, length-prefixed
+				std::vector<std::pair<int32_t, std::optional<std::string>>> values;
+				for (auto &value : entry.data_file.partition) {
+					int32_t field_id = 0;
+					for (auto &field : spec.fields) {
+						if (field.name == value.first) {
+							field_id = field.field_id;
+						}
+					}
+					values.emplace_back(field_id, value.second);
+				}
+				std::sort(values.begin(), values.end());
+				std::string bucket_key;
+				for (auto &value : values) {
+					bucket_key += std::to_string(value.first) + ":" +
+					              (value.second ? std::to_string(value.second->size()) + ":" + *value.second
+					                            : std::string("NULL")) +
+					              ";";
+				}
+				consider(per_partition[bucket_key], manifest, entry);
+			}
+		}
+		for (auto &bucket : per_partition) {
+			order.push_back(&bucket.second);
+		}
+		order.push_back(&other_specs);
+	}
+	std::vector<std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *>> selected;
+	auto remaining = rewrite.max_files_to_rewrite.value_or(std::numeric_limits<int64_t>::max());
+	for (auto bucket : order) {
+		if (remaining == 0) {
+			break;
+		}
+		if (!qualifies(*bucket)) {
+			continue;
+		}
+		for (auto &candidate : bucket->retained) {
+			if (remaining == 0) {
+				break;
+			}
+			selected.push_back(candidate);
+			remaining--;
+		}
+	}
+	if (selected.empty()) {
+		input.SetGlobalState<RewriteDataFilesState>(result);
+		return;
+	}
+	// the selected files are read through the table, which applies their deletes
+	IcebergFileChanges changes;
+	changes.manifests = manifests;
+	std::string paths;
+	for (auto &candidate : selected) {
+		auto &file = candidate.second->data_file;
+		paths +=
+		    (paths.empty() ? "" : ", ") + SQLString(options.ResolvePath(state->table.table_location, file.file_path));
+		changes.removed_files[candidate.first->manifest.manifest_path].insert(file.file_path);
+		result.rewritten_bytes += file.file_size_in_bytes;
+	}
+	result.rewritten_data_files = static_cast<int64_t>(selected.size());
+	auto connection = context.ConnectInTransaction();
+	auto directory = DataDirectory(metadata);
+	auto fs = context.GetFileSystem();
+	if (!fs.Exists(directory)) {
+		fs.CreateDirectory(directory);
+	}
+	auto table_name = SQLIdentifier(object->database->database_name) + "." +
+	                  SQLIdentifier(std::string(object->schema->GetName())) + "." + SQLIdentifier(object->name);
+	auto from = "(SELECT * FROM " + table_name + " WHERE filename IN (" + paths + "))";
+	changes.data_files = WriteDataFiles(connection, metadata, directory, from, nullptr, {}, target);
+	// the rewritten rows keep the data sequence number of the snapshot, so equality deletes still apply to them
+	changes.data_sequence_number = *current->sequence_number;
+	result.added_data_files = static_cast<int64_t>(changes.data_files.size());
+	StageFileChanges(context, *object->transaction, *object->schema, object->name, object->loaded, options, changes);
+	input.SetGlobalState<RewriteDataFilesState>(result);
+}
+
+void RewriteDataFilesExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<RewriteDataFilesState>();
+	auto chunk = input.GetOutputChunk();
+	if (state.done) {
+		for (idx_t i = 0; i < 3; i++) {
+			chunk.GetVector(i).SetSize(0);
+		}
+		return;
+	}
+	state.done = true;
+	auto &factory = input.GetContext().GetFactory();
+	int64_t values[] = {state.rewritten_data_files, state.added_data_files, state.rewritten_bytes};
+	for (idx_t i = 0; i < 3; i++) {
+		auto output = chunk.GetVector(i);
+		output.SetSize(1);
+		output.SetValue(0, Value::Create(factory, values[i]));
+	}
+}
+
 //! The properties of a schema, with the changes of the transaction
 std::map<std::string, std::string> SchemaProperties(Context &context, const CatalogObject &object) {
 	auto &database = *object.database;
@@ -3859,6 +4504,24 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 	rollback.SetInitGlobalCallback(RollbackToSnapshotInit);
 	rollback.SetExecCallback(RollbackToSnapshotExec);
 	extension.Register(rollback);
+
+	auto rewrite = TableFunction::Create(factory);
+	rewrite.SetName("iceberg_rewrite_data_files");
+	rewrite.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		auto any = factory.CreateType(LogicalTypeId::ANY);
+		signature.AddTypedKwarg("options", "target_file_size_bytes", any);
+		signature.AddTypedKwarg("options", "min_file_size_bytes", any);
+		signature.AddTypedKwarg("options", "max_file_size_bytes", any);
+		signature.AddTypedKwarg("options", "min_input_files", factory.ParseType("BIGINT"));
+		signature.AddTypedKwarg("options", "max_files_to_rewrite", factory.ParseType("BIGINT"));
+		signature.AddTypedKwarg("options", "rewrite_all", factory.ParseType("BOOLEAN"));
+		signature.AddTypedKwarg("options", "output_spec_id", factory.ParseType("INTEGER"));
+	});
+	rewrite.SetBindCallback(RewriteDataFilesBind);
+	rewrite.SetInitGlobalCallback(RewriteDataFilesInit);
+	rewrite.SetExecCallback(RewriteDataFilesExec);
+	extension.Register(rewrite);
 }
 
 } // namespace

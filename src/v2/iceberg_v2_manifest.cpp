@@ -131,6 +131,7 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		manifest.added_files_count = count("added_files_count", "added_data_files_count");
 		manifest.existing_files_count = count("existing_files_count", "existing_data_files_count");
 		manifest.deleted_files_count = count("deleted_files_count", "deleted_data_files_count");
+		manifest.first_row_id = RowInt(rows, r, "first_row_id");
 		auto partitions_column = rows.Find("partitions");
 		if (partitions_column) {
 			auto &partitions = rows.rows[r][*partitions_column];
@@ -189,7 +190,8 @@ void ForEachMetric(const std::optional<Value> &metric, CALLBACK &&callback) {
 }
 
 std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
-                                               const IcebergManifest &manifest, const IcebergOptions &options) {
+                                               const IcebergManifest &manifest, const IcebergOptions &options,
+                                               std::vector<std::pair<std::string, LogicalTypeId>> *fields = nullptr) {
 	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, manifest.manifest_path));
 	auto data_file_column = rows.Find("data_file");
 	if (!data_file_column) {
@@ -197,10 +199,18 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 	}
 	auto format_version = table.metadata.format_version;
 	std::vector<IcebergManifestEntry> result;
+	auto next_row_id = manifest.content == ManifestContent::DATA ? manifest.first_row_id : std::nullopt;
 	for (idx_t r = 0; r < rows.rows.size(); r++) {
+		if (fields && r == 0) {
+			auto type = rows.rows[r][*data_file_column].GetLogicalType();
+			for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+				fields->emplace_back(type.GetStructChildName(i), type.GetStructChildType(i).GetTypeId());
+			}
+		}
 		IcebergManifestEntry entry;
 		auto status = RowInt(rows, r, "status").value_or(1);
 		entry.status = status == 0 ? EntryStatus::EXISTING : status == 2 ? EntryStatus::DELETED : EntryStatus::ADDED;
+		entry.snapshot_id = RowInt(rows, r, "snapshot_id").value_or(manifest.added_snapshot_id);
 		if (format_version >= 2) {
 			// Null sequence numbers are inherited from the manifest
 			entry.sequence_number = RowInt(rows, r, "sequence_number").value_or(manifest.sequence_number);
@@ -234,6 +244,12 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 		}
 		file.content_offset = OptInt(StructGet(data_file, "content_offset"));
 		file.content_size_in_bytes = OptInt(StructGet(data_file, "content_size_in_bytes"));
+		file.first_row_id = OptInt(StructGet(data_file, "first_row_id"));
+		// tombstones never received row ids; the other files inherit theirs in manifest order
+		if (!file.first_row_id && next_row_id && entry.status != EntryStatus::DELETED) {
+			file.first_row_id = *next_row_id;
+			next_row_id = *next_row_id + file.record_count;
+		}
 		for (auto metric :
 		     {std::make_pair("column_sizes", &file.column_sizes), std::make_pair("value_counts", &file.value_counts),
 		      std::make_pair("null_value_counts", &file.null_value_counts),
@@ -268,7 +284,7 @@ std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, 
 	std::vector<IcebergManifestWithEntries> result;
 	for (auto &manifest : ReadManifestList(context, table, snapshot, options)) {
 		IcebergManifestWithEntries entry;
-		entry.entries = ReadManifest(context, table, manifest, options);
+		entry.entries = ReadManifest(context, table, manifest, options, &entry.data_file_fields);
 		entry.manifest = std::move(manifest);
 		result.push_back(std::move(entry));
 	}

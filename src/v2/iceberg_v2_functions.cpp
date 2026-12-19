@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <type_traits>
 
 namespace iceberg_v2 {
 
@@ -502,6 +504,215 @@ void UnreachableBind(TableFunction::BindInput &) {
 void UnreachableExec(TableFunction::ExecInput &) {
 }
 
+std::string BytesLiteral(const std::string &bytes) {
+	static constexpr const char *DIGITS = "0123456789ABCDEF";
+	std::string result = "'";
+	for (auto c : bytes) {
+		auto byte = static_cast<uint8_t>(c);
+		result += "\\x";
+		result += DIGITS[byte >> 4];
+		result += DIGITS[byte & 15];
+	}
+	return result + "'::BLOB";
+}
+
+template <class T>
+std::string FieldIdMapLiteral(const std::map<int32_t, T> &metrics, const std::string &type) {
+	std::string entries;
+	for (auto &entry : metrics) {
+		std::string value;
+		if constexpr (std::is_same<T, std::string>::value) {
+			value = BytesLiteral(entry.second);
+		} else {
+			value = std::to_string(entry.second);
+		}
+		entries += (entries.empty() ? "" : ", ") + std::to_string(entry.first) + ": " + value;
+	}
+	return "CAST(MAP {" + entries + "} AS " + type + ")";
+}
+
+//! The primitive fields of a schema with their dotted names, the fields of structs included
+void MetricsFields(const IcebergColumn &column, const std::string &prefix,
+                   std::vector<std::pair<std::string, const IcebergColumn *>> &result) {
+	auto name = prefix.empty() ? column.name : prefix + "." + column.name;
+	if (column.type == "struct") {
+		for (auto &child : column.children) {
+			MetricsFields(child, name, result);
+		}
+		return;
+	}
+	if (column.type == "list" || column.type == "map" || column.type == "variant" || !column.children.empty()) {
+		return;
+	}
+	result.emplace_back(name, &column);
+}
+
+//! iceberg_files: the live files of a snapshot with their metrics, as the manifests record them
+void FilesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto scan = table.GetSnapshot(options);
+	auto &metadata = table.metadata;
+	auto &schema = metadata.GetSchema(scan.schema_id);
+	// the partition fields of every spec, by field id; a name two specs use for other fields gets the field id
+	std::map<int32_t, std::pair<std::string, std::string>> partition_fields;
+	std::set<std::string> partition_names;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			if (partition_fields.count(field.field_id)) {
+				continue;
+			}
+			auto name = field.name;
+			if (!partition_names.insert(Lower(name)).second) {
+				name += "_" + std::to_string(field.field_id);
+				partition_names.insert(Lower(name));
+			}
+			std::string type;
+			try {
+				type = PartitionResultType(field, schema);
+			} catch (std::exception &) {
+				type = "VARCHAR";
+			}
+			partition_fields.emplace(field.field_id, std::make_pair(name, type));
+		}
+	}
+	std::vector<std::pair<std::string, const IcebergColumn *>> metrics_fields;
+	for (auto &column : schema.columns) {
+		MetricsFields(column, "", metrics_fields);
+	}
+	std::string partition_type;
+	for (auto &field : partition_fields) {
+		partition_type +=
+		    (partition_type.empty() ? "" : ", ") + SQLIdentifier(field.second.first) + " " + field.second.second;
+	}
+	std::string metrics_type;
+	for (auto &field : metrics_fields) {
+		metrics_type += (metrics_type.empty() ? "" : ", ") + SQLIdentifier(field.first) +
+		                " STRUCT(column_size BIGINT, value_count BIGINT, null_value_count BIGINT, nan_value_count "
+		                "BIGINT, lower_bound " +
+		                field.second->duckdb_type + ", upper_bound " + field.second->duckdb_type + ")";
+	}
+	std::vector<std::pair<std::string, std::string>> columns {
+	    {"content", "INTEGER"}, {"file_path", "VARCHAR"}, {"file_format", "VARCHAR"}, {"spec_id", "INTEGER"}};
+	if (!partition_fields.empty()) {
+		columns.emplace_back("partition", "STRUCT(" + partition_type + ")");
+	}
+	std::vector<std::pair<std::string, std::string>> rest {{"record_count", "BIGINT"},
+	                                                       {"file_size_in_bytes", "BIGINT"},
+	                                                       {"column_sizes", "MAP(INTEGER, BIGINT)"},
+	                                                       {"value_counts", "MAP(INTEGER, BIGINT)"},
+	                                                       {"null_value_counts", "MAP(INTEGER, BIGINT)"},
+	                                                       {"nan_value_counts", "MAP(INTEGER, BIGINT)"},
+	                                                       {"lower_bounds", "MAP(INTEGER, BLOB)"},
+	                                                       {"upper_bounds", "MAP(INTEGER, BLOB)"},
+	                                                       {"key_metadata", "BLOB"},
+	                                                       {"split_offsets", "BIGINT[]"},
+	                                                       {"equality_ids", "INTEGER[]"},
+	                                                       {"sort_order_id", "INTEGER"},
+	                                                       {"first_row_id", "BIGINT"},
+	                                                       {"referenced_data_file", "VARCHAR"},
+	                                                       {"content_offset", "BIGINT"},
+	                                                       {"content_size_in_bytes", "BIGINT"}};
+	columns.insert(columns.end(), rest.begin(), rest.end());
+	// an empty struct has no type name to cast to
+	columns.emplace_back("readable_metrics",
+	                     metrics_fields.empty() ? "STRUCT(\"_\" INTEGER)" : "STRUCT(" + metrics_type + ")");
+	std::vector<std::vector<std::string>> rows;
+	if (scan.snapshot) {
+		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
+			auto &spec = metadata.GetPartitionSpec(manifest.manifest.partition_spec_id);
+			for (auto &entry : manifest.entries) {
+				if (entry.status == EntryStatus::DELETED) {
+					continue;
+				}
+				auto &file = entry.data_file;
+				std::vector<std::string> row {std::to_string(static_cast<int>(file.content)), SQLString(file.file_path),
+				                              SQLString(file.file_format),
+				                              std::to_string(manifest.manifest.partition_spec_id)};
+				if (!partition_fields.empty()) {
+					std::string values;
+					for (auto &field : partition_fields) {
+						std::string value = "NULL";
+						for (auto &spec_field : spec.fields) {
+							if (spec_field.field_id != field.first) {
+								continue;
+							}
+							for (auto &partition : file.partition) {
+								if (partition.first == spec_field.name && partition.second) {
+									value = SQLString(*partition.second);
+								}
+							}
+						}
+						values += (values.empty() ? "" : ", ") + SQLString(field.second.first) + ": CAST(" + value +
+						          " AS " + field.second.second + ")";
+					}
+					row.push_back("{" + values + "}");
+				}
+				row.push_back(Literal(file.record_count));
+				row.push_back(Literal(file.file_size_in_bytes));
+				row.push_back(FieldIdMapLiteral(file.column_sizes, "MAP(INTEGER, BIGINT)"));
+				row.push_back(FieldIdMapLiteral(file.value_counts, "MAP(INTEGER, BIGINT)"));
+				row.push_back(FieldIdMapLiteral(file.null_value_counts, "MAP(INTEGER, BIGINT)"));
+				row.push_back(FieldIdMapLiteral(file.nan_value_counts, "MAP(INTEGER, BIGINT)"));
+				row.push_back(FieldIdMapLiteral(file.lower_bounds, "MAP(INTEGER, BLOB)"));
+				row.push_back(FieldIdMapLiteral(file.upper_bounds, "MAP(INTEGER, BLOB)"));
+				row.push_back("NULL");
+				row.push_back("NULL");
+				std::string equality;
+				for (auto id : file.equality_ids) {
+					equality += (equality.empty() ? "" : ", ") + std::to_string(id);
+				}
+				row.push_back(file.equality_ids.empty() ? "NULL" : "[" + equality + "]");
+				row.push_back("NULL");
+				row.push_back(Literal(file.first_row_id));
+				row.push_back(file.referenced_data_file ? SQLString(*file.referenced_data_file) : "NULL");
+				row.push_back(Literal(file.content_offset));
+				row.push_back(Literal(file.content_size_in_bytes));
+				std::string metrics;
+				for (auto &field : metrics_fields) {
+					auto id = field.second->id;
+					auto metric = [&](const std::map<int32_t, int64_t> &values) {
+						auto found = values.find(id);
+						return found == values.end() ? std::string("NULL") : std::to_string(found->second);
+					};
+					auto bound = [&](const std::map<int32_t, std::string> &values) {
+						auto found = values.find(id);
+						if (found == values.end()) {
+							return std::string("NULL");
+						}
+						auto text = DecodeIcebergBound(factory, *field.second, found->second);
+						return text ? "TRY_CAST(" + SQLString(*text) + " AS " + field.second->duckdb_type + ")"
+						            : std::string("NULL");
+					};
+					metrics += (metrics.empty() ? "" : ", ") + SQLString(field.first) +
+					           ": {'column_size': " + metric(file.column_sizes) +
+					           ", 'value_count': " + metric(file.value_counts) +
+					           ", 'null_value_count': " + metric(file.null_value_counts) +
+					           ", 'nan_value_count': " + metric(file.nan_value_counts) +
+					           ", 'lower_bound': " + bound(file.lower_bounds) +
+					           ", 'upper_bound': " + bound(file.upper_bounds) + "}";
+				}
+				row.push_back(metrics_fields.empty() ? "NULL" : "{" + metrics + "}");
+				rows.push_back(std::move(row));
+			}
+		}
+	}
+	auto query = ValuesQuery(columns, rows);
+	if (metrics_fields.empty()) {
+		// replace the placeholder by an empty struct
+		std::string select;
+		for (auto &column : columns) {
+			if (column.first != "readable_metrics") {
+				select += (select.empty() ? "" : ", ") + SQLIdentifier(column.first);
+			}
+		}
+		query = "SELECT " + select + ", {} AS readable_metrics FROM (" + query + ")";
+	}
+	input.ReplaceWithQuery(query);
+}
+
 void RegisterBindReplace(Extension &extension, Factory &factory, const std::string &name,
                          TableFunction::BindReplaceCallback callback, bool with_snapshot) {
 	auto function = TableFunction::Create(factory);
@@ -529,6 +740,7 @@ void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_partition_specs", PartitionSpecsBindReplace, false);
 	RegisterBindReplace(extension, factory, "iceberg_manifests", ManifestsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_partition_stats", PartitionStatsBindReplace, true);
+	RegisterBindReplace(extension, factory, "iceberg_files", FilesBindReplace, true);
 }
 
 } // namespace iceberg_v2

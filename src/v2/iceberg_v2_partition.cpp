@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 #include "iceberg_v2.hpp"
 
+#include <algorithm>
 #include <cctype>
 
 namespace iceberg_v2 {
@@ -347,6 +348,35 @@ std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &sche
 		          (Lower(order.null_orders[i]) == "nulls-last" ? " NULLS LAST" : " NULLS FIRST");
 	}
 	return result;
+}
+
+bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchema &schema) {
+	bool any = false;
+	for (auto &field : spec.fields) {
+		if (field.transform == "void") {
+			continue;
+		}
+		any = true;
+		if (field.transform != "identity") {
+			return false;
+		}
+		auto top_level = std::find_if(schema.columns.begin(), schema.columns.end(),
+		                              [&](const IcebergColumn &column) { return column.id == field.source_id; });
+		if (top_level == schema.columns.end() || !top_level->children.empty()) {
+			return false;
+		}
+	}
+	return any;
+}
+
+std::string PartitionColumnName(const IcebergPartitionField &field, const IcebergSchema &schema, bool identity_only) {
+	if (identity_only) {
+		auto source = schema.FindColumn(field.source_id);
+		if (source) {
+			return source->name;
+		}
+	}
+	return field.name;
 }
 
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema) {

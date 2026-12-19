@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 namespace iceberg_v2 {
 
@@ -262,6 +263,13 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 	}
 	auto &factory = context.GetFactory();
 	std::string reader_schema;
+	std::map<const IcebergManifest *, idx_t> manifest_indexes;
+	for (auto &manifest : manifests) {
+		if (manifest.manifest.content == ManifestContent::DATA) {
+			manifest_indexes[&manifest.manifest] = plan.manifests.size();
+			plan.manifests.push_back(manifest.manifest);
+		}
+	}
 	for (auto &data : data_entries) {
 		auto &data_file = data.entry->data_file;
 		if (Lower(data_file.file_format) != "parquet") {
@@ -270,6 +278,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 		}
 		IcebergScanFile file;
 		file.path = options.ResolvePath(table.table_location, data_file.file_path);
+		file.manifest_index = manifest_indexes[data.manifest];
 		file.column_values = IdentityValues(metadata, schema, data);
 		file.column_statistics = FileColumnStatistics(factory, schema, data_file);
 		std::vector<const IcebergDataFile *> positional;
@@ -342,7 +351,277 @@ namespace {
 
 struct ScanData {
 	std::vector<IcebergScanFile> files;
+	std::vector<IcebergManifest> manifests;
+	IcebergSchema schema;
+	std::map<int32_t, IcebergPartitionSpec> specs;
 };
+
+//===--------------------------------------------------------------------===//
+// Manifest pruning: the partition summaries of a manifest bound the partition values of its files, so a filter on a
+// partition source column may rule the whole manifest out
+//===--------------------------------------------------------------------===//
+struct ManifestPruner {
+	Context &context;
+	const ScanData &data;
+	const TableFunction::FilterPushdownInput &input;
+
+	//! The top-level column a column reference node refers to
+	const IcebergColumn *Column(const Expression &expression) const {
+		if (expression.GetType() != ExpressionType::BOUND_COLUMN_REF) {
+			return nullptr;
+		}
+		auto index = input.GetColumnIndex(expression.GetColumnIndex());
+		return index < data.schema.columns.size() ? &data.schema.columns[index] : nullptr;
+	}
+
+	//! SQL that is false only when no file of the manifest can hold a row `expression` keeps; empty when unknown
+	std::string MayMatch(const IcebergManifest &manifest, const Expression &expression) const {
+		auto type = expression.GetType();
+		switch (type) {
+		case ExpressionType::CONJUNCTION_AND:
+		case ExpressionType::CONJUNCTION_OR: {
+			std::string result;
+			for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+				auto child = MayMatch(manifest, expression.GetChild(i));
+				if (child.empty()) {
+					if (type == ExpressionType::CONJUNCTION_OR) {
+						return std::string();
+					}
+					continue;
+				}
+				result += (result.empty() ? "" : type == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + child;
+			}
+			return result.empty() ? result : "(" + result + ")";
+		}
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+			auto left = expression.GetChild(0);
+			auto right = expression.GetChild(1);
+			auto flipped = false;
+			if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+				std::swap(left, right);
+				flipped = true;
+			}
+			if (right.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return std::string();
+			}
+			auto column = Column(left);
+			if (!column) {
+				return std::string();
+			}
+			if (flipped) {
+				type =
+				    type == ExpressionType::COMPARE_LESSTHAN            ? ExpressionType::COMPARE_GREATERTHAN
+				    : type == ExpressionType::COMPARE_GREATERTHAN       ? ExpressionType::COMPARE_LESSTHAN
+				    : type == ExpressionType::COMPARE_LESSTHANOREQUALTO ? ExpressionType::COMPARE_GREATERTHANOREQUALTO
+				    : type == ExpressionType::COMPARE_GREATERTHANOREQUALTO ? ExpressionType::COMPARE_LESSTHANOREQUALTO
+				                                                           : type;
+			}
+			return Compare(manifest, *column, type, right.GetConstantValue());
+		}
+		case ExpressionType::COMPARE_BETWEEN: {
+			auto column = Column(expression.GetChild(0));
+			auto lower = expression.GetChild(1);
+			auto upper = expression.GetChild(2);
+			if (!column || lower.GetType() != ExpressionType::VALUE_CONSTANT ||
+			    upper.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return std::string();
+			}
+			auto low =
+			    Compare(manifest, *column, ExpressionType::COMPARE_GREATERTHANOREQUALTO, lower.GetConstantValue());
+			auto high = Compare(manifest, *column, ExpressionType::COMPARE_LESSTHANOREQUALTO, upper.GetConstantValue());
+			if (low.empty() || high.empty()) {
+				return low.empty() ? high : low;
+			}
+			return "(" + low + " AND " + high + ")";
+		}
+		case ExpressionType::COMPARE_IN: {
+			auto column = Column(expression.GetChild(0));
+			if (!column) {
+				return std::string();
+			}
+			std::string result;
+			for (idx_t i = 1; i < expression.GetChildCount(); i++) {
+				auto candidate = expression.GetChild(i);
+				if (candidate.GetType() != ExpressionType::VALUE_CONSTANT) {
+					return std::string();
+				}
+				auto match = Compare(manifest, *column, ExpressionType::COMPARE_EQUAL, candidate.GetConstantValue());
+				if (match.empty()) {
+					return std::string();
+				}
+				result += (result.empty() ? "" : " OR ") + match;
+			}
+			return result.empty() ? result : "(" + result + ")";
+		}
+		case ExpressionType::OPERATOR_IS_NULL: {
+			auto column = Column(expression.GetChild(0));
+			if (!column) {
+				return std::string();
+			}
+			auto &spec = data.specs.at(manifest.partition_spec_id);
+			for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
+				auto &field = spec.fields[i];
+				// every transform but void maps NULL to NULL, and only NULL to NULL
+				if (field.source_id == column->id && field.transform != "void" &&
+				    !manifest.partitions[i].contains_null) {
+					return "false";
+				}
+			}
+			return std::string();
+		}
+		default:
+			return std::string();
+		}
+	}
+
+	//! SQL that is false only when no file of the manifest holds a value of `column` that compares as `type` to
+	//! `constant`
+	std::string Compare(const IcebergManifest &manifest, const IcebergColumn &column, ExpressionType type,
+	                    const Value &constant) const {
+		if (constant.IsNull() || !column.children.empty()) {
+			return std::string();
+		}
+		auto &spec = data.specs.at(manifest.partition_spec_id);
+		std::string result;
+		for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
+			auto &field = spec.fields[i];
+			if (field.source_id != column.id) {
+				continue;
+			}
+			auto &transform = field.transform;
+			auto identity = transform == "identity";
+			auto monotonic = identity || transform == "year" || transform == "month" || transform == "day" ||
+			                 transform == "hour" || StartsWith(transform, "truncate");
+			auto bucket = StartsWith(transform, "bucket");
+			if (!monotonic && !(bucket && type == ExpressionType::COMPARE_EQUAL)) {
+				continue;
+			}
+			auto &summary = manifest.partitions[i];
+			auto result_type = PartitionResultIcebergType(field, data.schema);
+			if (result_type == "uuid") {
+				continue;
+			}
+			// floating bounds hold only when the manifest says that none of its values is NaN
+			auto floating = result_type == "float" || result_type == "double";
+			if (floating && (!identity || !summary.contains_nan || *summary.contains_nan)) {
+				continue;
+			}
+			if (!summary.lower_bound || !summary.upper_bound) {
+				// a manifest whose partition values are all NULL holds no value any comparison keeps
+				if (!summary.contains_null || summary.lower_bound || summary.upper_bound) {
+					continue;
+				}
+				return "false";
+			}
+			IcebergColumn bound_column;
+			bound_column.type = result_type;
+			auto lower = DecodeIcebergBound(context.GetFactory(), bound_column, *summary.lower_bound);
+			auto upper = DecodeIcebergBound(context.GetFactory(), bound_column, *summary.upper_bound);
+			if (!lower || !upper) {
+				continue;
+			}
+			auto sql_type = PartitionResultType(field, data.schema);
+			auto low = "CAST(" + SQLString(*lower) + " AS " + sql_type + ")";
+			auto high = "CAST(" + SQLString(*upper) + " AS " + sql_type + ")";
+			// the transform of the constant, as the writer computes it from a value of the column
+			auto value = "(SELECT " + PartitionExpression(field, data.schema) + " FROM (SELECT CAST(" +
+			             constant.ToSQLString() + " AS " + column.duckdb_type + ") AS " + SQLIdentifier(column.name) +
+			             "))";
+			std::string check;
+			switch (type) {
+			case ExpressionType::COMPARE_EQUAL:
+				check = low + " <= " + value + " AND " + value + " <= " + high;
+				break;
+			case ExpressionType::COMPARE_LESSTHAN:
+				check = low + (identity ? " < " : " <= ") + value;
+				break;
+			case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+				check = low + " <= " + value;
+				break;
+			case ExpressionType::COMPARE_GREATERTHAN:
+				check = high + (identity ? " > " : " >= ") + value;
+				break;
+			case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+				check = high + " >= " + value;
+				break;
+			default:
+				continue;
+			}
+			result += (result.empty() ? "" : " AND ") + std::string("coalesce(") + check + ", true)";
+		}
+		return result.empty() ? result : "(" + result + ")";
+	}
+};
+
+void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &data = input.GetBindData<ScanData>();
+	if (data.files.empty() || data.manifests.empty()) {
+		return;
+	}
+	auto &context = input.GetContext();
+	ManifestPruner pruner {context, data, input};
+	std::vector<idx_t> candidates;
+	std::string select;
+	for (idx_t m = 0; m < data.manifests.size(); m++) {
+		auto &manifest = data.manifests[m];
+		auto spec = data.specs.find(manifest.partition_spec_id);
+		if (spec == data.specs.end() || spec->second.fields.empty() ||
+		    manifest.partitions.size() != spec->second.fields.size()) {
+			continue;
+		}
+		std::string conditions;
+		for (idx_t f = 0; f < input.GetFilterCount(); f++) {
+			auto condition = pruner.MayMatch(manifest, input.GetFilter(f));
+			if (!condition.empty()) {
+				conditions += (conditions.empty() ? "" : " AND ") + condition;
+			}
+		}
+		if (conditions.empty()) {
+			continue;
+		}
+		candidates.push_back(m);
+		select += (select.empty() ? "" : ", ") + std::string("coalesce(") + conditions + ", true)";
+	}
+	if (candidates.empty()) {
+		return;
+	}
+	std::vector<std::vector<Value>> rows;
+	try {
+		rows = QueryInTransaction(context, "SELECT " + select);
+	} catch (std::exception &) {
+		// the filter could not be translated for this table; the reader applies it to the rows
+		return;
+	}
+	if (rows.empty()) {
+		return;
+	}
+	std::set<idx_t> skipped;
+	for (idx_t i = 0; i < candidates.size(); i++) {
+		auto &match = rows[0][i];
+		if (!match.IsNull() && !match.Get<bool>()) {
+			auto &manifest = data.manifests[candidates[i]];
+			skipped.insert(candidates[i]);
+			context.Log(LogLevel::LOG_INFO,
+			            "Iceberg Filter Pushdown, skipped 'manifest_file': '" + manifest.manifest_path +
+			                "', its partition summaries did not match the filter",
+			            "Iceberg");
+		}
+	}
+	if (skipped.empty()) {
+		return;
+	}
+	std::vector<IcebergScanFile> kept;
+	for (auto &file : data.files) {
+		if (!skipped.count(file.manifest_index)) {
+			kept.push_back(std::move(file));
+		}
+	}
+	data.files = std::move(kept);
+}
 
 struct ScanState {
 	idx_t next = 0;
@@ -613,12 +892,89 @@ void DeletionVectorExec(TableFunction::ExecInput &input) {
 
 } // namespace
 
+std::vector<IcebergAppliedDelete> PositionalDeletesOf(const IcebergTableMetadata &metadata,
+                                                      const std::vector<IcebergManifestWithEntries> &manifests,
+                                                      const IcebergManifest &data_manifest,
+                                                      const IcebergManifestEntry &data_entry) {
+	std::vector<IcebergAppliedDelete> result;
+	BoundEntry data {&data_manifest, &data_entry};
+	for (auto &manifest : manifests) {
+		if (manifest.manifest.content != ManifestContent::DELETES) {
+			continue;
+		}
+		for (auto &entry : manifest.entries) {
+			if (entry.status == EntryStatus::DELETED || entry.data_file.content != FileContent::POSITION_DELETES) {
+				continue;
+			}
+			BoundEntry deletes {&manifest.manifest, &entry};
+			if (DeleteApplies(metadata, deletes, data)) {
+				result.push_back({&manifest.manifest, &entry});
+			}
+		}
+	}
+	return result;
+}
+
+std::string DeletedPositionsSQL(const IcebergOptions &options, const std::string &table_location,
+                                const IcebergDataFile &data_file, const std::vector<const IcebergDataFile *> &deletes) {
+	return DeletedPositionsQuery(options, table_location, data_file, deletes);
+}
+
+std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, const std::string &referenced_data_file,
+                                       int64_t &blob_size) {
+	// https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
+	std::map<uint32_t, roaring::Roaring> bitmaps;
+	for (auto position : positions) {
+		bitmaps[static_cast<uint32_t>(position >> 32)].add(static_cast<uint32_t>(position & 0xFFFFFFFF));
+	}
+	std::string body;
+	auto append = [&](const void *data, size_t size) {
+		body.append(reinterpret_cast<const char *>(data), size);
+	};
+	static const uint8_t DV_MAGIC[] = {0xD1, 0xD3, 0x39, 0x64};
+	append(DV_MAGIC, 4);
+	uint64_t count = bitmaps.size();
+	append(&count, sizeof(count));
+	for (auto &entry : bitmaps) {
+		auto key = entry.first;
+		append(&key, sizeof(key));
+		entry.second.runOptimize();
+		std::string bitmap(entry.second.getSizeInBytes(true), '\0');
+		entry.second.write(&bitmap[0], true);
+		body += bitmap;
+	}
+	auto big_endian = [](uint32_t value) {
+		std::string result(4, '\0');
+		for (int i = 0; i < 4; i++) {
+			result[i] = static_cast<char>((value >> (24 - 8 * i)) & 0xFF);
+		}
+		return result;
+	};
+	auto checksum = Crc32(reinterpret_cast<const uint8_t *>(body.data()), body.size());
+	auto blob = big_endian(static_cast<uint32_t>(body.size())) + body + big_endian(checksum);
+	blob_size = static_cast<int64_t>(blob.size());
+	// https://iceberg.apache.org/puffin-spec/: Magic | Blob | Magic | FooterPayload | PayloadSize | Flags | Magic
+	static const std::string PUFFIN_MAGIC = "PFA1";
+	auto footer = "{\"blobs\":[{\"type\":\"deletion-vector-v1\",\"fields\":[],\"snapshot-id\":-1,"
+	              "\"sequence-number\":-1,\"offset\":4,\"length\":" +
+	              std::to_string(blob.size()) +
+	              ",\"properties\":{\"referenced-data-file\":" + JsonQuote(referenced_data_file) +
+	              ",\"cardinality\":\"" + std::to_string(positions.size()) + "\"}}]}";
+	std::string little_endian(8, '\0');
+	auto footer_size = static_cast<uint32_t>(footer.size());
+	for (int i = 0; i < 4; i++) {
+		little_endian[i] = static_cast<char>((footer_size >> (8 * i)) & 0xFF);
+	}
+	return PUFFIN_MAGIC + blob + PUFFIN_MAGIC + footer + little_endian + PUFFIN_MAGIC;
+}
+
 TableFunction MakeScanFunction(Factory &factory, const std::string &name) {
 	auto function = TableFunction::Create(factory);
 	function.SetName(name);
 	function.SetFileReader("read_parquet", factory.ParseType(SCAN_FILE_TYPE));
 	function.SetInitGlobalCallback(ScanInitGlobal);
 	function.SetExecCallback(ScanExec);
+	function.SetFilterPushdownCallback(ScanFilterPushdown);
 	return function;
 }
 
@@ -630,11 +986,13 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	auto plan = PlanScan(context, table, scan, options);
 	input.SetCardinality(plan.cardinality, plan.exact_count);
 	input.SetReaderOption("schema", MakeReaderSchema(context.GetFactory(), schema));
-	if (plan.files.empty()) {
-		input.SetReaderOption("allow_empty", Value::Create(context.GetFactory(), true));
-	}
+	// manifest pruning may leave no file
+	input.SetReaderOption("allow_empty", Value::Create(context.GetFactory(), true));
 	ScanData data;
 	data.files = std::move(plan.files);
+	data.manifests = std::move(plan.manifests);
+	data.schema = schema;
+	data.specs = table.metadata.partition_specs;
 	input.template SetBindData<ScanData>(std::move(data));
 }
 
