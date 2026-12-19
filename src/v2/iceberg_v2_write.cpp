@@ -1108,9 +1108,11 @@ std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
 
 static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSummary> &summaries);
 
+//! `previous_positions`: the position of each manifest in the manifest list of the snapshot before
 std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<IcebergWrittenManifest> &manifests,
                               const std::string &previous_list, const std::set<std::string> &replaced,
-                              const std::optional<std::map<std::string, int64_t>> &previous_row_ids) {
+                              const std::optional<std::map<std::string, int64_t>> &previous_row_ids,
+                              const std::map<std::string, int64_t> &previous_positions) {
 	std::string rows;
 	if (!previous_list.empty()) {
 		// the manifests of the snapshot before stay in the new one
@@ -1150,7 +1152,13 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 			rows += (rows.empty() ? "SELECT " : ", ") + std::string("CAST(") + name + " AS " + column.second + ") AS " +
 			        name;
 		}
-		rows += " FROM read_avro(" + SQLString(previous_list) + ")";
+		std::string positions;
+		for (auto &entry : previous_positions) {
+			positions += " WHEN " + SQLString(entry.first) + " THEN " + std::to_string(entry.second);
+		}
+		rows += ", 0 AS __list_part, " +
+		        (positions.empty() ? std::string("NULL") : "CASE manifest_path" + positions + " END") +
+		        "::BIGINT AS __list_position FROM read_avro(" + SQLString(previous_list) + ")";
 		if (!replaced.empty()) {
 			std::string paths;
 			for (auto &path : replaced) {
@@ -1159,6 +1167,7 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 			rows += " WHERE manifest_path NOT IN (" + paths + ")";
 		}
 	}
+	int64_t position = 0;
 	for (auto &manifest : manifests) {
 		std::string row = "SELECT " + SQLString(manifest.path) + " AS manifest_path, " +
 		                  std::to_string(manifest.length) + "::BIGINT AS manifest_length, " +
@@ -1178,9 +1187,21 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 			row += ", " + (manifest.first_row_id ? std::to_string(*manifest.first_row_id) : std::string("NULL")) +
 			       "::BIGINT AS first_row_id";
 		}
+		auto replaced_position = previous_positions.find(manifest.replaces);
+		if (!manifest.replaces.empty() && replaced_position != previous_positions.end()) {
+			// a rewritten manifest takes the place of the one it replaces, as the original writes it
+			row += ", 0 AS __list_part, " + std::to_string(replaced_position->second) + "::BIGINT AS __list_position";
+		} else {
+			row += ", 1 AS __list_part, " + std::to_string(++position) + "::BIGINT AS __list_position";
+		}
 		rows += (rows.empty() ? "" : " UNION ALL ") + row;
 	}
-	return rows;
+	if (rows.empty()) {
+		return rows;
+	}
+	// the branches of a UNION ALL come out in any order: the manifests of the snapshot before keep theirs, and the
+	// new ones follow, in the order they were written
+	return "SELECT * EXCLUDE (__list_part, __list_position) FROM (" + rows + ") ORDER BY __list_part, __list_position";
 }
 
 std::string ManifestListCopyOptions(const IcebergTableWrite &table) {
@@ -1376,8 +1397,19 @@ void WriteManifestList(Connection &connection, const IcebergTableWrite &table,
                        const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
                        const std::string &previous_list, const std::set<std::string> &replaced,
                        const std::optional<std::map<std::string, int64_t>> &previous_row_ids) {
-	auto sql = "COPY (" + ManifestListQuery(table, manifests, previous_list, replaced, previous_row_ids) + ") TO " +
-	           SQLString(path) + " (" + ManifestListCopyOptions(table) + ")";
+	// the manifests of the snapshot before, in the order of its list: a scan of one file without ORDER BY returns its
+	// rows in file order (insertion order is preserved)
+	std::map<std::string, int64_t> previous_positions;
+	if (!previous_list.empty()) {
+		auto rows =
+		    FetchAll(connection.Execute("SELECT manifest_path FROM read_avro(" + SQLString(previous_list) + ")"));
+		for (auto &row : rows) {
+			previous_positions.emplace(GetText(row[0]), static_cast<int64_t>(previous_positions.size()));
+		}
+	}
+	auto sql = "COPY (" +
+	           ManifestListQuery(table, manifests, previous_list, replaced, previous_row_ids, previous_positions) +
+	           ") TO " + SQLString(path) + " (" + ManifestListCopyOptions(table) + ")";
 	FetchAll(connection.Execute(sql));
 }
 
@@ -1418,6 +1450,7 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
 	result.content = deletes ? 1 : 0;
 	result.partitions = manifest.manifest.partitions;
 	result.rewritten = true;
+	result.replaces = manifest.manifest.manifest_path;
 	// the live entries keep their snapshot, sequence numbers and row ids, which they may have inherited
 	std::string entries;
 	std::optional<int64_t> min_sequence_number;

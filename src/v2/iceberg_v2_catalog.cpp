@@ -1659,14 +1659,6 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto name = std::string(input.GetName());
-	{
-		// a statement binding the table is a new one: what earlier statements gathered was staged
-		std::lock_guard<std::mutex> guard(transaction.lock);
-		auto changes = transaction.statement_changes.find(TableKey(encoded, name));
-		if (changes != transaction.statement_changes.end() && changes->second.open == 0) {
-			transaction.statement_changes.erase(changes);
-		}
-	}
 	auto loaded = GetRestDatabase().LoadTable(context, transaction, *this, name);
 	if (!loaded) {
 		return nullptr;

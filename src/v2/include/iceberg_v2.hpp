@@ -484,6 +484,8 @@ struct IcebergWrittenManifest {
 	std::vector<IcebergPartitionSummary> partitions;
 	//! A manifest of an earlier snapshot written again: it keeps its minimum sequence number and gets no first row id
 	bool rewritten = false;
+	//! The manifest a rewritten one replaces; it takes that one's place in the manifest list
+	std::string replaces;
 };
 
 //! A snapshot to add to the metadata of a table

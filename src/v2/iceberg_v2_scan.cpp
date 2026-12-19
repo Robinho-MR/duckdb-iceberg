@@ -164,11 +164,17 @@ bool HasNumericStatistics(const std::string &type) {
 
 //! The statistics of the top-level primitive columns of a data file, from the metrics its manifest entry records.
 //! The scan skips the files they prove a filter false for.
+//! With a name mapping, only the columns it maps have statistics: a file without field ids has none of the others,
+//! whatever its manifest entry recorded when it was mapped differently.
 std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>>
-FileColumnStatistics(Factory &factory, const IcebergSchema &schema, const IcebergDataFile &file) {
+FileColumnStatistics(Factory &factory, const IcebergSchema &schema, const IcebergDataFile &file,
+                     const std::optional<std::set<int32_t>> &mapped_ids) {
 	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> result;
 	for (auto &column : schema.columns) {
 		if (!column.children.empty() || column.type == "struct" || column.type == "list" || column.type == "map") {
+			continue;
+		}
+		if (mapped_ids && !mapped_ids->count(column.id)) {
 			continue;
 		}
 		std::vector<std::pair<std::string, std::string>> stats;
@@ -235,6 +241,10 @@ std::string DeletedPositionsQuery(const IcebergOptions &options, const std::stri
 
 } // namespace
 
+namespace {
+std::vector<std::pair<std::string, int32_t>> NameMappingFieldIds(const IcebergTableMetadata &metadata);
+} // namespace
+
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
                          const IcebergOptions &options) {
 	IcebergScanPlan plan;
@@ -245,6 +255,13 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 	auto &schema = metadata.GetSchema(scan.schema_id);
 	auto manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
 	auto row_lineage = HasRowLineage(metadata, schema);
+	std::optional<std::set<int32_t>> mapped_ids;
+	if (metadata.properties.count("schema.name-mapping.default")) {
+		mapped_ids.emplace();
+		for (auto &entry : NameMappingFieldIds(metadata)) {
+			mapped_ids->insert(entry.second);
+		}
+	}
 	std::vector<BoundEntry> data_entries;
 	std::vector<BoundEntry> delete_entries;
 	for (auto &manifest : manifests) {
@@ -294,7 +311,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 				                                std::to_string(data.entry->sequence_number));
 			}
 		}
-		file.column_statistics = FileColumnStatistics(factory, schema, data_file);
+		file.column_statistics = FileColumnStatistics(factory, schema, data_file, mapped_ids);
 		std::vector<const IcebergDataFile *> positional;
 		std::vector<const IcebergDataFile *> equality;
 		for (auto &deletes : delete_entries) {
