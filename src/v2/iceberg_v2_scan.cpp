@@ -4,6 +4,7 @@
 #include "yyjson.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <set>
 #include <type_traits>
@@ -151,9 +152,10 @@ IdentityValues(const IcebergTableMetadata &metadata, const IcebergSchema &schema
 }
 
 //! Whether DuckDB keeps min/max statistics for the Iceberg primitive type
-bool HasNumericStatistics(const std::string &type) {
-	static constexpr const char *TYPES[] = {"int",  "long",      "float",       "double",       "date",
-	                                        "time", "timestamp", "timestamptz", "timestamp_ns", "timestamptz_ns"};
+bool HasMinMaxStatistics(const std::string &type) {
+	static constexpr const char *TYPES[] = {"int",          "long",   "float",         "double",
+	                                        "date",         "time",   "timestamp",     "timestamptz",
+	                                        "timestamp_ns", "string", "timestamptz_ns"};
 	for (auto candidate : TYPES) {
 		if (type == candidate) {
 			return true;
@@ -162,8 +164,84 @@ bool HasNumericStatistics(const std::string &type) {
 	return StartsWith(type, "decimal");
 }
 
-//! The statistics of the top-level primitive columns of a data file, from the metrics its manifest entry records.
-//! The scan skips the files they prove a filter false for.
+//! Whether a float or double bound is NaN, which a writer that keeps NaN out of its bounds never writes
+bool IsNaNBound(const std::string &bytes) {
+	if (bytes.size() == sizeof(float)) {
+		float value;
+		std::memcpy(&value, bytes.data(), sizeof(float));
+		return std::isnan(value);
+	}
+	if (bytes.size() == sizeof(double)) {
+		double value;
+		std::memcpy(&value, bytes.data(), sizeof(double));
+		return std::isnan(value);
+	}
+	return false;
+}
+
+//! The key of a column or struct field in column_statistics: the quoted names of its path, joined by dots
+std::string StatisticsKey(const std::string &prefix, const std::string &name) {
+	std::string key = prefix.empty() ? "\"" : prefix + ".\"";
+	for (auto c : name) {
+		key += c == '"' ? std::string("\"\"") : std::string(1, c);
+	}
+	return key + "\"";
+}
+
+//! Adds the statistics of a primitive column or struct field, and those of the fields of a struct, under `prefix`.
+//! The fields of a list or map have none: their bounds hold for the elements, not for a value per row.
+void AddFileColumnStatistics(
+    Factory &factory, const IcebergColumn &column, const IcebergDataFile &file,
+    const std::optional<std::set<int32_t>> &mapped_ids, const std::string &prefix,
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> &result) {
+	if (column.type == "list" || column.type == "map") {
+		return;
+	}
+	auto key = StatisticsKey(prefix, column.name);
+	if (column.type == "struct") {
+		for (auto &child : column.children) {
+			AddFileColumnStatistics(factory, child, file, mapped_ids, key, result);
+		}
+		return;
+	}
+	if (!column.children.empty() || (mapped_ids && !mapped_ids->count(column.id))) {
+		return;
+	}
+	std::vector<std::pair<std::string, std::string>> stats;
+	auto value_count = file.value_counts.find(column.id);
+	auto null_count = file.null_value_counts.find(column.id);
+	if (null_count != file.null_value_counts.end()) {
+		stats.emplace_back(
+		    "count", std::to_string(value_count != file.value_counts.end() ? value_count->second : file.record_count));
+		stats.emplace_back("null_count", std::to_string(null_count->second));
+	}
+	if (HasMinMaxStatistics(column.type)) {
+		auto lower = file.lower_bounds.find(column.id);
+		auto upper = file.upper_bounds.find(column.id);
+		auto floating = column.type == "float" || column.type == "double";
+		if (floating) {
+			// Iceberg bounds leave NaN out: a file holds NaN unless its NaN count says it holds none
+			auto nan_count = file.nan_value_counts.find(column.id);
+			auto may_have_nan = nan_count == file.nan_value_counts.end() || nan_count->second != 0;
+			stats.emplace_back("contains_nan", may_have_nan ? "true" : "false");
+		}
+		if (lower != file.lower_bounds.end() && upper != file.upper_bounds.end() &&
+		    !(floating && IsNaNBound(lower->second))) {
+			auto min = DecodeIcebergPruningBound(factory, column, lower->second, false);
+			auto max = DecodeIcebergPruningBound(factory, column, upper->second, true);
+			if (min && max) {
+				stats.emplace_back("min", *min);
+				stats.emplace_back("max", *max);
+			}
+		}
+	}
+	if (!stats.empty()) {
+		result.emplace_back(key, std::move(stats));
+	}
+}
+
+//! The statistics of the primitive columns and struct fields of a data file, from the metrics its manifest entry
+//! records. The scan skips the files they prove a filter false for.
 //! With a name mapping, only the columns it maps have statistics: a file without field ids has none of the others,
 //! whatever its manifest entry recorded when it was mapped differently.
 std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>>
@@ -171,46 +249,7 @@ FileColumnStatistics(Factory &factory, const IcebergSchema &schema, const Iceber
                      const std::optional<std::set<int32_t>> &mapped_ids) {
 	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> result;
 	for (auto &column : schema.columns) {
-		if (!column.children.empty() || column.type == "struct" || column.type == "list" || column.type == "map") {
-			continue;
-		}
-		if (mapped_ids && !mapped_ids->count(column.id)) {
-			continue;
-		}
-		std::vector<std::pair<std::string, std::string>> stats;
-		auto value_count = file.value_counts.find(column.id);
-		auto null_count = file.null_value_counts.find(column.id);
-		if (null_count != file.null_value_counts.end()) {
-			stats.emplace_back("count", std::to_string(value_count != file.value_counts.end() ? value_count->second
-			                                                                                  : file.record_count));
-			stats.emplace_back("null_count", std::to_string(null_count->second));
-		}
-		if (HasNumericStatistics(column.type)) {
-			auto lower = file.lower_bounds.find(column.id);
-			auto upper = file.upper_bounds.find(column.id);
-			// NaN sorts above every number in DuckDB, and Iceberg bounds leave it out
-			bool may_have_nan = false;
-			if (column.type == "float" || column.type == "double") {
-				auto nan_count = file.nan_value_counts.find(column.id);
-				may_have_nan = nan_count == file.nan_value_counts.end() || nan_count->second != 0;
-			}
-			if (lower != file.lower_bounds.end() && upper != file.upper_bounds.end() && !may_have_nan) {
-				auto min = DecodeIcebergBound(factory, column, lower->second);
-				auto max = DecodeIcebergBound(factory, column, upper->second);
-				if (min && max) {
-					stats.emplace_back("min", *min);
-					stats.emplace_back("max", *max);
-				}
-			}
-		}
-		if (stats.empty()) {
-			continue;
-		}
-		std::string key = "\"";
-		for (auto c : column.name) {
-			key += c == '"' ? std::string("\"\"") : std::string(1, c);
-		}
-		result.emplace_back(key + "\"", std::move(stats));
+		AddFileColumnStatistics(factory, column, file, mapped_ids, std::string(), result);
 	}
 	return result;
 }
@@ -611,8 +650,8 @@ struct ManifestPruner {
 			}
 			IcebergColumn bound_column;
 			bound_column.type = result_type;
-			auto lower = DecodeIcebergBound(context.GetFactory(), bound_column, *summary.lower_bound);
-			auto upper = DecodeIcebergBound(context.GetFactory(), bound_column, *summary.upper_bound);
+			auto lower = DecodeIcebergPruningBound(context.GetFactory(), bound_column, *summary.lower_bound, false);
+			auto upper = DecodeIcebergPruningBound(context.GetFactory(), bound_column, *summary.upper_bound, true);
 			if (!lower || !upper) {
 				continue;
 			}

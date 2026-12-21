@@ -22,6 +22,21 @@ void CheckClockSkew(CustomOption::UpdateInput &input) {
 	}
 }
 
+void CheckDefaultFormatVersion(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	if (value.IsNull()) {
+		return;
+	}
+	auto version = value.Get<uint64_t>();
+	if (version == 1) {
+		throw NotImplementedException("Writing Iceberg tables with format-version 1 is not supported, use 2 or 3");
+	}
+	if (version < 2 || version > 3) {
+		throw InvalidConfigurationException("'iceberg_default_format_version' must be 2 or 3, got " +
+		                                    std::to_string(version));
+	}
+}
+
 void RegisterOption(Extension &extension, Factory &factory, const std::string &name, const std::string &type,
                     const Value &default_value, const std::string &description, bool global_only = false,
                     CustomOption::UpdateCallback update = nullptr) {
@@ -56,7 +71,8 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               Value::Create(factory, static_cast<uint64_t>(2)),
 	               "The Iceberg format version used when creating a new table "
 	               "without an explicit 'format-version' "
-	               "property. Valid values are 2 and 3.");
+	               "property. Valid values are 2 and 3.",
+	               false, CheckDefaultFormatVersion);
 	RegisterOption(extension, factory, "iceberg_use_metadata_log", "BOOLEAN", boolean(true),
 	               "Use metadata-log to select table metadata as of the "
 	               "transaction start for snapshot isolation. "

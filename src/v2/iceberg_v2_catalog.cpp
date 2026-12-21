@@ -20,6 +20,7 @@
 #include <regex>
 #include <set>
 #include <thread>
+#include <tuple>
 
 namespace iceberg_v2 {
 
@@ -1473,7 +1474,11 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	std::shared_ptr<LoadedTable> result;
 	if (!response.missing) {
 		result = ParseLoadResult(context, response.body, name);
-		PinToTransactionStart(context, transaction.start_ms, *result, QualifiedName(schema.levels, name));
+		std::string qualified;
+		for (auto &level : schema.levels) {
+			qualified += level + ".";
+		}
+		PinToTransactionStart(context, transaction.start_ms, *result, qualified + name);
 	}
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
@@ -1598,8 +1603,11 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, const std:
                                                     const std::shared_ptr<LoadedTable> &loaded,
                                                     const IcebergOptions &options) {
 	auto snapshot = loaded->table.GetSnapshot(options);
-	auto key =
-	    name + "\n" + loaded->version + "\n" + std::to_string(snapshot.snapshot ? snapshot.snapshot->snapshot_id : -1);
+	// a time travel to the current snapshot still reads with the snapshot's schema, which an ALTER may have changed
+	auto latest = options.snapshot_source == SnapshotSource::LATEST;
+	auto key = name + "\n" + loaded->version + "\n" +
+	           std::to_string(snapshot.snapshot ? snapshot.snapshot->snapshot_id : -1) + "\n" +
+	           std::to_string(snapshot.schema_id) + (latest ? "\nlatest" : "\npinned");
 	std::lock_guard<std::mutex> guard(lock);
 	auto &entry = entries[key];
 	if (!entry) {
@@ -1765,6 +1773,20 @@ void CheckWritable(const IcebergTableMetadata &metadata, const std::string &name
 	}
 }
 
+//! The sort order of the sort keys: ones without a direction or null order take the client's defaults
+std::string ClientSortOrderJSON(Context &context, const std::vector<std::string> &keys, const IcebergSchema &schema,
+                                int32_t order_id) {
+	if (keys.empty()) {
+		return SortOrderJSON(keys, schema, order_id);
+	}
+	auto rows =
+	    QueryInTransaction(context, "SELECT current_setting('default_order'), current_setting('default_null_order')");
+	if (rows.empty() || rows[0].size() < 2 || rows[0][0].IsNull() || rows[0][1].IsNull()) {
+		return SortOrderJSON(keys, schema, order_id);
+	}
+	return SortOrderJSON(keys, schema, order_id, GetText(rows[0][0]), GetText(rows[0][1]));
+}
+
 int32_t DefaultFormatVersion(Context &context) {
 	auto rows = QueryInTransaction(context, "SELECT current_setting('iceberg_default_format_version')");
 	auto version = rows.empty() ? 2 : GetInt(rows[0][0], 2);
@@ -1789,13 +1811,27 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 	} else if (column.type == "timestamptz_ns") {
 		text_sql = "make_timestamp_ns(epoch_ns(" + value_sql + "))::VARCHAR";
 	}
-	auto rows = QueryInTransaction(context, "SELECT " + value_sql + " IS NULL, " + text_sql);
-	std::optional<std::string> json;
-	if (!rows.empty() && !rows[0][0].Get<bool>()) {
-		auto &type = column.type;
-		if (type == "variant" || type == "unknown" || StartsWith(type, "geometry") || StartsWith(type, "geography")) {
+	auto &type = column.type;
+	if (type == "variant" || type == "unknown" || StartsWith(type, "geometry") || StartsWith(type, "geography")) {
+		// these types take no default but NULL, which needs no cast
+		auto rows = QueryInTransaction(context, "SELECT (" + sql + ") IS NULL");
+		if (!rows.empty() && !rows[0][0].Get<bool>()) {
 			throw InvalidInputException("Non-null DEFAULT values are not accepted for columns of type " + type);
 		}
+		if (new_column) {
+			column.initial_default_json.reset();
+		}
+		column.write_default_json.reset();
+		return;
+	}
+	std::vector<std::vector<Value>> rows;
+	try {
+		rows = QueryInTransaction(context, "SELECT " + value_sql + " IS NULL, " + text_sql);
+	} catch (ConversionException &ex) {
+		throw InvalidInputException("Failed to cast value: " + ex.GetRawMessage());
+	}
+	std::optional<std::string> json;
+	if (!rows.empty() && !rows[0][0].Get<bool>()) {
 		if (format_version < 3) {
 			throw InvalidInputException("non-null DEFAULT values are not supported for <V3 tables");
 		}
@@ -1805,7 +1841,8 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 		} else if (type == "struct") {
 			json = "{}";
 		} else if (type == "list" || type == "map") {
-			throw NotImplementedException("DEFAULT values of LIST and MAP columns are not supported");
+			throw NotImplementedException("DEFAULT values for nested types (like " + column.duckdb_type +
+			                              ") not implemented");
 		} else {
 			if (StartsWith(type, "timestamp")) {
 				auto space = text.find(' ');
@@ -1919,6 +1956,7 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	auto target_size = properties.find("write.target-file-size-bytes");
 	if (target_size != properties.end() && !partitioned) {
 		auto &size = target_size->second;
+		VerifyTargetFileSize(size);
 		auto digits = !size.empty() && size.find_first_not_of("0123456789") == std::string::npos;
 		input.SetWriteOption("FILE_SIZE_BYTES", digits ? Value::Create(factory, static_cast<int64_t>(std::stoll(size)))
 		                                               : Value::Create(factory, varchar_t(size)));
@@ -2333,7 +2371,12 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 			snapshot.summary.emplace_back("added-files-size", std::to_string(staged.delete_size));
 		}
 	}
-	if (staged.removed_data_files > 0) {
+	// as the original, a snapshot that writes a data manifest counts its deleted data files, also when none
+	auto writes_data_manifest = false;
+	for (auto &manifest : staged.manifests) {
+		writes_data_manifest = writes_data_manifest || manifest.content == 0;
+	}
+	if (staged.removed_data_files > 0 || writes_data_manifest) {
 		snapshot.summary.emplace_back("deleted-data-files", std::to_string(staged.removed_data_files));
 		snapshot.summary.emplace_back("deleted-records", std::to_string(staged.removed_rows));
 	}
@@ -2382,6 +2425,178 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &transaction,
                                     const IcebergFileChanges &changes) {
 	StageFileChanges(context, transaction, GetRestSchema(), name, loaded, options, changes);
+}
+
+//===--------------------------------------------------------------------===//
+// Manifest merging: a commit packs the small manifests of the snapshot before into fewer, as Apache Iceberg's
+// ManifestMergeManager does
+//===--------------------------------------------------------------------===//
+struct ManifestMergeConfig {
+	bool enabled = true;
+	idx_t min_count_to_merge = 100;
+	int64_t target_size_bytes = 8 * 1024 * 1024;
+};
+
+ManifestMergeConfig ReadManifestMergeConfig(Context &context, const std::map<std::string, std::string> &properties) {
+	ManifestMergeConfig config;
+	auto property = [&](const char *name) {
+		auto entry = properties.find(name);
+		return entry == properties.end() ? std::string() : entry->second;
+	};
+	auto warn = [&](const std::string &value, const char *name, const std::string &expected,
+	                const std::string &fallback) {
+		context.Log(LogLevel::LOG_WARNING,
+		            "Invalid value '" + value + "' for Iceberg table property '" + name + "'; expected " + expected +
+		                ", using default value '" + fallback + "'.",
+		            "Iceberg");
+	};
+	auto enabled = Lower(property("commit.manifest-merge.enabled"));
+	if (enabled == "true" || enabled == "false") {
+		config.enabled = enabled == "true";
+	} else if (!enabled.empty()) {
+		warn(property("commit.manifest-merge.enabled"), "commit.manifest-merge.enabled", "true or false", "true");
+	}
+	auto positive = [&](const char *name, int64_t fallback) {
+		auto value = property(name);
+		if (value.empty()) {
+			return fallback;
+		}
+		try {
+			auto parsed = std::stoll(value);
+			if (parsed > 0) {
+				return static_cast<int64_t>(parsed);
+			}
+		} catch (std::exception &) {
+		}
+		warn(value, name, "a positive integer", std::to_string(fallback));
+		return fallback;
+	};
+	config.min_count_to_merge = static_cast<idx_t>(
+	    positive("commit.manifest.min-count-to-merge", static_cast<int64_t>(config.min_count_to_merge)));
+	config.target_size_bytes = positive("commit.manifest.target-size-bytes", config.target_size_bytes);
+	return config;
+}
+
+//! First-fit packing with one open bin over the manifests from the newest, as Iceberg's ListPacker.packEnd: the bin
+//! that is not full holds the newest manifests. Returns the bins in list order, of indexes in list order.
+std::vector<std::vector<idx_t>> PackManifests(const std::vector<int64_t> &weights, int64_t target_weight) {
+	std::vector<std::vector<idx_t>> packed;
+	std::vector<idx_t> open;
+	int64_t open_weight = 0;
+	for (idx_t i = weights.size(); i-- > 0;) {
+		if (!open.empty() && open_weight + weights[i] > target_weight) {
+			packed.push_back(std::move(open));
+			open.clear();
+			open_weight = 0;
+		}
+		open.push_back(i);
+		open_weight += weights[i];
+	}
+	if (!open.empty()) {
+		packed.push_back(std::move(open));
+	}
+	std::reverse(packed.begin(), packed.end());
+	for (auto &bin : packed) {
+		std::reverse(bin.begin(), bin.end());
+	}
+	return packed;
+}
+
+//! Merges the manifests of the snapshot before that the commit leaves as they are, by content, schema and spec, in
+//! bins of at least commit.manifest.min-count-to-merge manifests
+void MergeBaseManifests(Context &context, Connection &connection, const IcebergResolvedTable &table,
+                        const IcebergTableWrite &write, const IcebergOptions &options, StagedSnapshot &staged) {
+	auto &metadata = table.metadata;
+	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	if (!current || current->manifest_list.empty() || !current->sequence_number) {
+		return;
+	}
+	auto config = ReadManifestMergeConfig(context, metadata.properties);
+	if (!config.enabled) {
+		return;
+	}
+	auto list = ReadSnapshotManifestList(context, table, *current, options);
+	std::vector<idx_t> candidates;
+	for (idx_t i = 0; i < list.size(); i++) {
+		auto &manifest = list[i];
+		if (staged.replaced_manifests.count(manifest.manifest_path)) {
+			continue;
+		}
+		// the data manifests carried over by an upgrade to v3 get their row ids in this commit
+		if (write.format_version >= 3 && manifest.content == ManifestContent::DATA && !manifest.first_row_id) {
+			return;
+		}
+		candidates.push_back(i);
+	}
+	// a bin of one manifest is never merged
+	if (candidates.size() < std::max<idx_t>(config.min_count_to_merge, 2)) {
+		return;
+	}
+	// the manifests by content, schema and spec, in list order
+	std::map<std::tuple<int32_t, int32_t, int32_t>, std::vector<idx_t>> groups;
+	for (auto i : candidates) {
+		auto &manifest = list[i];
+		auto path = options.ResolvePath(table.table_location, manifest.manifest_path);
+		auto rows = FetchAll(connection.Execute("SELECT value::VARCHAR FROM avro_metadata(" + SQLString(path) +
+		                                        ") WHERE key = 'schema-id'"));
+		int32_t schema_id = -1;
+		if (!rows.empty() && !rows[0][0].IsNull()) {
+			try {
+				schema_id = static_cast<int32_t>(std::stoi(rows[0][0].ToText()));
+			} catch (std::exception &) {
+			}
+		}
+		if (!metadata.schemas.count(schema_id)) {
+			schema_id = -1;
+		}
+		auto content = manifest.content == ManifestContent::DELETES ? 1 : 0;
+		groups[std::make_tuple(content, schema_id, manifest.partition_spec_id)].push_back(i);
+	}
+	std::map<std::string, const IcebergManifestWithEntries *> entries;
+	std::vector<IcebergManifestWithEntries> loaded;
+	for (auto &group : groups) {
+		std::vector<int64_t> weights;
+		for (auto i : group.second) {
+			weights.push_back(list[i].manifest_length);
+		}
+		for (auto &bin : PackManifests(weights, config.target_size_bytes)) {
+			if (bin.size() < 2 || bin.size() < config.min_count_to_merge) {
+				continue;
+			}
+			if (loaded.empty()) {
+				loaded = ReadSnapshotManifests(context, table, *current, options);
+				for (auto &manifest : loaded) {
+					entries[manifest.manifest.manifest_path] = &manifest;
+				}
+			}
+			auto bin_write = write;
+			auto schema_id = std::get<1>(group.first);
+			bin_write.spec = metadata.GetPartitionSpec(std::get<2>(group.first));
+			if (schema_id >= 0) {
+				// the manifests keep the schema they were written with, which their partition values have the types of
+				bin_write.schema = metadata.GetSchema(schema_id);
+				bin_write.partition_schema = IcebergSchema();
+			}
+			std::vector<const IcebergManifestWithEntries *> sources;
+			std::vector<std::string> paths;
+			for (auto local : bin) {
+				auto &path = list[group.second[local]].manifest_path;
+				auto source = entries.find(path);
+				if (source == entries.end()) {
+					throw InternalException("The manifest " + path + " to merge was not read");
+				}
+				sources.push_back(source->second);
+				paths.push_back(options.ResolvePath(table.table_location, path));
+			}
+			auto merged = MergeManifests(context, connection, bin_write, sources, paths, staged.snapshot_id);
+			for (auto source : sources) {
+				staged.replaced_manifests.insert(source->manifest.manifest_path);
+			}
+			if (merged) {
+				staged.manifests.push_back(std::move(*merged));
+			}
+		}
+	}
 }
 
 void StageFileChanges(Context &context, IcebergRestTransaction &transaction, IcebergRestSchema &schema,
@@ -2455,6 +2670,16 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		staged.replaced_manifests.insert(source->manifest.manifest_path);
 	}
 	staged.changed_partitions = static_cast<int64_t>(partitions.size());
+	// as the original, a commit merges the manifests the table had before the transaction, in its first snapshot
+	bool first_snapshot;
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto pending = transaction.pending.find(TableKey(schema.encoded, name));
+		first_snapshot = pending == transaction.pending.end() || pending->second.appends.empty();
+	}
+	if (first_snapshot) {
+		MergeBaseManifests(context, connection, state->table, write, options, staged);
+	}
 	if (!files.empty()) {
 		auto manifest =
 		    WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
@@ -3203,7 +3428,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto name = std::string(input.GetName());
 	if (input.GetConstraintCount() > 0) {
-		throw NotImplementedException("Constraints other than NOT NULL are not supported for Iceberg tables");
+		throw NotImplementedException("Only NOT NULL constraints are supported for Iceberg tables");
 	}
 	std::vector<std::string> names;
 	std::vector<LogicalType> types;
@@ -3231,8 +3456,8 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 		properties += ", " + JsonQuote(property.first) + ": " + JsonQuote(property.second);
 	}
 	auto body = "{\"name\": " + JsonQuote(name) + ", \"schema\": " + SchemaToJSON(iceberg_schema) +
-	            ", \"partition-spec\": " + PartitionSpecJSON(spec) +
-	            ", \"write-order\": " + SortOrderJSON(sort_keys, iceberg_schema, sort_keys.empty() ? 0 : 1) +
+	            ", \"partition-spec\": " + PartitionSpecJSON(spec) + ", \"write-order\": " +
+	            ClientSortOrderJSON(context, sort_keys, iceberg_schema, sort_keys.empty() ? 0 : 1) +
 	            ", \"properties\": {" + properties + "}" +
 	            (options.location.empty() ? std::string() : ", \"location\": " + JsonQuote(options.location)) + "}";
 	auto &database = GetRestDatabase();
@@ -3286,7 +3511,7 @@ void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 		sort_keys.emplace_back(key);
 	}
 	if (!sort_keys.empty()) {
-		JsonDocument doc(SortOrderJSON(sort_keys, schema, 1), "sort order");
+		JsonDocument doc(ClientSortOrderJSON(context, sort_keys, schema, 1), "sort order");
 		IcebergSortOrder order;
 		size_t index, max;
 		yyjson_val *field;
@@ -3408,7 +3633,26 @@ bool ReferencesField(const IcebergColumn &column, int32_t field_id) {
 }
 
 //! Throws unless a primitive may be promoted to a type, as the Iceberg spec allows
-void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &column, const IcebergColumn &target) {
+//! The updates that make `schema` the current schema: an earlier schema with the same fields becomes current again
+//! under its id, as Iceberg's schema update does, otherwise the schema is added with the next id
+std::vector<std::string> SchemaChangeUpdates(const IcebergTableMetadata &metadata, IcebergSchema schema,
+                                             int32_t last_column_id) {
+	int32_t schema_id = 0;
+	for (auto &existing : metadata.schemas) {
+		schema.schema_id = existing.first;
+		if (SchemaToJSON(schema) == SchemaToJSON(existing.second)) {
+			return {"{\"action\": \"set-current-schema\", \"schema-id\": " + std::to_string(existing.first) + "}"};
+		}
+		schema_id = std::max(schema_id, existing.first + 1);
+	}
+	schema.schema_id = schema_id;
+	return {"{\"action\": \"add-schema\", \"schema\": " + SchemaToJSON(schema) +
+	            ", \"last-column-id\": " + std::to_string(last_column_id) + "}",
+	        "{\"action\": \"set-current-schema\", \"schema-id\": -1}"};
+}
+
+void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &column, const IcebergColumn &target,
+                     const std::string &requested_type) {
 	std::string extra_info;
 	auto source = column.type;
 	auto allowed = false;
@@ -3465,8 +3709,10 @@ void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &
 		}
 	}
 	if (!allowed) {
-		throw CatalogError("Column '" + column.name + "' of type '" + column.duckdb_type +
-		                   "' can't be altered to type '" + target.duckdb_type + "'" + extra_info);
+		// the type as DuckDB writes it in a type name, e.g. DECIMAL(7,2)
+		auto source_type = std::regex_replace(column.duckdb_type, std::regex(", "), ",");
+		throw CatalogError("Column '" + column.name + "' of type '" + source_type + "' can't be altered to type '" +
+		                   requested_type + "'" + extra_info);
 	}
 }
 
@@ -3605,30 +3851,84 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			spec_id = std::max(spec_id, spec.first + 1);
 		}
 		auto spec = BuildPartitionSpec(key_sql, schema, spec_id, metadata.last_partition_id + 1);
-		rest_table.StageUpdates(
-		    transaction,
-		    {requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id),
-		     requirement("assert-last-assigned-partition-id", "last-assigned-partition-id",
-		                 metadata.last_partition_id)},
-		    {"{\"action\": \"add-spec\", \"spec\": " + PartitionSpecJSON(spec) + "}",
-		     "{\"action\": \"set-default-spec\", \"spec-id\": -1}"});
+		// as Iceberg's spec builder: a field of an earlier spec with the same source and transform keeps its id and
+		// name, and only new fields get ids above the last assigned one
+		auto next_field_id = metadata.last_partition_id + 1;
+		for (auto &field : spec.fields) {
+			std::optional<IcebergPartitionField> earlier;
+			for (auto &entry : metadata.partition_specs) {
+				for (auto &candidate : entry.second.fields) {
+					if (candidate.source_id == field.source_id && candidate.transform == field.transform &&
+					    (!earlier || candidate.field_id > earlier->field_id)) {
+						earlier = candidate;
+					}
+				}
+			}
+			if (earlier) {
+				field.field_id = earlier->field_id;
+				field.name = earlier->name;
+			} else {
+				field.field_id = next_field_id++;
+			}
+		}
+		std::vector<std::string> requirements {
+		    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id),
+		    requirement("assert-last-assigned-partition-id", "last-assigned-partition-id", metadata.last_partition_id)};
+		// a spec equal to an earlier one becomes the default again, under its id
+		for (auto &entry : metadata.partition_specs) {
+			auto &fields = entry.second.fields;
+			auto same = fields.size() == spec.fields.size();
+			for (idx_t i = 0; same && i < fields.size(); i++) {
+				same = fields[i].source_id == spec.fields[i].source_id &&
+				       fields[i].field_id == spec.fields[i].field_id &&
+				       fields[i].transform == spec.fields[i].transform && fields[i].name == spec.fields[i].name;
+			}
+			if (same) {
+				rest_table.StageUpdates(
+				    transaction, requirements,
+				    {"{\"action\": \"set-default-spec\", \"spec-id\": " + std::to_string(entry.first) + "}"});
+				return;
+			}
+		}
+		rest_table.StageUpdates(transaction, requirements,
+		                        {"{\"action\": \"add-spec\", \"spec\": " + PartitionSpecJSON(spec) + "}",
+		                         "{\"action\": \"set-default-spec\", \"spec-id\": -1}"});
 		return;
 	}
 	if (kind == Alteration::SET_SORTED_BY) {
 		auto requirements = requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id);
-		if (key_sql.empty()) {
-			rest_table.StageUpdates(transaction, {requirements},
-			                        {"{\"action\": \"set-default-sort-order\", \"sort-order-id\": 0}"});
-			return;
+		// the unsorted order has id 0; an order equal to an earlier one becomes the default again, under its id
+		const int32_t first_order_id = key_sql.empty() ? 0 : 1;
+		auto order_id = first_order_id;
+		auto order_json = ClientSortOrderJSON(context, key_sql, schema, order_id);
+		JsonDocument doc(order_json, "sort order");
+		IcebergSortOrder order;
+		size_t index, max;
+		yyjson_val *field;
+		yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "fields"), index, max, field) {
+			order.source_ids.push_back(static_cast<int32_t>(JsonInt(field, "source-id", -1)));
+			order.transforms.push_back(JsonString(field, "transform"));
+			order.directions.push_back(JsonString(field, "direction"));
+			order.null_orders.push_back(JsonString(field, "null-order"));
 		}
-		int32_t order_id = 1;
-		for (auto &order : metadata.sort_orders) {
-			order_id = std::max(order_id, order.order_id + 1);
+		for (auto &existing : metadata.sort_orders) {
+			if (existing.source_ids == order.source_ids && existing.transforms == order.transforms &&
+			    existing.directions == order.directions && existing.null_orders == order.null_orders) {
+				rest_table.StageUpdates(transaction, {requirements},
+				                        {"{\"action\": \"set-default-sort-order\", \"sort-order-id\": " +
+				                         std::to_string(existing.order_id) + "}"});
+				return;
+			}
+			if (!key_sql.empty()) {
+				order_id = std::max(order_id, existing.order_id + 1);
+			}
 		}
-		rest_table.StageUpdates(
-		    transaction, {requirements},
-		    {"{\"action\": \"add-sort-order\", \"sort-order\": " + SortOrderJSON(key_sql, schema, order_id) + "}",
-		     "{\"action\": \"set-default-sort-order\", \"sort-order-id\": -1}"});
+		if (order_id != first_order_id) {
+			order_json = ClientSortOrderJSON(context, key_sql, schema, order_id);
+		}
+		rest_table.StageUpdates(transaction, {requirements},
+		                        {"{\"action\": \"add-sort-order\", \"sort-order\": " + order_json + "}",
+		                         "{\"action\": \"set-default-sort-order\", \"sort-order-id\": -1}"});
 		return;
 	}
 	auto last_column_id = metadata.last_column_id;
@@ -3679,8 +3979,8 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			}
 			for (auto source_id : order.source_ids) {
 				if (ReferencesField(field, source_id)) {
-					throw CatalogError("Can't drop column '" + DottedPath(path) +
-					                   "' as it is referenced by sort order " + std::to_string(order.order_id));
+					throw CatalogError("Can't drop the column: sort order " + std::to_string(order.order_id) +
+					                   " references column '" + DottedPath(path) + "'");
 				}
 			}
 		}
@@ -3701,8 +4001,13 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		}
 		auto &column = FindField(schema, path, table_name);
 		int32_t unused_id = 0;
-		auto target = MakeIcebergColumn(column.name, input.GetColumnType(), metadata.format_version, unused_id);
-		VerifyPromotion(metadata, column, target);
+		// a promotion the format version does not allow is reported as such, before the type is checked against it
+		auto target = MakeIcebergColumn(column.name, input.GetColumnType(),
+		                                std::max<int32_t>(metadata.format_version, 3), unused_id);
+		VerifyPromotion(metadata, column, target, input.GetColumnType().ToText());
+		if (metadata.format_version < 3) {
+			target = MakeIcebergColumn(column.name, input.GetColumnType(), metadata.format_version, unused_id);
+		}
 		column.type = target.type;
 		column.duckdb_type = target.duckdb_type;
 		column.write_default.reset();
@@ -3730,16 +4035,9 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	for (auto &column : schema.columns) {
 		RefreshDuckDBType(column);
 	}
-	int32_t schema_id = 0;
-	for (auto &existing : metadata.schemas) {
-		schema_id = std::max(schema_id, existing.first + 1);
-	}
-	schema.schema_id = schema_id;
 	rest_table.StageUpdates(transaction,
 	                        {requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id)},
-	                        {"{\"action\": \"add-schema\", \"schema\": " + SchemaToJSON(schema) +
-	                             ", \"last-column-id\": " + std::to_string(last_column_id) + "}",
-	                         "{\"action\": \"set-current-schema\", \"schema-id\": -1}"});
+	                        SchemaChangeUpdates(metadata, schema, last_column_id));
 }
 
 void IcebergRestSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
@@ -3774,20 +4072,21 @@ void IcebergRestSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &inp
 	} else {
 		column->doc.reset();
 	}
-	int32_t schema_id = 0;
-	for (auto &existing : metadata.schemas) {
-		schema_id = std::max(schema_id, existing.first + 1);
-	}
-	schema.schema_id = schema_id;
 	rest_table.StageUpdates(transaction,
 	                        {"{\"type\": \"assert-current-schema-id\", \"current-schema-id\": " +
 	                         std::to_string(metadata.current_schema_id) + "}"},
-	                        {"{\"action\": \"add-schema\", \"schema\": " + SchemaToJSON(schema) +
-	                             ", \"last-column-id\": " + std::to_string(metadata.last_column_id) + "}",
-	                         "{\"action\": \"set-current-schema\", \"schema-id\": -1}"});
+	                        SchemaChangeUpdates(metadata, schema, metadata.last_column_id));
 }
 
 } // namespace
+
+void VerifyTargetFileSize(const std::string &size) {
+	auto start = size.find_first_not_of(" \t");
+	if (start == std::string::npos || !std::isdigit(static_cast<unsigned char>(size[start]))) {
+		throw InvalidConfigurationException("Invalid format for 'write.target-file-size-bytes' (" + size +
+		                                    "), error: Memory must have a number (e.g. 1GB)");
+	}
+}
 
 std::vector<std::string> ParseQualifiedName(const std::string &name) {
 	std::vector<std::string> result;
@@ -3902,6 +4201,9 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 			throw InvalidInputException("Cannot call " + function + "() on a file/directory");
 		}
 		auto qualified = QualifyName(context, parts, true);
+		if (qualified.size() > 3) {
+			throw InvalidInputException("Too many identifiers in table name " + name);
+		}
 		if (qualified.size() == 3) {
 			auto rows = QueryInTransaction(
 			    context, "SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(qualified[0]) +

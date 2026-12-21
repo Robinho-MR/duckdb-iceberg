@@ -353,6 +353,14 @@ std::string EntryStatusToString(EntryStatus status);
 std::string FileContentToString(FileContent content);
 //! The text of a bound in the binary single-value serialization of the type of a field, nullopt if unreadable
 std::optional<std::string> DecodeIcebergBound(Factory &factory, const IcebergColumn &column, const std::string &bytes);
+//! The text of a lower or upper bound that files are pruned by, nullopt if it bounds nothing: a bound of the wrong size
+//! is unreadable, and a string bound cut inside a character is repaired - the lower bound to its valid prefix, the
+//! upper bound to that prefix with its last code point incremented
+std::optional<std::string> DecodeIcebergPruningBound(Factory &factory, const IcebergColumn &column,
+                                                     const std::string &bytes, bool upper);
+
+//! Throws if a write.target-file-size-bytes value cannot be a memory size, which needs a number first
+void VerifyTargetFileSize(const std::string &size);
 
 //===--------------------------------------------------------------------===//
 // Scan
@@ -423,7 +431,10 @@ IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, co
                                         int32_t spec_id, int32_t first_field_id);
 std::string PartitionSpecJSON(const IcebergPartitionSpec &spec);
 //! The JSON of the sort order of the keys of SORTED BY over a schema
-std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id);
+//! `default_order` and `default_null_order` are the values of the settings of the same name
+std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id,
+                          const std::string &default_order = "asc",
+                          const std::string &default_null_order = "nulls_last");
 //! The Iceberg type of the value of a partition field
 std::string PartitionResultIcebergType(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! The DuckDB type of the value of a partition field, as SQL
@@ -588,6 +599,12 @@ std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection 
 IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                        const IcebergManifestWithEntries &manifest, const std::string &path,
                                        const std::set<std::string> &removed, int64_t snapshot_id);
+//! Writes the live entries of `manifests`, which share the content, schema and spec of `table`, as one EXISTING
+//! manifest of `snapshot_id`; nullopt when they have none. It takes the place of the first in the manifest list.
+std::optional<IcebergWrittenManifest> MergeManifests(Context &context, Connection &connection,
+                                                     const IcebergTableWrite &table,
+                                                     const std::vector<const IcebergManifestWithEntries *> &manifests,
+                                                     const std::vector<std::string> &paths, int64_t snapshot_id);
 std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_version);
 //! The metadata JSON of a new table
 std::string TableMetadataJSON(const IcebergTableWrite &table, const std::vector<IcebergNewSnapshot> &snapshots,

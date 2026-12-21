@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 namespace iceberg_v2 {
 
@@ -31,6 +32,20 @@ public:
 		if (Peek() == '(') {
 			position++;
 			result.transform = Lower(first);
+			static constexpr const char *TRANSFORMS[] = {"identity", "bucket", "truncate", "year",
+			                                             "month",    "day",    "hour",     "void"};
+			auto known = false;
+			for (auto transform : TRANSFORMS) {
+				known = known || result.transform == transform;
+			}
+			if (!known) {
+				throw NotImplementedException("Unrecognized transform ('" + result.transform + "')");
+			}
+			SkipSpace();
+			if (Peek() == ')') {
+				// a function without arguments, e.g. random(), is no transform
+				throw NotImplementedException("Unrecognized transform ('" + result.transform + "')");
+			}
 			do {
 				SkipSpace();
 				if (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '-') {
@@ -81,6 +96,18 @@ private:
 	}
 
 	[[noreturn]] void Fail() const {
+		// an operator where a transform or column was expected
+		auto start = position;
+		while (start < sql.size() && std::isspace(static_cast<unsigned char>(sql[start]))) {
+			start++;
+		}
+		auto end = start;
+		while (end < sql.size() && std::strchr("+-*/%|&<>=!^~", sql[end])) {
+			end++;
+		}
+		if (end > start) {
+			throw NotImplementedException("Unrecognized transform ('" + sql.substr(start, end - start) + "')");
+		}
 		throw NotImplementedException("Unsupported partition key type: " + sql);
 	}
 
@@ -266,12 +293,13 @@ std::string PartitionSpecJSON(const IcebergPartitionSpec &spec) {
 	return "{\"spec-id\": " + std::to_string(spec.spec_id) + ", \"fields\": [" + fields + "]}";
 }
 
-std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id) {
+std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSchema &schema, int32_t order_id,
+                          const std::string &default_order, const std::string &default_null_order) {
 	std::string fields;
 	for (auto &item : keys) {
 		// an ORDER BY item: the key, then its direction and null order
 		auto key_sql = item;
-		std::string direction = "asc";
+		auto direction = Lower(default_order) == "desc" ? std::string("desc") : std::string("asc");
 		std::string null_order;
 		auto strip = [&](const std::string &suffix) {
 			if (key_sql.size() > suffix.size() && Lower(key_sql.substr(key_sql.size() - suffix.size())) == suffix) {
@@ -290,11 +318,20 @@ std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSch
 		}
 		if (strip(" desc")) {
 			direction = "desc";
-		} else {
-			strip(" asc");
+		} else if (strip(" asc")) {
+			direction = "asc";
 		}
 		if (null_order.empty()) {
-			null_order = "nulls-last";
+			auto mode = Lower(default_null_order);
+			if (mode == "nulls_first" || mode == "nulls first") {
+				null_order = "nulls-first";
+			} else if (mode == "nulls_first_on_asc_last_on_desc") {
+				null_order = direction == "asc" ? "nulls-first" : "nulls-last";
+			} else if (mode == "nulls_last_on_asc_first_on_desc") {
+				null_order = direction == "asc" ? "nulls-last" : "nulls-first";
+			} else {
+				null_order = "nulls-last";
+			}
 		}
 		auto key = KeyParser(key_sql).Parse();
 		auto transform = TransformOf(key);
@@ -396,19 +433,19 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 	if (transform == "identity") {
 		return column;
 	}
-	if (source && source->type == "timestamptz_ns") {
-		column = "CAST(" + column + " AS TIMESTAMPTZ)";
-	} else if (source && source->type == "timestamp_ns") {
-		column = "CAST(" + column + " AS TIMESTAMP)";
-	}
 	if (StartsWith(transform, "bucket")) {
 		return "iceberg_bucket(" + TransformParameter(transform) + ", " + column + ")";
 	}
 	if (StartsWith(transform, "truncate")) {
 		return "iceberg_truncate(" + TransformParameter(transform) + ", " + column + ")";
 	}
-	// temporal transforms are computed in UTC
-	auto utc = "make_timestamp(epoch_us(" + column + "))";
+	// temporal transforms are computed in UTC, from the microseconds rounded down: a cast to microseconds rounds
+	auto micros = "epoch_us(" + column + ")";
+	if (source && (source->type == "timestamptz_ns" || source->type == "timestamp_ns")) {
+		auto nanos = "epoch_ns(" + column + ")";
+		micros = "((" + nanos + " - ((" + nanos + " % 1000) + 1000) % 1000) // 1000)";
+	}
+	auto utc = "make_timestamp(" + micros + ")";
 	if (transform == "year") {
 		return "CAST(year(" + utc + ") - 1970 AS INTEGER)";
 	}
@@ -419,7 +456,7 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 		return "CAST(" + utc + " AS DATE)";
 	}
 	if (transform == "hour") {
-		return "CAST(floor(epoch_us(" + column + ") / 3600000000.0) AS INTEGER)";
+		return "CAST(floor(" + micros + " / 3600000000.0) AS INTEGER)";
 	}
 	throw NotImplementedException("Writing with the partition transform '" + transform + "' is not supported");
 }

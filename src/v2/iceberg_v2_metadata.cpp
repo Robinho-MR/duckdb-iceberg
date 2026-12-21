@@ -175,9 +175,11 @@ IcebergSnapshotScan IcebergResolvedTable::GetSnapshot(const IcebergOptions &opti
 		}
 		break;
 	case SnapshotSource::FROM_TIMESTAMP: {
-		auto now =
-		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+		// rounded as the TIMESTAMP_MS cast of the argument rounds, so now() never lies in the future
+		auto now_us =
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
 		        .count();
+		auto now = (now_us / 500 + 1) / 2;
 		if (options.snapshot_timestamp_ms > now) {
 			throw InvalidInputException("Can not time travel to '" + FormatTimestampMs(options.snapshot_timestamp_ms) +
 			                            "', it lies in the future (the current timestamp is '" +

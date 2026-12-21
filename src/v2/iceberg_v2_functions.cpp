@@ -782,6 +782,84 @@ std::optional<std::string> DecodeIcebergBound(Factory &factory, const IcebergCol
 	return DecodeBound(factory, column, bytes);
 }
 
+std::optional<std::string> DecodeIcebergPruningBound(Factory &factory, const IcebergColumn &column,
+                                                     const std::string &bytes, bool upper) {
+	auto &type = column.type;
+	auto size = bytes.size();
+	if (type == "string") {
+		auto prefix = ValidUTF8Prefix(bytes);
+		if (prefix.size() == size) {
+			return prefix;
+		}
+		// a writer cut the bound inside a character: the prefix bounds the values from below only
+		if (!upper) {
+			return prefix.empty() ? std::nullopt : std::optional<std::string>(prefix);
+		}
+		while (!prefix.empty()) {
+			idx_t last = prefix.size() - 1;
+			while (last > 0 && (static_cast<uint8_t>(prefix[last]) & 0xC0) == 0x80) {
+				last--;
+			}
+			auto lead = static_cast<uint8_t>(prefix[last]);
+			auto length = prefix.size() - last;
+			uint32_t code_point = length == 1 ? lead : lead & (0xFF >> (length + 1));
+			for (idx_t k = last + 1; k < prefix.size(); k++) {
+				code_point = (code_point << 6) | (static_cast<uint8_t>(prefix[k]) & 0x3F);
+			}
+			code_point++;
+			if (code_point >= 0xD800 && code_point <= 0xDFFF) {
+				code_point = 0xE000;
+			}
+			if (code_point <= 0x10FFFF) {
+				std::string encoded;
+				if (code_point < 0x80) {
+					encoded += static_cast<char>(code_point);
+				} else if (code_point < 0x800) {
+					encoded += static_cast<char>(0xC0 | (code_point >> 6));
+					encoded += static_cast<char>(0x80 | (code_point & 0x3F));
+				} else if (code_point < 0x10000) {
+					encoded += static_cast<char>(0xE0 | (code_point >> 12));
+					encoded += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
+					encoded += static_cast<char>(0x80 | (code_point & 0x3F));
+				} else {
+					encoded += static_cast<char>(0xF0 | (code_point >> 18));
+					encoded += static_cast<char>(0x80 | ((code_point >> 12) & 0x3F));
+					encoded += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
+					encoded += static_cast<char>(0x80 | (code_point & 0x3F));
+				}
+				return prefix.substr(0, last) + encoded;
+			}
+			// U+10FFFF has no successor: carry to the code point before it
+			prefix.resize(last);
+		}
+		return std::nullopt;
+	}
+	bool valid;
+	if (type == "boolean") {
+		valid = size == 1;
+	} else if (type == "int" || type == "date" || type == "float") {
+		valid = size == 4;
+	} else if (type == "long" || type == "double" || StartsWith(type, "timestamp")) {
+		// a field promoted from int, float or date keeps the 4 bytes of its old bounds
+		valid = size == 8 || size == 4;
+	} else if (type == "time") {
+		valid = size == 8;
+	} else if (type == "uuid") {
+		valid = size == 16;
+	} else if (StartsWith(type, "decimal")) {
+		valid = size >= 1 && size <= 16;
+	} else if (type == "binary" || StartsWith(type, "fixed")) {
+		// bytes compare unsigned and lexicographically, so a truncated bound bounds as it is
+		valid = true;
+	} else {
+		valid = false;
+	}
+	if (!valid) {
+		return std::nullopt;
+	}
+	return DecodeBound(factory, column, bytes);
+}
+
 void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_metadata", MetadataBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_snapshots", SnapshotsBindReplace, false);

@@ -105,7 +105,9 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 		return {"geometry(" + iceberg_crs + ")", "GEOMETRY(" + SQLString(crs) + ")", 3};
 	}
 	default:
-		throw InvalidInputException("Column type " + type.ToText() + " is not a valid Iceberg Type.");
+		// the type name without its parameters, e.g. ENUM
+		auto name = type.ToText();
+		throw InvalidInputException("Column type " + name.substr(0, name.find('(')) + " is not a valid Iceberg Type.");
 	}
 }
 
@@ -126,11 +128,11 @@ IcebergColumn MakeColumn(const std::string &name, const LogicalType &type, int32
 		column.duckdb_type = "STRUCT(" + children + ")";
 		break;
 	}
-	case LogicalTypeId::LIST:
-	case LogicalTypeId::ARRAY: {
+	case LogicalTypeId::ARRAY:
+		throw InvalidConfigurationException("Array type not supported in Iceberg type. Please cast to LIST");
+	case LogicalTypeId::LIST: {
 		column.type = "list";
-		auto child_type = type.GetTypeId() == LogicalTypeId::LIST ? type.GetListChildType() : type.GetArrayChildType();
-		column.children.push_back(MakeColumn("element", child_type, next_id, minimum));
+		column.children.push_back(MakeColumn("element", type.GetListChildType(), next_id, minimum));
 		column.duckdb_type = column.children[0].duckdb_type + "[]";
 		break;
 	}
@@ -219,29 +221,47 @@ struct MetricsField {
 	std::string type;
 };
 
+//! A write.metadata.metrics mode in lower case, validated as Iceberg's MetricsModes parses it
+std::string ParseMetricsMode(const std::string &raw) {
+	auto mode = Lower(raw);
+	if (mode == "none" || mode == "counts" || mode == "full") {
+		return mode;
+	}
+	if (StartsWith(mode, "truncate(") && mode.size() > 10 && mode.back() == ')') {
+		auto inner = mode.substr(9, mode.size() - 10);
+		auto digits = !inner.empty() && inner.find_first_not_of("0123456789") == std::string::npos;
+		if (!digits || inner.size() > 9 || std::stoll(inner) <= 0) {
+			throw InvalidConfigurationException("Invalid metrics mode '" + raw +
+			                                    "': truncate length must be a positive integer");
+		}
+		return "truncate(" + std::to_string(std::stoll(inner)) + ")";
+	}
+	throw InvalidConfigurationException("Invalid write.metadata.metrics mode '" + raw +
+	                                    "': expected 'none', 'counts', 'truncate(<n>)', or 'full'");
+}
+
+//! Containers get counts of their own; fields in a list or map get no NaN counts, as Iceberg's Java writer
 void CollectMetricsFields(const IcebergColumn &column, const std::string &stats_prefix, const std::string &name_prefix,
                           const std::map<std::string, std::string> &properties, const std::string &default_mode,
-                          std::vector<MetricsField> &result) {
+                          bool in_collection, std::vector<MetricsField> &result) {
 	auto stats_key = stats_prefix + SQLIdentifier(column.name);
 	auto full_name = name_prefix + column.name;
-	if (column.type == "list" || column.type == "map") {
-		return;
-	}
-	if (column.type == "struct") {
-		for (auto &child : column.children) {
-			CollectMetricsFields(child, stats_key + ".", full_name + ".", properties, default_mode, result);
-		}
-		return;
-	}
 	auto mode = default_mode;
 	auto entry = properties.find("write.metadata.metrics.column." + full_name);
 	if (entry != properties.end()) {
-		mode = Lower(entry->second);
+		mode = ParseMetricsMode(entry->second);
+	}
+	if (column.type == "struct" || column.type == "list" || column.type == "map") {
+		auto collection = in_collection || column.type != "struct";
+		for (auto &child : column.children) {
+			CollectMetricsFields(child, stats_key + ".", full_name + ".", properties, default_mode, collection, result);
+		}
 	}
 	if (mode == "none") {
 		return;
 	}
-	result.push_back({column.id, stats_key, column.type == "float" || column.type == "double", mode, column.type});
+	auto floating = !in_collection && (column.type == "float" || column.type == "double");
+	result.push_back({column.id, stats_key, floating, mode, column.type});
 }
 
 //! The column statistics a parquet COPY ... (RETURN_STATS) reports, from its MAP(VARCHAR, MAP(VARCHAR, VARCHAR))
@@ -270,9 +290,9 @@ std::map<std::string, std::map<std::string, std::string>> StatisticsFromValue(co
 std::vector<MetricsField> DataMetricsFields(const IcebergTableWrite &table) {
 	std::vector<MetricsField> metrics;
 	auto entry = table.properties.find("write.metadata.metrics.default");
-	auto mode = entry != table.properties.end() ? Lower(entry->second) : std::string("truncate(16)");
+	auto mode = entry != table.properties.end() ? ParseMetricsMode(entry->second) : std::string("truncate(16)");
 	for (auto &column : table.schema.columns) {
-		CollectMetricsFields(column, "", "", table.properties, mode, metrics);
+		CollectMetricsFields(column, "", "", table.properties, mode, false, metrics);
 	}
 	return metrics;
 }
@@ -543,6 +563,23 @@ std::optional<std::string> TruncateString(const std::string &text, int64_t lengt
 	return std::nullopt;
 }
 
+//! A string bound truncated to at most `max_bytes` bytes on a code point boundary, as the original's partition
+//! summaries are; nullopt for an upper bound with no representable truncation
+std::optional<std::string> TruncateStringBytes(const std::string &text, idx_t max_bytes, bool upper) {
+	if (text.size() <= max_bytes) {
+		return text;
+	}
+	auto length = max_bytes;
+	while (length > 0 && (static_cast<uint8_t>(text[length]) & 0xC0) == 0x80) {
+		length--;
+	}
+	auto code_points = DecodeUTF8(text.substr(0, length));
+	if (!code_points) {
+		return std::nullopt;
+	}
+	return TruncateString(text, static_cast<int64_t>(code_points->size()), upper);
+}
+
 std::optional<std::string> TruncateBinary(std::string bytes, int64_t length, bool upper) {
 	if (length < 0 || bytes.size() <= static_cast<idx_t>(length)) {
 		return bytes;
@@ -574,6 +611,15 @@ std::optional<std::string> EncodeBound(const MetricsField &field, const std::str
 		truncate = std::stoll(field.mode.substr(9));
 	} else if (field.mode != "full") {
 		return std::nullopt;
+	}
+	if (text == "infinity" || text == "-infinity") {
+		// as the original: Iceberg has no representation of infinite dates and timestamps
+		if (type == "date" || type == "timestamptz") {
+			throw ConversionException("Cannot write infinity/-infinity for date type");
+		}
+		if (type == "timestamp" || type == "timestamp_ns" || type == "timestamptz_ns") {
+			throw ConversionException("Cannot write infinity/-infinity for " + type + " type");
+		}
 	}
 	try {
 		if (type == "boolean") {
@@ -657,6 +703,11 @@ std::string BoundsMap(const std::vector<MetricsField> &fields, const IcebergData
 		entries = "2147483546: " + BlobLiteral(*file.referenced_data_file);
 	} else {
 		for (auto &field : fields) {
+			if (field.type == "uuid") {
+				// as the original: Java compares UUIDs as two signed longs and parquet as unsigned bytes, so the
+				// extrema of a file do not bound it for both
+				continue;
+			}
 			auto stats = file.statistics.find(field.stats_key);
 			if (stats == file.statistics.end()) {
 				continue;
@@ -1277,6 +1328,8 @@ static std::vector<IcebergPartitionSummary> PartitionSummaries(Connection &conne
 			text = "epoch_us(" + value + ")::VARCHAR";
 		} else if (type == "timestamp_ns" || type == "timestamptz_ns") {
 			text = "epoch_ns(" + value + ")::VARCHAR";
+		} else if (type == "binary" || StartsWith(type, "fixed")) {
+			text = "hex(" + value + ")";
 		}
 		select += std::string(select.empty() ? "" : ", ") + "bool_or(" + value + " IS NULL), " +
 		          (floating ? "coalesce(bool_or(isnan(" + value + ")), false)" : std::string("false")) + ", arg_min(" +
@@ -1341,11 +1394,19 @@ static std::vector<IcebergPartitionSummary> PartitionSummaries(Connection &conne
 			} catch (std::exception &) {
 				return std::nullopt;
 			}
+			if (type == "string") {
+				return TruncateStringBytes(string, 16, upper);
+			}
 			MetricsField field {0, std::string(), type == "float" || type == "double", "full", type};
 			return EncodeBound(field, string, upper);
 		};
 		summary.lower_bound = encode(row[i * 4 + 2], false);
 		summary.upper_bound = encode(row[i * 4 + 3], true);
+		// null bounds say a field holds only nulls and NaNs: when a bound of other values is unavailable, the
+		// manifest gets no summaries at all, as a partial list would lose the positions of the fields
+		if ((!row[i * 4 + 2].IsNull() && !summary.lower_bound) || (!row[i * 4 + 3].IsNull() && !summary.upper_bound)) {
+			return {};
+		}
 		result.push_back(std::move(summary));
 	}
 	return result;
@@ -1439,19 +1500,12 @@ std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection 
 	return result;
 }
 
-IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
-                                       const IcebergManifestWithEntries &manifest, const std::string &path,
-                                       const std::set<std::string> &removed, int64_t snapshot_id) {
+//! The live entries of `manifest` as a query of manifest entries: those of the `removed` paths DELETED by
+//! `snapshot_id`, the others EXISTING with their sequence numbers and row ids. Adds them to the counts of `result`.
+static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const IcebergManifestWithEntries &manifest,
+                                         const std::string &path, const std::set<std::string> &removed,
+                                         int64_t snapshot_id, IcebergWrittenManifest &result) {
 	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
-	IcebergWrittenManifest result;
-	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
-	result.snapshot_id = snapshot_id;
-	result.partition_spec_id = table.spec.spec_id;
-	result.content = deletes ? 1 : 0;
-	result.partitions = manifest.manifest.partitions;
-	result.rewritten = true;
-	result.replaces = manifest.manifest.manifest_path;
-	// the live entries keep their snapshot, sequence numbers and row ids, which they may have inherited
 	std::string entries;
 	std::optional<int64_t> min_sequence_number;
 	for (auto &entry : manifest.entries) {
@@ -1474,9 +1528,11 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
 		           std::to_string(entry.sequence_number) + ", " + std::to_string(entry.file_sequence_number) + ", " +
 		           (file.first_row_id ? std::to_string(*file.first_row_id) : std::string("NULL")) + ")";
 	}
-	result.min_sequence_number = min_sequence_number.value_or(manifest.manifest.min_sequence_number);
+	auto min_sequence = min_sequence_number.value_or(manifest.manifest.min_sequence_number);
+	result.min_sequence_number =
+	    result.min_sequence_number == 0 ? min_sequence : std::min(result.min_sequence_number, min_sequence);
 	if (entries.empty()) {
-		throw InternalException("The manifest " + manifest.manifest.manifest_path + " has no live entries to rewrite");
+		return std::string();
 	}
 	auto field_type = [&](const std::string &name) -> std::optional<LogicalTypeId> {
 		for (auto &field : manifest.data_file_fields) {
@@ -1540,14 +1596,76 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
 		}
 		data_file += (data_file.empty() ? "" : ", ") + SQLString(name) + ": " + value;
 	}
-	auto query = "SELECT m.status::INTEGER AS status, m.snapshot_id::BIGINT AS snapshot_id, m.sequence_number::BIGINT "
-	             "AS sequence_number, m.file_sequence_number::BIGINT AS file_sequence_number, {" +
-	             data_file + "} AS data_file FROM read_avro(" + SQLString(path) + ") a JOIN (VALUES " + entries +
-	             ") m(file_path, status, snapshot_id, sequence_number, file_sequence_number, first_row_id) ON "
-	             "a.data_file.file_path = m.file_path WHERE a.status <> 2";
+	return "SELECT m.status::INTEGER AS status, m.snapshot_id::BIGINT AS snapshot_id, m.sequence_number::BIGINT "
+	       "AS sequence_number, m.file_sequence_number::BIGINT AS file_sequence_number, {" +
+	       data_file + "} AS data_file FROM read_avro(" + SQLString(path) + ") a JOIN (VALUES " + entries +
+	       ") m(file_path, status, snapshot_id, sequence_number, file_sequence_number, first_row_id) ON "
+	       "a.data_file.file_path = m.file_path WHERE a.status <> 2";
+}
+
+IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
+                                       const IcebergManifestWithEntries &manifest, const std::string &path,
+                                       const std::set<std::string> &removed, int64_t snapshot_id) {
+	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
+	IcebergWrittenManifest result;
+	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.snapshot_id = snapshot_id;
+	result.partition_spec_id = table.spec.spec_id;
+	result.content = deletes ? 1 : 0;
+	result.partitions = manifest.manifest.partitions;
+	result.rewritten = true;
+	result.replaces = manifest.manifest.manifest_path;
+	auto query = RewrittenEntriesQuery(table, manifest, path, removed, snapshot_id, result);
+	if (query.empty()) {
+		throw InternalException("The manifest " + manifest.manifest.manifest_path + " has no live entries to rewrite");
+	}
 	auto sql = "COPY (" + query + ") TO " + SQLString(result.path) + " (" + ManifestCopyOptions(table, deletes) + ")";
 	FetchAll(connection.Execute(sql));
 	result.length = static_cast<int64_t>(FileSize(context, result.path));
+	return result;
+}
+
+std::optional<IcebergWrittenManifest> MergeManifests(Context &context, Connection &connection,
+                                                     const IcebergTableWrite &table,
+                                                     const std::vector<const IcebergManifestWithEntries *> &manifests,
+                                                     const std::vector<std::string> &paths, int64_t snapshot_id) {
+	auto deletes = manifests[0]->manifest.content == ManifestContent::DELETES;
+	IcebergWrittenManifest result;
+	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.snapshot_id = snapshot_id;
+	result.partition_spec_id = table.spec.spec_id;
+	result.content = deletes ? 1 : 0;
+	result.rewritten = true;
+	result.replaces = manifests[0]->manifest.manifest_path;
+	std::string query;
+	for (idx_t i = 0; i < manifests.size(); i++) {
+		auto &manifest = *manifests[i];
+		if (!deletes && table.format_version >= 3 && manifest.manifest.first_row_id) {
+			result.first_row_id = std::min(result.first_row_id.value_or(*manifest.manifest.first_row_id),
+			                               *manifest.manifest.first_row_id);
+		}
+		auto part = RewrittenEntriesQuery(table, manifest, paths[i], {}, snapshot_id, result);
+		if (!part.empty()) {
+			query += (query.empty() ? "" : " UNION ALL ") + part;
+		}
+	}
+	if (query.empty()) {
+		return std::nullopt;
+	}
+	auto sql = "COPY (" + query + ") TO " + SQLString(result.path) + " (" + ManifestCopyOptions(table, deletes) + ")";
+	FetchAll(connection.Execute(sql));
+	result.length = static_cast<int64_t>(FileSize(context, result.path));
+	// the partition summaries of the merged entries, against the spec of the manifests
+	std::string tuple;
+	for (idx_t i = 0; i < table.spec.fields.size(); i++) {
+		tuple += (tuple.empty() ? "" : ", ") + SQLString(table.spec.fields[i].name) +
+		         ": struct_extract_at(data_file.partition, " + std::to_string(i + 1) + ")";
+	}
+	if (!tuple.empty()) {
+		result.partitions = PartitionSummaries(
+		    connection, table,
+		    "(SELECT {" + tuple + "} AS partition_tuple FROM read_avro(" + SQLString(result.path) + "))", nullptr, "");
+	}
 	return result;
 }
 
@@ -1739,6 +1857,7 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 				}
 				target = data_dir;
 				auto &size = target_size->second;
+				VerifyTargetFileSize(size);
 				auto digits = !size.empty() && size.find_first_not_of("0123456789") == std::string::npos;
 				options += ", FILE_SIZE_BYTES " + (digits ? size : SQLString(size)) +
 				           ", FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
