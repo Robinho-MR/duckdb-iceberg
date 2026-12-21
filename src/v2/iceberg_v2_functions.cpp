@@ -211,6 +211,8 @@ std::string OptionalLiteral(const std::map<int32_t, int64_t> &metrics, int32_t f
 	return entry == metrics.end() ? "NULL" : std::to_string(entry->second);
 }
 
+std::string BytesLiteral(const std::string &bytes);
+
 void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
@@ -244,6 +246,10 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 						auto found = bounds.find(field.id);
 						if (found == bounds.end()) {
 							return std::string("NULL");
+						}
+						if (field.type == "variant") {
+							// a parquet-variant object of the leaf bounds keyed by JSON path, shown as its VARIANT
+							return "TRY(variant_bytes_to_variant(" + BytesLiteral(found->second) + ")::VARCHAR)";
 						}
 						auto text = DecodeBound(factory, field, found->second);
 						return text ? SQLString(*text) : std::string("NULL");

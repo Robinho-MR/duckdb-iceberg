@@ -96,6 +96,9 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "Bodies longer than this are truncated with a trailing '... "
 	               "(truncated)' marker. Set to 0 to omit "
 	               "the body.");
+	RegisterOption(extension, factory, "iceberg_test_disable_file_pruning", "BOOLEAN", boolean(false),
+	               "DEBUG SETTING: skip the manifest and data file pruning of filter pushdown, to compare results "
+	               "with and without it");
 	RegisterOption(extension, factory, "iceberg_equality_delete_fast_filter", "BOOLEAN", boolean(true),
 	               "Apply byte-comparable equality deletes through a shared "
 	               "columnar flat hash filter instead of a "

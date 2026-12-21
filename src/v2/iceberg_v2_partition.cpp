@@ -421,15 +421,21 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 	for (auto &name : SourcePath(field, schema)) {
 		column += (column.empty() ? "" : ".") + SQLIdentifier(name);
 	}
-	auto &transform = field.transform;
-	if (transform == "void") {
-		return "CAST(NULL AS " + PartitionResultType(field, schema) + ")";
-	}
 	// the column as the table stores it, also when a CREATE TABLE ... AS writes a query of other types
 	auto source = schema.FindColumn(field.source_id);
 	if (source && source->children.empty()) {
 		column = "CAST(" + column + " AS " + source->duckdb_type + ")";
 	}
+	return PartitionTransformExpression(field, schema, column);
+}
+
+std::string PartitionTransformExpression(const IcebergPartitionField &field, const IcebergSchema &schema,
+                                         const std::string &column) {
+	auto &transform = field.transform;
+	if (transform == "void") {
+		return "CAST(NULL AS " + PartitionResultType(field, schema) + ")";
+	}
+	auto source = schema.FindColumn(field.source_id);
 	if (transform == "identity") {
 		return column;
 	}

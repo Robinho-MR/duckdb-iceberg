@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <set>
 
 #include <algorithm>
@@ -518,10 +519,16 @@ std::string IcebergPrimitiveToDuckDB(const std::string &type) {
 			return entry.second;
 		}
 	}
+	if (StartsWith(type, "fixed[") && type.size() > 7 && type.back() == ']') {
+		auto length = type.substr(6, type.size() - 7);
+		if (length.find_first_not_of("0123456789") != std::string::npos || length.size() > 10 ||
+		    std::stoll(length) > std::numeric_limits<int32_t>::max()) {
+			throw InvalidConfigurationException("Invalid fixed type length: " + type);
+		}
+		return "ICEBERG_FIXED(" + length + ")";
+	}
 	if (StartsWith(type, "fixed")) {
-		// Without parameterized extension types, a fixed-length binary is read as a
-		// BLOB
-		return "BLOB";
+		throw InvalidConfigurationException("Invalid fixed type format: " + type);
 	}
 	if (StartsWith(type, "decimal")) {
 		auto start = type.find('(');
@@ -556,6 +563,7 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		throw InvalidConfigurationException("Iceberg metadata is not a JSON object");
 	}
 	IcebergTableMetadata metadata;
+	metadata.metadata_json = json;
 	metadata.format_version = static_cast<int32_t>(GetRequiredInt(root, "format-version", "TableMetadata"));
 	if (metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
 		throw NotImplementedException("Iceberg format-version " + std::to_string(metadata.format_version) +

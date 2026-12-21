@@ -671,8 +671,21 @@ public:
 	}
 
 	void Commit(Context &context) override;
-	void Rollback(Context &) override {
+	void Rollback(Context &context) override {
+		ReleaseTableEntries();
+		CleanupWrittenFiles(context);
 	}
+	//! Records files a statement of the transaction wrote for a table, which a rollback deletes
+	void AddWrittenFiles(const TableKey &key, const std::vector<std::string> &paths) {
+		std::lock_guard<std::mutex> guard(written_lock);
+		auto &files = written_files[key];
+		for (auto &path : paths) {
+			if (std::find(files.begin(), files.end(), path) == files.end()) {
+				files.push_back(path);
+			}
+		}
+	}
+	void CleanupWrittenFiles(Context &context);
 
 	//! Makes the changes of a statement to a table part of the transaction, and the transaction see them
 	void StageUpdates(IcebergRestSchema &schema, const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
@@ -697,6 +710,11 @@ public:
 	//! What the transaction changes: updates of tables, or the drop or rename of one table
 	Change change = Change::NONE;
 	std::map<TableKey, PendingTable> pending;
+	std::mutex written_lock;
+	//! The files the statements of the transaction wrote, by table
+	std::map<TableKey, std::vector<std::string>> written_files;
+	//! Once a commit was sent, its outcome may be unknown: a rollback keeps the files it would reference
+	bool commit_attempted = false;
 	//! The table dropped or renamed, and its new name
 	TableKey changed_table;
 	std::vector<std::string> changed_levels;
@@ -711,6 +729,19 @@ public:
 	    schema_properties;
 	//! The changes of the statement running, by table
 	std::map<TableKey, IcebergStatementChanges> statement_changes;
+
+	//! A table entry the transaction uses: by schema and entry key, the table and its state, and the statement of the
+	//! connection that last used it
+	struct EntryUse {
+		std::string name;
+		std::string version;
+		const void *counter = nullptr;
+		idx_t statement = 0;
+	};
+	std::mutex entry_lock;
+	std::map<std::pair<IcebergRestSchema *, std::string>, EntryUse> entry_uses;
+	//! Gives up the table entries the transaction used
+	void ReleaseTableEntries();
 
 private:
 	IcebergRestDatabase &database;
@@ -792,17 +823,31 @@ public:
 	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
 	IcebergRestDatabase &GetRestDatabase();
-	VirtualTableEntry &GetTableEntry(Context &context, const std::string &name,
+	//! The entry of a state of a table, which the transaction uses until it ends or a later statement of the same
+	//! connection uses a newer state of the table
+	VirtualTableEntry &GetTableEntry(Context &context, IcebergRestTransaction &transaction, const std::string &name,
 	                                 const std::shared_ptr<LoadedTable> &loaded, const IcebergOptions &options);
+	//! A transaction no longer uses the entry: it is dropped unless another one uses it, or it is the entry of the
+	//! table used last
+	void ReleaseTableEntry(const std::string &key);
 
 	std::vector<std::string> levels;
 	std::string encoded;
 
 private:
+	struct CachedTableEntry {
+		std::unique_ptr<IcebergRestTable> entry;
+		//! The transactions using the entry
+		idx_t users = 0;
+		//! When a transaction last took the entry, to keep only the table's latest one when no transaction uses it
+		idx_t last_use = 0;
+	};
+	void DropUnusedEntries(const std::string &name);
+
 	std::mutex lock;
-	//! Entries by table name, metadata location and snapshot: an entry outlives
-	//! the transactions it is used in
-	std::map<std::string, std::unique_ptr<IcebergRestTable>> entries;
+	//! Entries by table name, state of the table, snapshot and schema
+	std::map<std::string, CachedTableEntry> entries;
+	idx_t use_clock = 0;
 };
 
 class IcebergRestDatabase : public VirtualDatabase {
@@ -845,6 +890,8 @@ public:
 	std::string database_name;
 	//! Whether the catalog commits changes of several tables at once
 	bool multi_table_commit = true;
+	//! Whether a transaction that rolls back deletes the files it wrote; AWS catalogs reject deletes
+	bool remove_files_on_delete = true;
 
 private:
 	std::mutex lock;
@@ -900,6 +947,8 @@ OptionLayer ConfigOptionLayer(yyjson_val *section) {
 	                                           {"namespace_separator", "namespace_separator"},
 	                                           {"prefix", "prefix"},
 	                                           {"encode_entire_prefix", "encode_entire_prefix"},
+	                                           {"s3.delete-enabled", "remove_files_on_delete"},
+	                                           {"remove_files_on_delete", "remove_files_on_delete"},
 	                                           {"default_region", "default_region"}};
 	size_t index, max;
 	yyjson_val *key, *value;
@@ -1126,10 +1175,14 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	if (auto disable = input.GetOption("disable_multi_table_commit")) {
 		disable_multi_table_commit = !disable->IsNull() && disable->Get<bool>();
 	}
+	// the catalog's /config may set it as s3.delete-enabled; AWS catalogs reject deletes, unless ATTACH says otherwise
+	auto remove_files = input.GetOption("remove_files_on_delete");
+	if (remove_files) {
+		client["remove_files_on_delete"] = !remove_files->IsNull() && OptionBool(*remove_files) ? "true" : "false";
+	}
 	// Options of writes this implementation does not use
-	for (auto name :
-	     {"remove_files_on_delete", "skip_create_table_metadata_updates", "default_table_location_from_namespace",
-	      "use_metadata_location", "table_resolution", "max_table_staleness"}) {
+	for (auto name : {"skip_create_table_metadata_updates", "default_table_location_from_namespace",
+	                  "use_metadata_location", "table_resolution", "max_table_staleness"}) {
 		input.GetOption(name);
 	}
 	if (auto encode = input.GetOption("encode_entire_prefix")) {
@@ -1255,6 +1308,11 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	}
 	if (auto encode = LayerValue(resolved, "encode_entire_prefix")) {
 		options.encode_entire_prefix = Lower(*encode) == "true";
+	}
+	if (set_stage_create_tables && !remove_files) {
+		remove_files_on_delete = false;
+	} else if (auto remove = LayerValue(resolved, "remove_files_on_delete")) {
+		remove_files_on_delete = Lower(*remove) == "true";
 	}
 	if (auto separator = LayerValue(resolved, "namespace_separator")) {
 		options.namespace_separator = UrlDecode(*separator);
@@ -1599,8 +1657,8 @@ IcebergOptions AtClauseOptions(const AtClause *at_clause) {
 	return options;
 }
 
-VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, const std::string &name,
-                                                    const std::shared_ptr<LoadedTable> &loaded,
+VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRestTransaction &transaction,
+                                                    const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
                                                     const IcebergOptions &options) {
 	auto snapshot = loaded->table.GetSnapshot(options);
 	// a time travel to the current snapshot still reads with the snapshot's schema, which an ALTER may have changed
@@ -1608,8 +1666,41 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, const std:
 	auto key = name + "\n" + loaded->version + "\n" +
 	           std::to_string(snapshot.snapshot ? snapshot.snapshot->snapshot_id : -1) + "\n" +
 	           std::to_string(snapshot.schema_id) + (latest ? "\nlatest" : "\npinned");
+	auto &counter = context.GetOrCreateState<IcebergStatementCounter>(
+	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
+	idx_t statement = counter.count;
+	std::lock_guard<std::mutex> use_guard(transaction.entry_lock);
 	std::lock_guard<std::mutex> guard(lock);
-	auto &entry = entries[key];
+	// a statement of the connection after the one that last used an older state of the table no longer uses it
+	std::vector<std::string> superseded;
+	for (auto &use : transaction.entry_uses) {
+		if (use.first.first == this && use.second.name == name && use.second.version != loaded->version &&
+		    use.second.counter == &counter && use.second.statement < statement) {
+			superseded.push_back(use.first.second);
+		}
+	}
+	for (auto &old_key : superseded) {
+		transaction.entry_uses.erase(std::make_pair(this, old_key));
+		auto old_entry = entries.find(old_key);
+		if (old_entry != entries.end() && old_entry->second.users > 0) {
+			old_entry->second.users--;
+		}
+	}
+	auto &cached = entries[key];
+	cached.last_use = ++use_clock;
+	auto use = transaction.entry_uses.find(std::make_pair(this, key));
+	if (use == transaction.entry_uses.end()) {
+		cached.users++;
+		use = transaction.entry_uses.emplace(std::make_pair(this, key), IcebergRestTransaction::EntryUse()).first;
+		use->second.name = name;
+		use->second.version = loaded->version;
+	}
+	use->second.counter = &counter;
+	use->second.statement = statement;
+	if (!superseded.empty()) {
+		DropUnusedEntries(name);
+	}
+	auto &entry = cached.entry;
 	if (!entry) {
 		auto &factory = context.GetFactory();
 		auto &schema = loaded->table.metadata.GetSchema(snapshot.schema_id);
@@ -1659,8 +1750,51 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, const std:
 			pinned.snapshot_id = snapshot.snapshot->snapshot_id;
 		}
 		entry = std::make_unique<IcebergRestTable>(*this, info, name, loaded, pinned);
+		context.Log(LogLevel::LOG_DEBUG,
+		            "Iceberg catalog entries: " + std::to_string(entries.size()) + " cached in schema '" +
+		                std::string(GetName()) + "' after creating the entry of table '" + name + "'",
+		            "Iceberg");
 	}
 	return *entry;
+}
+
+void IcebergRestSchema::ReleaseTableEntry(const std::string &key) {
+	std::lock_guard<std::mutex> guard(lock);
+	auto entry = entries.find(key);
+	if (entry == entries.end()) {
+		return;
+	}
+	if (entry->second.users > 0) {
+		entry->second.users--;
+	}
+	if (!entry->second.entry) {
+		// creating the entry failed
+		if (entry->second.users == 0) {
+			entries.erase(entry);
+		}
+		return;
+	}
+	DropUnusedEntries(entry->second.entry->name);
+}
+
+void IcebergRestSchema::DropUnusedEntries(const std::string &name) {
+	// the table's entry used last stays, so that the next statement reading the same state of the table reuses it
+	std::string keep;
+	idx_t keep_use = 0;
+	for (auto &entry : entries) {
+		if (entry.second.entry && entry.second.entry->name == name && entry.second.last_use >= keep_use) {
+			keep = entry.first;
+			keep_use = entry.second.last_use;
+		}
+	}
+	for (auto entry = entries.begin(); entry != entries.end();) {
+		if (entry->second.users == 0 && entry->first != keep && entry->second.entry &&
+		    entry->second.entry->name == name) {
+			entry = entries.erase(entry);
+		} else {
+			++entry;
+		}
+	}
 }
 
 VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
@@ -1671,7 +1805,7 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 	if (!loaded) {
 		return nullptr;
 	}
-	return &GetTableEntry(context, name, loaded, AtClauseOptions(input.GetAtClause()));
+	return &GetTableEntry(context, transaction, name, loaded, AtClauseOptions(input.GetAtClause()));
 }
 
 void IcebergRestSchema::ListTables(TableListInput &input) {
@@ -1711,7 +1845,7 @@ void IcebergRestSchema::ListTables(TableListInput &input) {
 			continue;
 		}
 		if (loaded) {
-			input.Add(GetTableEntry(context, name, loaded, IcebergOptions()));
+			input.Add(GetTableEntry(context, transaction, name, loaded, IcebergOptions()));
 		}
 	}
 }
@@ -1940,6 +2074,9 @@ void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, c
 	input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, identity_only));
 }
 
+//! The write.target-file-size-bytes of the spec
+constexpr int64_t DEFAULT_TARGET_FILE_SIZE_BYTES = 512LL * 1024 * 1024;
+
 //! Declares the write stage of an insert: parquet files with the field ids of
 //! the schema in a directory
 void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const IcebergPartitionSpec &spec,
@@ -1953,19 +2090,36 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("{uuidv7}")));
 	input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
 	input.SetWriteOption("FIELD_IDS", ParquetFieldIdsValue(factory, schema));
+	// files roll over at the target size, partitioned or not, by default at the 512MB of the spec
 	auto target_size = properties.find("write.target-file-size-bytes");
-	if (target_size != properties.end() && !partitioned) {
+	if (target_size != properties.end()) {
 		auto &size = target_size->second;
 		VerifyTargetFileSize(size);
 		auto digits = !size.empty() && size.find_first_not_of("0123456789") == std::string::npos;
 		input.SetWriteOption("FILE_SIZE_BYTES", digits ? Value::Create(factory, static_cast<int64_t>(std::stoll(size)))
 		                                               : Value::Create(factory, varchar_t(size)));
+	} else {
+		input.SetWriteOption("FILE_SIZE_BYTES", Value::Create(factory, DEFAULT_TARGET_FILE_SIZE_BYTES));
+	}
+	auto partitioned_paths = properties.find("write.object-storage.partitioned-paths");
+	if (partitioned && partitioned_paths != properties.end()) {
+		// without partitioned paths the files of every partition are written flat into the data directory
+		input.SetWriteOption(
+		    "HIVE_FILE_PATTERN",
+		    Value::Create(factory, varchar_t(partitioned_paths->second)).Cast(factory, factory.ParseType("BOOLEAN")));
 	}
 	for (auto &option : ParquetPropertyOptions(schema, properties)) {
 		input.SetWriteOption(option.first, Value::Create(factory, varchar_t(option.second)));
 	}
+	// as the original, the property is cast to BOOLEAN, which refuses values that are not one
+	auto shred_properties = properties;
+	auto shred = shred_properties.find("write.parquet.shred-variants");
+	if (shred != shred_properties.end()) {
+		auto shred_value = Value::Create(factory, varchar_t(shred->second)).Cast(factory, factory.ParseType("BOOLEAN"));
+		shred->second = !shred_value.IsNull() && shred_value.Get<bool>() ? "true" : "false";
+	}
 	std::vector<std::pair<std::string, Value>> unshredded;
-	if (!UnshreddedVariants(schema, properties).empty()) {
+	if (!UnshreddedVariants(schema, shred_properties).empty()) {
 		for (auto &column : schema.columns) {
 			if (column.type == "variant") {
 				unshredded.emplace_back(column.name, Value::Create(factory, varchar_t("VARIANT")));
@@ -2152,6 +2306,11 @@ public:
 			written.statistics = file.column_statistics;
 			written.partition =
 			    PartitionValues(spec, schema, file.column_statistics, file.partition_keys, file.row_count);
+			input.GetContext().Log(LogLevel::LOG_INFO,
+			                       "Iceberg INSERT, wrote data_file '" + written.path +
+			                           "', record_count=" + std::to_string(written.record_count) +
+			                           ", file_size=" + std::to_string(written.file_size) + " bytes",
+			                       "Iceberg");
 			files.push_back(std::move(written));
 		}
 	}
@@ -2236,8 +2395,11 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	if (input.GetKind() != Modification::INSERT_ROWS) {
 		auto &metadata = loaded->table.metadata;
 		CheckWritable(metadata, name);
-		// DuckDB writes positional delete files only, which a copy-on-write table refuses
-		auto mode_property = input.GetKind() == Modification::DELETE_ROWS ? "write.delete.mode" : "write.update.mode";
+		// DuckDB writes positional delete files only, which a copy-on-write table refuses. The actions of a MERGE INTO
+		// follow write.merge.mode instead of the modes of the statements they are.
+		auto mode_property = input.GetStatementType() == StatementType::MERGE_INTO ? "write.merge.mode"
+		                     : input.GetKind() == Modification::DELETE_ROWS        ? "write.delete.mode"
+		                                                                           : "write.update.mode";
 		auto mode = metadata.properties.find(mode_property);
 		if (mode != metadata.properties.end() && !mode->second.empty() && mode->second != "merge-on-read") {
 			throw NotImplementedException(std::string("Table property '") + mode_property + "' is set to '" +
@@ -2607,6 +2769,16 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	auto &metadata = state->table.metadata;
 	auto write = TableWrite(metadata);
 	auto &files = changes.data_files;
+	std::vector<std::string> written;
+	for (auto &file : files) {
+		written.push_back(options.ResolvePath(state->table.table_location, file.path));
+	}
+	for (auto &spec_files : changes.delete_files) {
+		for (auto &file : spec_files.second) {
+			written.push_back(options.ResolvePath(state->table.table_location, file.path));
+		}
+	}
+	transaction.AddWrittenFiles(TableKey(schema.encoded, name), written);
 	StagedSnapshot staged;
 	staged.snapshot_id = GenerateSnapshotId();
 	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
@@ -2681,9 +2853,9 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		MergeBaseManifests(context, connection, state->table, write, options, staged);
 	}
 	if (!files.empty()) {
-		auto manifest =
-		    WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
-		                      DataFilesRelation(write, files), nullptr, "", false, changes.data_sequence_number);
+		auto manifest = WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
+		                                  DataFilesRelation(context, write, files), nullptr, "", false,
+		                                  changes.data_sequence_number);
 		manifest.added_files = static_cast<int32_t>(files.size());
 		manifest.added_rows = staged.added_rows;
 		staged.manifests.push_back(std::move(manifest));
@@ -2691,8 +2863,9 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	for (auto &spec_files : changes.delete_files) {
 		auto delete_write = write;
 		delete_write.spec = metadata.GetPartitionSpec(spec_files.first);
-		auto manifest = WriteDataManifest(context, connection, delete_write, staged.snapshot_id, sequence_number,
-		                                  DataFilesRelation(delete_write, spec_files.second), nullptr, "", true);
+		auto manifest =
+		    WriteDataManifest(context, connection, delete_write, staged.snapshot_id, sequence_number,
+		                      DataFilesRelation(context, delete_write, spec_files.second), nullptr, "", true);
 		manifest.added_files = static_cast<int32_t>(spec_files.second.size());
 		for (auto &file : spec_files.second) {
 			manifest.added_rows += file.record_count;
@@ -3108,12 +3281,63 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 }
 
 void IcebergRestTransaction::Commit(Context &context) {
+	{
+		std::lock_guard<std::mutex> guard(written_lock);
+		commit_attempted = true;
+	}
 	try {
 		database.CommitTransaction(context, *this);
 	} catch (Exception &error) {
+		ReleaseTableEntries();
 		auto message = error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage();
 		throw Exception(error.GetCode(), "Failed to commit Iceberg transaction: " + message);
 	}
+	ReleaseTableEntries();
+}
+
+void IcebergRestTransaction::CleanupWrittenFiles(Context &context) {
+	std::map<TableKey, std::vector<std::string>> files;
+	{
+		std::lock_guard<std::mutex> guard(written_lock);
+		if (commit_attempted || !database.remove_files_on_delete) {
+			return;
+		}
+		files = std::move(written_files);
+		written_files.clear();
+	}
+	auto fs = context.GetFileSystem();
+	for (auto &table : files) {
+		auto &paths = table.second;
+		if (paths.empty()) {
+			continue;
+		}
+		std::string error;
+		for (auto &path : paths) {
+			try {
+				fs.Remove(path);
+			} catch (std::exception &ex) {
+				error = ex.what();
+			}
+		}
+		if (error.empty()) {
+			context.Log(LogLevel::LOG_INFO,
+			            "Iceberg Transaction Cleanup, deleted " + std::to_string(paths.size()) + " data_file(s)",
+			            "Iceberg");
+		} else {
+			context.Log(LogLevel::LOG_INFO,
+			            "Iceberg Transaction Cleanup, failed to delete one or more of " + std::to_string(paths.size()) +
+			                " data_file(s): " + error,
+			            "Iceberg");
+		}
+	}
+}
+
+void IcebergRestTransaction::ReleaseTableEntries() {
+	std::lock_guard<std::mutex> guard(entry_lock);
+	for (auto &use : entry_uses) {
+		use.first.first->ReleaseTableEntry(use.first.second);
+	}
+	entry_uses.clear();
 }
 
 //! The commit.retry.* properties of a table
@@ -3488,7 +3712,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 		table.updates = CreateTableUpdates(loaded->metadata_json);
 	}
 	database.CacheTable(transaction, *this, name, loaded);
-	return GetTableEntry(context, name, loaded, IcebergOptions());
+	return GetTableEntry(context, transaction, name, loaded, IcebergOptions());
 }
 
 void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
@@ -3795,7 +4019,8 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		throw CatalogError("Table with name " + table_name + " does not exist!");
 	}
 	auto &metadata = loaded->table.metadata;
-	auto &rest_table = GetTableEntry(context, table_name, loaded, IcebergOptions()).Cast<IcebergRestTable>();
+	auto &rest_table =
+	    GetTableEntry(context, transaction, table_name, loaded, IcebergOptions()).Cast<IcebergRestTable>();
 	auto kind = input.GetKind();
 	// only some alterations have a new name and a column
 	std::string new_name;
@@ -4054,7 +4279,8 @@ void IcebergRestSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &inp
 		throw CatalogError("Table with name " + table_name + " does not exist!");
 	}
 	auto &metadata = loaded->table.metadata;
-	auto &rest_table = GetTableEntry(context, table_name, loaded, IcebergOptions()).Cast<IcebergRestTable>();
+	auto &rest_table =
+	    GetTableEntry(context, transaction, table_name, loaded, IcebergOptions()).Cast<IcebergRestTable>();
 	auto schema = metadata.GetSchema(metadata.current_schema_id);
 	IcebergColumn *column = nullptr;
 	for (auto &candidate : schema.columns) {
@@ -4552,7 +4778,6 @@ void RollbackToSnapshotExec(TableFunction::ExecInput &input) {
 // snapshot. The candidates are picked as Spark's SizeBasedFileRewriter picks them.
 //===--------------------------------------------------------------------===//
 constexpr int64_t MIN_TARGET_FILE_SIZE_BYTES = 100;
-constexpr int64_t DEFAULT_TARGET_FILE_SIZE_BYTES = 512LL * 1024 * 1024;
 
 //! A byte count, or a formatted size such as `16MB` or `1 GiB`
 int64_t ParseByteSize(const std::string &text, const std::string &what) {

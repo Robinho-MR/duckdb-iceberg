@@ -224,6 +224,8 @@ struct IcebergTableMetadata {
 	//! (snapshot id, timestamp ms), oldest first
 	std::vector<std::pair<int64_t, int64_t>> snapshot_log;
 	std::map<std::string, std::string> properties;
+	//! The JSON document the metadata was parsed from
+	std::string metadata_json;
 	//! The branches and tags, by name
 	std::vector<IcebergRef> refs;
 
@@ -370,12 +372,24 @@ struct IcebergScanFile {
 	std::string path;
 	std::optional<int64_t> row_count;
 	std::optional<std::string> filter_query;
-	//! Identity partition values as text by column name, nullopt for NULL
+	//! Values as text by column name that replace the columns of the file, nullopt for NULL
 	std::vector<std::pair<std::string, std::optional<std::string>>> column_values;
+	//! Identity partition values as text by column name, for the columns the file lacks
+	std::vector<std::pair<std::string, std::string>> column_defaults;
 	//! Statistics of the columns from the manifest, by quoted column path and statistic name
 	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> column_statistics;
 	//! The manifest of the plan that lists the file
 	idx_t manifest_index = 0;
+	//! The partition spec of the file
+	int32_t spec_id = 0;
+	//! The manifest entry of the file: its path as recorded, partition values and metrics
+	std::shared_ptr<const IcebergDataFile> data_file;
+	//! The data sequence number of the file
+	int64_t sequence_number = 0;
+	//! The live delete files that apply to the file, which `filter_query` folds in
+	std::vector<std::shared_ptr<const IcebergDataFile>> delete_files;
+	//! v3 row lineage: the first row id of the file, none while its snapshot is not committed
+	std::optional<int64_t> first_row_id;
 };
 
 struct IcebergScanPlan {
@@ -446,6 +460,9 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchema &schema);
 //! The column a partitioned write routes the rows of a field by: the source column for identity-only specs
 std::string PartitionColumnName(const IcebergPartitionField &field, const IcebergSchema &schema, bool identity_only);
+//! The partition value of `column`, a SQL expression of the source column's type, under the transform of `field`
+std::string PartitionTransformExpression(const IcebergPartitionField &field, const IcebergSchema &schema,
+                                         const std::string &column);
 //! The ORDER BY list that sorts rows by a sort order, empty for an unsorted order
 std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &schema);
 //! The key of the source column of a partition field in the column statistics
@@ -564,7 +581,8 @@ std::string UnshreddedVariants(const IcebergSchema &schema, const std::map<std::
 std::string ColumnStatisticsSQL(const std::map<std::string, std::map<std::string, std::string>> &statistics);
 //! The files as the relation `WriteDataManifest` reads, with the partition
 //! values of the spec of `table`
-std::string DataFilesRelation(const IcebergTableWrite &table, const std::vector<IcebergDataFileWritten> &files);
+std::string DataFilesRelation(Context &context, const IcebergTableWrite &table,
+                              const std::vector<IcebergDataFileWritten> &files);
 //! The options of a parquet COPY that writes data files of a table
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties);
 //! A select list that casts the columns of a query to the types of the schema

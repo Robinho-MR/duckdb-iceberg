@@ -1,5 +1,6 @@
 #include "iceberg_v2.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <random>
+#include <set>
 
 namespace iceberg_v2 {
 
@@ -46,6 +48,10 @@ struct TypeMapping {
 TypeMapping MapPrimitive(const LogicalType &type) {
 	if (type.GetName() == "JSON") {
 		throw InvalidInputException("Type JSON is not a valid Iceberg Type");
+	}
+	if (type.GetName() == "ICEBERG_FIXED") {
+		auto length = std::to_string(type.GetParam(0).GetValue().Get<int32_t>());
+		return {"fixed[" + length + "]", "ICEBERG_FIXED(" + length + ")"};
 	}
 	switch (type.GetTypeId()) {
 	// Iceberg has no 8- or 16-bit integers: they are widened losslessly
@@ -695,14 +701,255 @@ std::string BlobLiteral(const std::string &bytes) {
 	return result + "'::BLOB";
 }
 
+//===--------------------------------------------------------------------===//
+// Bounds of a shredded VARIANT, as the original: a parquet-variant object of the leaf bounds keyed by JSON path
+//===--------------------------------------------------------------------===//
+//! The identifiers of a dotted list of quoted identifiers, e.g. "v"."typed_value" -> {v, typed_value}
+std::vector<std::string> ParseQuotedPath(const std::string &text) {
+	std::vector<std::string> result;
+	std::string current;
+	bool quoted = false;
+	for (idx_t i = 0; i < text.size(); i++) {
+		auto c = text[i];
+		if (quoted) {
+			if (c == '"' && i + 1 < text.size() && text[i + 1] == '"') {
+				current += '"';
+				i++;
+			} else if (c == '"') {
+				quoted = false;
+			} else {
+				current += c;
+			}
+		} else if (c == '"') {
+			quoted = true;
+		} else if (c == '.') {
+			result.push_back(std::move(current));
+			current.clear();
+		} else {
+			current += c;
+		}
+	}
+	result.push_back(std::move(current));
+	return result;
+}
+
+std::string JoinNames(const std::vector<std::string> &parts) {
+	std::string result;
+	for (auto &part : parts) {
+		result += (result.empty() ? "" : ".") + part;
+	}
+	return result;
+}
+
+//! The variant field names of a stats path inside a variant, which alternates typed_value and a field name
+std::vector<std::string> VariantFieldNames(const std::vector<std::string> &path) {
+	std::vector<std::string> names;
+	for (idx_t i = 0; i + 1 < path.size(); i += 2) {
+		if (path[i] != "typed_value") {
+			throw InvalidInputException("Expected typed_value at position " + std::to_string(i + 1) +
+			                            " in variant stats path " + JoinNames(path));
+		}
+		names.push_back(path[i + 1]);
+	}
+	return names;
+}
+
+//! The type of a shredded field in the shredding type of a variant
+LogicalType VariantLeafType(const LogicalType &type, const std::vector<std::string> &names, idx_t index = 0) {
+	if (type.GetTypeId() != LogicalTypeId::STRUCT) {
+		throw InvalidInputException("Expected variant shredding type to be a struct, found " + type.ToText());
+	}
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		if (type.GetStructChildName(i) != "typed_value") {
+			continue;
+		}
+		auto typed = type.GetStructChildType(i);
+		if (index >= names.size()) {
+			return typed;
+		}
+		auto &name = names[index];
+		if (typed.GetTypeId() == LogicalTypeId::LIST) {
+			if (name != "element") {
+				throw InvalidInputException("Found a list while resolving variant field " + JoinNames(names));
+			}
+			return VariantLeafType(typed.GetListChildType(), names, index + 1);
+		}
+		if (typed.GetTypeId() != LogicalTypeId::STRUCT) {
+			throw InvalidInputException("Expected struct while resolving variant field " + JoinNames(names));
+		}
+		for (idx_t k = 0; k < typed.GetStructChildCount(); k++) {
+			if (typed.GetStructChildName(k) == name) {
+				return VariantLeafType(typed.GetStructChildType(k), names, index + 1);
+			}
+		}
+		throw InvalidInputException("Could not find variant field " + JoinNames(names));
+	}
+	throw InvalidInputException("Could not find typed_value in variant shredding type " + type.ToText());
+}
+
+//! A normalized JSON path, e.g. {person, age} -> $['person']['age']; list elements share the path of their list
+std::string VariantJsonPath(const std::vector<std::string> &names) {
+	std::string result = "$";
+	for (auto &name : names) {
+		if (name != "element") {
+			result += "['" + name + "']";
+		}
+	}
+	return result;
+}
+
+std::optional<idx_t> StatisticCount(const std::map<std::string, std::string> &statistics, const std::string &name) {
+	auto entry = statistics.find(name);
+	if (entry == statistics.end()) {
+		return std::nullopt;
+	}
+	try {
+		return static_cast<idx_t>(std::stoull(entry->second));
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+}
+
+//! The lower and upper bound of a shredded variant field as SQL BLOB expressions, if the file has any
+std::pair<std::optional<std::string>, std::optional<std::string>>
+VariantBounds(Factory &factory, const MetricsField &field, const IcebergDataFileWritten &file) {
+	struct FieldBound {
+		std::vector<std::string> names;
+		std::optional<std::string> min;
+		std::optional<std::string> max;
+	};
+	std::optional<std::string> variant_type;
+	std::vector<FieldBound> fields;
+	std::vector<std::vector<std::string>> partial_paths;
+	std::set<std::vector<std::string>> non_null_containers;
+	auto prefix = field.stats_key + ".";
+	for (auto &entry : file.statistics) {
+		if (!StartsWith(entry.first, prefix)) {
+			continue;
+		}
+		auto path = ParseQuotedPath(entry.first.substr(prefix.size()));
+		auto &statistics = entry.second;
+		auto &leaf = path.back();
+		if (path.size() == 1 && leaf == "metadata") {
+			auto type = statistics.find("variant_type");
+			if (type != statistics.end()) {
+				variant_type = type->second;
+			}
+			continue;
+		}
+		// even-length paths are the groups of object fields and list elements
+		if (path.size() % 2 == 0) {
+			continue;
+		}
+		if (leaf == "value") {
+			auto null_count = StatisticCount(statistics, "null_count");
+			auto num_values = StatisticCount(statistics, "num_values");
+			if (!num_values || !null_count || *num_values != *null_count) {
+				// a field with unshredded values is not fully described by its typed bounds
+				partial_paths.push_back(VariantFieldNames(path));
+			}
+		}
+		if (leaf != "typed_value") {
+			continue;
+		}
+		FieldBound bound;
+		bound.names = VariantFieldNames(path);
+		auto min = statistics.find("min");
+		if (min != statistics.end()) {
+			bound.min = min->second;
+		}
+		auto max = statistics.find("max");
+		if (max != statistics.end()) {
+			bound.max = max->second;
+		}
+		auto null_count = StatisticCount(statistics, "null_count");
+		auto num_values = StatisticCount(statistics, "num_values");
+		// containers have no column size, and their counts exclude absent parents
+		auto is_leaf = statistics.count("column_size_bytes") > 0;
+		if (!is_leaf && num_values && null_count && *null_count == 0) {
+			non_null_containers.insert(bound.names);
+		}
+		if (bound.min || bound.max) {
+			fields.push_back(std::move(bound));
+		}
+	}
+	if (!variant_type || fields.empty()) {
+		return {};
+	}
+	std::optional<LogicalType> shredding_type;
+	try {
+		shredding_type.emplace(factory.ParseType(*variant_type));
+	} catch (std::exception &) {
+		return {};
+	}
+	std::string lower_entries, upper_entries;
+	for (auto &bound : fields) {
+		bool drop = false;
+		for (auto &partial : partial_paths) {
+			// a present typed container can have unshredded object fields without invalidating its children
+			if (non_null_containers.count(partial) || partial.size() > bound.names.size()) {
+				continue;
+			}
+			if (std::equal(partial.begin(), partial.end(), bound.names.begin())) {
+				drop = true;
+				break;
+			}
+		}
+		if (drop) {
+			continue;
+		}
+		std::optional<LogicalType> leaf_type;
+		try {
+			leaf_type.emplace(VariantLeafType(*shredding_type, bound.names));
+		} catch (std::exception &) {
+			continue;
+		}
+		auto key = SQLString(VariantJsonPath(bound.names));
+		auto add = [&](const std::optional<std::string> &text, std::string &entries) {
+			if (!text) {
+				return;
+			}
+			try {
+				Value::Create(factory, varchar_t(*text)).Cast(factory, *leaf_type);
+			} catch (std::exception &) {
+				return;
+			}
+			entries +=
+			    (entries.empty() ? "" : ", ") + key + ": CAST(" + SQLString(*text) + " AS " + leaf_type->ToText() + ")";
+		};
+		add(bound.min, lower_entries);
+		add(bound.max, upper_entries);
+	}
+	auto serialize = [](const std::string &entries) -> std::optional<std::string> {
+		if (entries.empty()) {
+			return std::nullopt;
+		}
+		auto variant = "variant_to_parquet_variant({" + entries + "}::VARIANT)::STRUCT(metadata BLOB, value BLOB)";
+		return "struct_extract(" + variant + ", 'metadata') || struct_extract(" + variant + ", 'value')";
+	};
+	return {serialize(lower_entries), serialize(upper_entries)};
+}
+
 //! The lower or upper bounds of a file as a SQL MAP(INTEGER, BLOB)
-std::string BoundsMap(const std::vector<MetricsField> &fields, const IcebergDataFileWritten &file, bool upper) {
+std::string BoundsMap(Factory &factory, const std::vector<MetricsField> &fields, const IcebergDataFileWritten &file,
+                      bool upper) {
 	std::string entries;
 	if (file.referenced_data_file) {
 		// a positional delete file of a single data file
 		entries = "2147483546: " + BlobLiteral(*file.referenced_data_file);
 	} else {
 		for (auto &field : fields) {
+			if (field.type == "variant") {
+				if (field.mode == "counts") {
+					continue;
+				}
+				auto bounds = VariantBounds(factory, field, file);
+				auto &bound = upper ? bounds.second : bounds.first;
+				if (bound) {
+					entries += (entries.empty() ? "" : ", ") + std::to_string(field.id) + ": " + *bound;
+				}
+				continue;
+			}
 			if (field.type == "uuid") {
 				// as the original: Java compares UUIDs as two signed longs and parquet as unsigned bytes, so the
 				// extrema of a file do not bound it for both
@@ -1023,16 +1270,18 @@ std::string PartitionTupleSQL(const IcebergTableWrite &table, const IcebergDataF
 	return "{" + result + "}";
 }
 
-std::string DataFilesRelation(const IcebergTableWrite &table, const std::vector<IcebergDataFileWritten> &files) {
+std::string DataFilesRelation(Context &context, const IcebergTableWrite &table,
+                              const std::vector<IcebergDataFileWritten> &files) {
 	auto metrics = DataMetricsFields(table);
+	auto &factory = context.GetFactory();
 	std::string rows;
 	for (auto &file : files) {
 		rows += (rows.empty() ? "" : ", ") + std::string("(") + SQLString(file.path) + ", " +
 		        std::to_string(file.record_count) + ", " + std::to_string(file.file_size) + ", " +
 		        file.column_statistics + ", " + PartitionTupleSQL(table, file) + ", " +
 		        (file.referenced_data_file ? SQLString(*file.referenced_data_file) : std::string("NULL")) +
-		        "::VARCHAR, " + BoundsMap(metrics, file, false) + ", " + BoundsMap(metrics, file, true) + ", " +
-		        SQLString(file.file_format) + ", " +
+		        "::VARCHAR, " + BoundsMap(factory, metrics, file, false) + ", " +
+		        BoundsMap(factory, metrics, file, true) + ", " + SQLString(file.file_format) + ", " +
 		        (file.content_offset ? std::to_string(*file.content_offset) : std::string("NULL")) + "::BIGINT, " +
 		        (file.content_size_in_bytes ? std::to_string(*file.content_size_in_bytes) : std::string("NULL")) +
 		        "::BIGINT)";
@@ -1891,7 +2140,7 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 				written.push_back(std::move(file));
 			}
 			data_file_count = static_cast<int64_t>(written.size());
-			files = DataFilesRelation(table, written);
+			files = DataFilesRelation(context, table, written);
 		}
 		// a table may have been created at this location while the data was written
 		if (HasFiles(context, metadata_dir)) {

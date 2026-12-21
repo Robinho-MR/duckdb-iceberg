@@ -4,7 +4,9 @@
 #include "yyjson.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <set>
 #include <type_traits>
@@ -278,6 +280,153 @@ std::string DeletedPositionsQuery(const IcebergOptions &options, const std::stri
 	return positions;
 }
 
+//! Sets the defaults of the reader schema of a filter query: the file's identity partition constant of a column, or,
+//! without one, its initial default when `keep_initial_defaults` and none otherwise
+void SetFilterQueryDefaults(std::vector<IcebergColumn> &columns, const std::map<int32_t, std::string> &constants,
+                            bool keep_initial_defaults) {
+	for (auto &column : columns) {
+		auto constant = constants.find(column.id);
+		if (constant != constants.end()) {
+			column.initial_default = constant->second;
+		} else if (!keep_initial_defaults) {
+			column.initial_default.reset();
+		}
+		SetFilterQueryDefaults(column.children, constants, keep_initial_defaults);
+	}
+}
+
+//! The schema a filter query reads a data file and its equality deletes with: the scan's, with the top-level
+//! columns of earlier schemas that equality ids name but the scan's schema dropped
+IcebergSchema FilterQuerySchema(const IcebergTableMetadata &metadata, const IcebergSchema &schema,
+                                const std::vector<const IcebergDataFile *> &equality) {
+	IcebergSchema result = schema;
+	for (auto delete_file : equality) {
+		for (auto field_id : delete_file->equality_ids) {
+			if (result.FindColumn(field_id)) {
+				continue;
+			}
+			for (auto &candidate : metadata.schemas) {
+				for (auto &column : candidate.second.columns) {
+					std::string unused;
+					bool name_taken = false;
+					for (auto &existing : result.columns) {
+						name_taken = name_taken || Lower(existing.name) == Lower(column.name);
+					}
+					if (!name_taken && FieldPath({column}, field_id, unused)) {
+						result.columns.push_back(column);
+					}
+				}
+				if (result.FindColumn(field_id)) {
+					break;
+				}
+			}
+		}
+	}
+	return result;
+}
+
+//! The filter query of a data file: the rows its deletes leave and, for a stored scan task, its row filter keeps.
+//! Equality deletes match a field the file lacks as its identity partition constant, or else as NULL; the row
+//! filter sees such a field as the constant, or else as its initial default.
+void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::string &table_location,
+                 const IcebergTableMetadata &metadata, const IcebergSchema &schema, const IcebergDataFile &data_file,
+                 const std::vector<const IcebergDataFile *> &positional,
+                 const std::vector<const IcebergDataFile *> &equality, const std::string &row_filter,
+                 const std::map<int32_t, std::string> &constants, IcebergScanFile &file, bool &exact_count) {
+	auto positions = DeletedPositionsQuery(options, table_location, data_file, positional);
+	if (!equality.empty() || !row_filter.empty()) {
+		auto filter_schema = FilterQuerySchema(metadata, schema, equality);
+		auto row_filter_schema = filter_schema;
+		SetFilterQueryDefaults(filter_schema.columns, constants, false);
+		SetFilterQueryDefaults(row_filter_schema.columns, constants, true);
+		auto equality_reader = MakeReaderSchema(factory, filter_schema).ToSQLString();
+		auto row_filter_reader = MakeReaderSchema(factory, row_filter_schema).ToSQLString();
+		// the rows an equality delete removes are found by their values: the filter query reads the data file to
+		// keep the rows no equality delete matches
+		std::string conditions;
+		for (idx_t i = 0; i < equality.size(); i++) {
+			auto &delete_file = *equality[i];
+			// a delete file stores each equality field as a top-level column with the field's id
+			IcebergSchema delete_schema;
+			std::string matches;
+			for (auto field_id : delete_file.equality_ids) {
+				std::string path;
+				auto field = filter_schema.FindColumn(field_id);
+				if (!field || !FieldPath(filter_schema.columns, field_id, path)) {
+					throw InvalidConfigurationException("Equality delete field id " + std::to_string(field_id) +
+					                                    " is not a field of the table schema");
+				}
+				auto delete_column = *field;
+				delete_column.name = "r" + std::to_string(field_id);
+				delete_column.initial_default.reset();
+				delete_schema.columns.push_back(std::move(delete_column));
+				matches += (matches.empty() ? "" : " AND ") + std::string("e.") +
+				           SQLIdentifier(delete_schema.columns.back().name) + " IS NOT DISTINCT FROM d." + path;
+			}
+			if (matches.empty()) {
+				throw InvalidConfigurationException("Equality delete file " + delete_file.file_path +
+				                                    " has no equality ids");
+			}
+			conditions += " AND NOT EXISTS (SELECT 1 FROM read_parquet(" +
+			              SQLString(options.ResolvePath(table_location, delete_file.file_path)) +
+			              ", schema = " + MakeReaderSchema(factory, delete_schema).ToSQLString() + ") e WHERE " +
+			              matches + ")";
+		}
+		if (!positions.empty()) {
+			conditions += " AND d.file_row_number NOT IN (" + positions + ")";
+		}
+		auto reader = equality.empty() ? row_filter_reader : equality_reader;
+		if (!row_filter.empty()) {
+			if (equality.empty()) {
+				conditions += " AND (" + row_filter + ")";
+			} else {
+				conditions += " AND d.file_row_number IN (SELECT file_row_number FROM read_parquet(" +
+				              SQLString(file.path) + ", schema = " + row_filter_reader +
+				              ", file_row_number = true) WHERE " + row_filter + ")";
+			}
+		}
+		file.filter_query = "SELECT d.file_row_number AS row_start, "
+		                    "d.file_row_number + 1 AS row_end, NULL::BIT "
+		                    "AS bits FROM read_parquet(" +
+		                    SQLString(file.path) + ", schema = " + reader + ", file_row_number = true) d WHERE true" +
+		                    conditions;
+		exact_count = false;
+	} else if (!positions.empty()) {
+		// the ranges between the deleted rows; no row follows the largest position
+		file.filter_query = "SELECT pos + 1 AS row_start, lead(pos) OVER (ORDER "
+		                    "BY pos ASC) AS row_end, NULL::BIT "
+		                    "AS bits FROM (SELECT -1::BIGINT AS pos UNION " +
+		                    positions + ") WHERE pos < 9223372036854775807";
+		exact_count = false;
+	} else {
+		file.row_count = data_file.record_count;
+	}
+}
+
+//! The identity partition constants of a data file by source field id, for the top-level columns of the schema
+std::map<int32_t, std::string> IdentityConstants(const IcebergTableMetadata &metadata, const IcebergSchema &schema,
+                                                 const BoundEntry &data) {
+	std::map<int32_t, std::string> result;
+	auto &file = data.entry->data_file;
+	auto &spec = metadata.GetPartitionSpec(data.manifest->partition_spec_id);
+	for (auto &field : spec.fields) {
+		if (field.transform != "identity") {
+			continue;
+		}
+		for (auto &column : schema.columns) {
+			if (column.id != field.source_id || !column.children.empty()) {
+				continue;
+			}
+			for (auto &value : file.partition) {
+				if (value.first == field.name && value.second) {
+					result[field.source_id] = *value.second;
+				}
+			}
+		}
+	}
+	return result;
+}
+
 } // namespace
 
 namespace {
@@ -320,8 +469,8 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 		}
 	}
 	auto &factory = context.GetFactory();
-	std::string reader_schema;
 	std::map<const IcebergManifest *, idx_t> manifest_indexes;
+	std::map<const IcebergDataFile *, std::shared_ptr<const IcebergDataFile>> shared_deletes;
 	for (auto &manifest : manifests) {
 		if (manifest.manifest.content == ManifestContent::DATA) {
 			manifest_indexes[&manifest.manifest] = plan.manifests.size();
@@ -337,13 +486,24 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 		IcebergScanFile file;
 		file.path = options.ResolvePath(table.table_location, data_file.file_path);
 		file.manifest_index = manifest_indexes[data.manifest];
-		file.column_values = IdentityValues(metadata, schema, data);
+		file.spec_id = data.manifest->partition_spec_id;
+		file.data_file = std::make_shared<IcebergDataFile>(data_file);
+		file.sequence_number = data.entry->sequence_number;
+		// an identity partition value is the value of a column the file lacks; a file that has it is read as it is
+		for (auto &value : IdentityValues(metadata, schema, data)) {
+			if (value.second) {
+				file.column_defaults.emplace_back(value.first, *value.second);
+			}
+		}
+		// a file of a snapshot the transaction has not committed has no row ids or sequence number yet
+		bool pending = (data.entry->status == EntryStatus::ADDED &&
+		                table.pending_snapshot_ids.count(data.entry->snapshot_id) > 0) ||
+		               table.pending_row_id_manifests.count(data.manifest->manifest_path) > 0;
+		if (!pending) {
+			file.first_row_id = data_file.first_row_id;
+		}
 		if (row_lineage) {
-			// the bases of the row lineage columns, which the reader computes: a file of a snapshot the transaction
-			// has not committed has no row ids or sequence number yet, only those its rows store
-			bool pending = (data.entry->status == EntryStatus::ADDED &&
-			                table.pending_snapshot_ids.count(data.entry->snapshot_id) > 0) ||
-			               table.pending_row_id_manifests.count(data.manifest->manifest_path) > 0;
+			// the bases of the row lineage columns, which the reader computes, unless the rows store them
 			if (!pending && data_file.first_row_id) {
 				file.column_values.emplace_back(ROW_ID_COLUMN_NAME, std::to_string(*data_file.first_row_id));
 				file.column_values.emplace_back(LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME,
@@ -359,57 +519,21 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 			}
 			auto &delete_file = deletes.entry->data_file;
 			(delete_file.content == FileContent::EQUALITY_DELETES ? equality : positional).push_back(&delete_file);
+			auto &shared = shared_deletes[&delete_file];
+			if (!shared) {
+				shared = std::make_shared<IcebergDataFile>(delete_file);
+			}
+			file.delete_files.push_back(shared);
 		}
-		auto positions = DeletedPositionsQuery(options, table.table_location, data_file, positional);
-		if (!equality.empty()) {
-			// The rows an equality delete removes are found by their values: the
-			// filter query reads the data file to keep the rows no equality delete
-			// matches
-			if (reader_schema.empty()) {
-				reader_schema = MakeReaderSchema(factory, schema).ToSQLString();
-			}
-			std::string conditions;
-			for (idx_t i = 0; i < equality.size(); i++) {
-				auto &delete_file = *equality[i];
-				std::string matches;
-				for (auto field_id : delete_file.equality_ids) {
-					std::string path;
-					if (!FieldPath(schema.columns, field_id, path)) {
-						throw InvalidConfigurationException("Equality delete field id " + std::to_string(field_id) +
-						                                    " is not a field of the table schema");
-					}
-					matches +=
-					    (matches.empty() ? "" : " AND ") + std::string("e.") + path + " IS NOT DISTINCT FROM d." + path;
-				}
-				if (matches.empty()) {
-					throw InvalidConfigurationException("Equality delete file " + delete_file.file_path +
-					                                    " has no equality ids");
-				}
-				conditions += " AND NOT EXISTS (SELECT 1 FROM read_parquet(" +
-				              SQLString(options.ResolvePath(table.table_location, delete_file.file_path)) +
-				              ", schema = " + reader_schema + ") e WHERE " + matches + ")";
-			}
-			if (!positions.empty()) {
-				conditions += " AND d.file_row_number NOT IN (" + positions + ")";
-			}
-			file.filter_query = "SELECT d.file_row_number AS row_start, "
-			                    "d.file_row_number + 1 AS row_end, NULL::BIT "
-			                    "AS bits FROM read_parquet(" +
-			                    SQLString(file.path) + ", schema = " + reader_schema +
-			                    ", file_row_number = true) d WHERE true" + conditions;
-			plan.exact_count = false;
-		} else if (!positions.empty()) {
-			// The ranges between the deleted rows
-			file.filter_query = "SELECT pos + 1 AS row_start, lead(pos) OVER (ORDER "
-			                    "BY pos ASC) AS row_end, NULL::BIT "
-			                    "AS bits FROM (SELECT -1::BIGINT AS pos UNION " +
-			                    positions + ")";
-			plan.exact_count = false;
-		} else {
-			file.row_count = data_file.record_count;
-		}
+		FoldDeletes(factory, options, table.table_location, metadata, schema, data_file, positional, equality,
+		            std::string(), IdentityConstants(metadata, schema, data), file, plan.exact_count);
 		plan.cardinality += static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
 		plan.files.push_back(std::move(file));
+	}
+	// live delete files remove their rows from the estimate; they can overlap, so it stops at zero
+	for (auto &deletes : delete_entries) {
+		auto removed = static_cast<idx_t>(std::max<int64_t>(deletes.entry->data_file.record_count, 0));
+		plan.cardinality -= std::min(plan.cardinality, removed);
 	}
 	return plan;
 }
@@ -426,7 +550,35 @@ struct ScanData {
 	std::map<int32_t, IcebergPartitionSpec> specs;
 	//! The field ids `schema.name-mapping.default` gives the columns of files written without them, by column path
 	std::vector<std::pair<std::string, int32_t>> mapped_field_ids;
+	//! Whether the table has a name mapping, which may map no field at all
+	bool name_mapping = false;
+	//! For the planning of iceberg_scan_plan: where the files filter pushdown leaves are recorded
+	std::string capture_token;
 };
+
+//! The files the filter pushdown of planning scans left, by capture token
+struct PlanCaptures {
+	std::mutex lock;
+	std::map<std::string, std::vector<std::string>> files;
+};
+
+PlanCaptures &GetPlanCaptures() {
+	static auto *captures = new PlanCaptures();
+	return *captures;
+}
+
+void RecordPlanCapture(const ScanData &data) {
+	if (data.capture_token.empty()) {
+		return;
+	}
+	std::vector<std::string> paths;
+	for (auto &file : data.files) {
+		paths.push_back(file.path);
+	}
+	auto &captures = GetPlanCaptures();
+	std::lock_guard<std::mutex> guard(captures.lock);
+	captures.files[data.capture_token] = std::move(paths);
+}
 
 //! Adds the column paths and field ids of a list of name mappings to `result`
 void CollectNameMapping(duckdb_yyjson::yyjson_val *fields, const std::string &prefix,
@@ -491,18 +643,75 @@ std::vector<std::pair<std::string, int32_t>> NameMappingFieldIds(const IcebergTa
 // Manifest pruning: the partition summaries of a manifest bound the partition values of its files, so a filter on a
 // partition source column may rule the whole manifest out
 //===--------------------------------------------------------------------===//
+//! The column or struct field a filter compares: a column reference, or struct fields extracted from one
+struct FilterColumn {
+	const IcebergColumn *column = nullptr;
+	//! The structs the field is in, outermost first
+	std::vector<const IcebergColumn *> parents;
+	//! The path of the field, its names joined by dots
+	std::string name;
+};
+
+bool ResolveFilterColumn(const ScanData &data, const TableFunction::FilterPushdownInput &input,
+                         const Expression &expression, FilterColumn &result) {
+	auto type = expression.GetType();
+	if (type == ExpressionType::BOUND_COLUMN_REF) {
+		auto index = input.GetColumnIndex(expression.GetColumnIndex());
+		if (index >= data.schema.columns.size()) {
+			return false;
+		}
+		result.column = &data.schema.columns[index];
+		result.name = result.column->name;
+		return true;
+	}
+	if (type != ExpressionType::BOUND_FUNCTION || expression.GetChildCount() != 2) {
+		return false;
+	}
+	auto function = expression.GetFunctionName();
+	if (function != "struct_extract" && function != "struct_extract_at") {
+		return false;
+	}
+	auto key = expression.GetChild(1);
+	if (key.GetType() != ExpressionType::VALUE_CONSTANT) {
+		return false;
+	}
+	auto key_value = key.GetConstantValue();
+	if (key_value.IsNull() || !ResolveFilterColumn(data, input, expression.GetChild(0), result) ||
+	    result.column->type != "struct") {
+		return false;
+	}
+	const IcebergColumn *field = nullptr;
+	if (function == "struct_extract") {
+		auto name = Lower(key_value.ToText());
+		for (auto &child : result.column->children) {
+			if (Lower(child.name) == name) {
+				field = &child;
+			}
+		}
+	} else {
+		auto position = std::stoll(key_value.ToText());
+		if (position >= 1 && static_cast<idx_t>(position) <= result.column->children.size()) {
+			field = &result.column->children[position - 1];
+		}
+	}
+	if (!field) {
+		return false;
+	}
+	result.parents.push_back(result.column);
+	result.column = field;
+	result.name += "." + field->name;
+	return true;
+}
+
 struct ManifestPruner {
 	Context &context;
 	const ScanData &data;
 	const TableFunction::FilterPushdownInput &input;
 
-	//! The top-level column a column reference node refers to
+	//! The column or struct field a filter operand refers to
 	const IcebergColumn *Column(const Expression &expression) const {
-		if (expression.GetType() != ExpressionType::BOUND_COLUMN_REF) {
-			return nullptr;
-		}
-		auto index = input.GetColumnIndex(expression.GetColumnIndex());
-		return index < data.schema.columns.size() ? &data.schema.columns[index] : nullptr;
+		FilterColumn column;
+		return ResolveFilterColumn(data, input, expression, column) ? column.column : nullptr;
 	}
 
 	//! SQL that is false only when no file of the manifest can hold a row `expression` keeps; empty when unknown
@@ -659,9 +868,10 @@ struct ManifestPruner {
 			auto low = "CAST(" + SQLString(*lower) + " AS " + sql_type + ")";
 			auto high = "CAST(" + SQLString(*upper) + " AS " + sql_type + ")";
 			// the transform of the constant, as the writer computes it from a value of the column
-			auto value = "(SELECT " + PartitionExpression(field, data.schema) + " FROM (SELECT CAST(" +
-			             constant.ToSQLString() + " AS " + column.duckdb_type + ") AS " + SQLIdentifier(column.name) +
-			             "))";
+			auto value = "(" +
+			             PartitionTransformExpression(
+			                 field, data.schema, "CAST(" + constant.ToSQLString() + " AS " + column.duckdb_type + ")") +
+			             ")";
 			std::string check;
 			switch (type) {
 			case ExpressionType::COMPARE_EQUAL:
@@ -688,16 +898,803 @@ struct ManifestPruner {
 	}
 };
 
-void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
-	auto &data = input.GetBindData<ScanData>();
+//===--------------------------------------------------------------------===//
+// Data file pruning: the partition values and the column metrics of a data file
+// may rule it out, as the IcebergFilePruner of the original extension does
+//===--------------------------------------------------------------------===//
+
+//! A comparison, IN, IS NULL or IS NOT NULL of a column or struct field that a filter requires
+struct FilterAtom {
+	ExpressionType type;
+	FilterColumn column;
+	//! The constant of a comparison, the candidates of an IN
+	std::vector<Value> constants;
+	std::string text;
+	//! A comparison of the variant_comparator key of a VARIANT column, or of the fields `variant_path` extracts
+	bool variant = false;
+	std::vector<Value> variant_path;
+	std::string variant_name;
+};
+
+ExpressionType FlipComparison(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_LESSTHAN:
+		return ExpressionType::COMPARE_GREATERTHAN;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return ExpressionType::COMPARE_LESSTHAN;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	default:
+		return type;
+	}
+}
+
+const char *ComparisonOperator(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return "=";
+	case ExpressionType::COMPARE_LESSTHAN:
+		return "<";
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return "<=";
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return ">";
+	default:
+		return ">=";
+	}
+}
+
+bool IsNaNConstant(const Value &constant) {
+	auto type = constant.GetLogicalType().GetTypeId();
+	if (type == LogicalTypeId::FLOAT) {
+		return std::isnan(constant.Get<float>());
+	}
+	if (type == LogicalTypeId::DOUBLE) {
+		return std::isnan(constant.Get<double>());
+	}
+	return false;
+}
+
+//! Whether NaN values, which Iceberg bounds leave out, may match a comparison with a floating constant
+bool NaNMayMatch(const Value &constant, ExpressionType type, std::optional<bool> has_nan) {
+	auto type_id = constant.GetLogicalType().GetTypeId();
+	if ((has_nan && !*has_nan) || (type_id != LogicalTypeId::FLOAT && type_id != LogicalTypeId::DOUBLE)) {
+		return false;
+	}
+	switch (type) {
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return true;
+	case ExpressionType::COMPARE_EQUAL:
+		return IsNaNConstant(constant);
+	default:
+		return false;
+	}
+}
+
+//! variant_comparator of a VARIANT column, or of variant_extract calls on it, as the original prunes with its bounds
+bool ResolveVariantReference(const ScanData &data, const TableFunction::FilterPushdownInput &input,
+                             const Expression &expression, FilterAtom &atom) {
+	if (expression.GetType() != ExpressionType::BOUND_FUNCTION || expression.GetChildCount() != 1 ||
+	    expression.GetFunctionName() != "variant_comparator") {
+		return false;
+	}
+	auto current = expression.GetChild(0);
+	std::vector<Value> path;
+	std::string text;
+	while (current.GetType() == ExpressionType::BOUND_FUNCTION && current.GetFunctionName() == "variant_extract" &&
+	       current.GetChildCount() == 2) {
+		auto key = current.GetChild(1);
+		if (key.GetType() != ExpressionType::VALUE_CONSTANT) {
+			return false;
+		}
+		auto value = key.GetConstantValue();
+		if (value.IsNull()) {
+			return false;
+		}
+		text = ", " + value.ToSQLString() + ")" + text;
+		path.push_back(std::move(value));
+		auto child = current.GetChild(0);
+		current = std::move(child);
+	}
+	if (current.GetType() != ExpressionType::BOUND_COLUMN_REF ||
+	    !ResolveFilterColumn(data, input, current, atom.column) || atom.column.column->type != "variant") {
+		return false;
+	}
+	std::reverse(path.begin(), path.end());
+	// logged as the original names the extracted field, e.g. variant_comparator(v.a.b)
+	atom.variant_name = atom.column.name;
+	for (auto &step : path) {
+		atom.variant_name += "." + step.ToText();
+	}
+	atom.text = "(variant_comparator(" + atom.variant_name + ")";
+	atom.variant = true;
+	atom.variant_path = std::move(path);
+	return true;
+}
+
+//! The conjuncts of a filter the pruner understands. An OR rules nothing out, as in the original.
+void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdownInput &input,
+                        const Expression &expression, std::vector<FilterAtom> &result) {
+	auto type = expression.GetType();
+	switch (type) {
+	case ExpressionType::CONJUNCTION_AND:
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			CollectFilterAtoms(data, input, expression.GetChild(i), result);
+		}
+		return;
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+		auto left = expression.GetChild(0);
+		auto right = expression.GetChild(1);
+		if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+			std::swap(left, right);
+			type = FlipComparison(type);
+		}
+		FilterAtom atom {type, {}, {}, {}};
+		if (right.GetType() != ExpressionType::VALUE_CONSTANT) {
+			return;
+		}
+		if (ResolveVariantReference(data, input, left, atom)) {
+			// the bounds of a scalar also bound the elements of an array, which sorts after every primitive
+			if (type == ExpressionType::COMPARE_GREATERTHAN || type == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+				return;
+			}
+			atom.constants.push_back(right.GetConstantValue());
+			atom.text += " " + std::string(ComparisonOperator(type)) + " " + atom.constants[0].ToSQLString() + ")";
+			result.push_back(std::move(atom));
+			return;
+		}
+		if (!ResolveFilterColumn(data, input, left, atom.column)) {
+			return;
+		}
+		atom.constants.push_back(right.GetConstantValue());
+		atom.text = atom.column.name + " " + ComparisonOperator(type) + " " + atom.constants[0].ToSQLString();
+		result.push_back(std::move(atom));
+		return;
+	}
+	case ExpressionType::COMPARE_BETWEEN: {
+		FilterColumn column;
+		auto lower = expression.GetChild(1);
+		auto upper = expression.GetChild(2);
+		if (lower.GetType() != ExpressionType::VALUE_CONSTANT || upper.GetType() != ExpressionType::VALUE_CONSTANT ||
+		    !ResolveFilterColumn(data, input, expression.GetChild(0), column)) {
+			return;
+		}
+		for (auto bound : {ExpressionType::COMPARE_GREATERTHANOREQUALTO, ExpressionType::COMPARE_LESSTHANOREQUALTO}) {
+			auto constant = bound == ExpressionType::COMPARE_LESSTHANOREQUALTO ? upper.GetConstantValue()
+			                                                                   : lower.GetConstantValue();
+			auto text = column.name + " " + ComparisonOperator(bound) + " " + constant.ToSQLString();
+			FilterAtom atom {bound, column, {}, std::move(text)};
+			atom.constants.push_back(std::move(constant));
+			result.push_back(std::move(atom));
+		}
+		return;
+	}
+	case ExpressionType::COMPARE_IN: {
+		FilterAtom atom {type, {}, {}, {}};
+		if (!ResolveFilterColumn(data, input, expression.GetChild(0), atom.column)) {
+			return;
+		}
+		std::string candidates;
+		for (idx_t i = 1; i < expression.GetChildCount(); i++) {
+			auto candidate = expression.GetChild(i);
+			if (candidate.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return;
+			}
+			atom.constants.push_back(candidate.GetConstantValue());
+			candidates += (candidates.empty() ? "" : ", ") + atom.constants.back().ToSQLString();
+		}
+		atom.text = atom.column.name + " IN (" + candidates + ")";
+		result.push_back(std::move(atom));
+		return;
+	}
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL: {
+		FilterAtom atom {type, {}, {}, {}};
+		// only a column or struct field itself, not an expression of it, as in the original
+		if (!ResolveFilterColumn(data, input, expression.GetChild(0), atom.column)) {
+			return;
+		}
+		atom.text = atom.column.name + (type == ExpressionType::OPERATOR_IS_NULL ? " IS NULL" : " IS NOT NULL");
+		result.push_back(std::move(atom));
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+//! Whether a data file may hold NULL and non-NULL values of a field, from the
+//! counts of its manifest entry. A field is NULL wherever a struct it is in is NULL.
+void FieldNullCounts(const IcebergDataFile &file, const FilterColumn &column, bool &has_null, bool &has_not_null) {
+	auto counts = [&](int32_t id, bool &may_be_null, bool &may_be_valid) {
+		auto value_count = file.value_counts.find(id);
+		auto null_count = file.null_value_counts.find(id);
+		auto known_values = value_count != file.value_counts.end();
+		if (null_count != file.null_value_counts.end()) {
+			may_be_null = null_count->second > 0;
+			may_be_valid = known_values ? value_count->second - null_count->second > 0 : true;
+		} else {
+			may_be_null = true;
+			may_be_valid = known_values ? value_count->second > 0 : true;
+		}
+	};
+	counts(column.column->id, has_null, has_not_null);
+	for (auto parent : column.parents) {
+		bool parent_null, parent_valid;
+		counts(parent->id, parent_null, parent_valid);
+		has_null |= parent_null;
+		has_not_null &= parent_valid;
+	}
+}
+
+//! A partition value as the original logs it after applying the transform
+std::string TransformedPartitionValue(const std::string &transform, const std::string &value) {
+	if (transform != "month" && transform != "year" && transform != "hour") {
+		return value;
+	}
+	int64_t number;
+	try {
+		number = std::stoll(value);
+	} catch (std::exception &) {
+		return value;
+	}
+	auto floor_div = [](int64_t a, int64_t b) {
+		return a / b - ((a % b != 0) && ((a < 0) != (b < 0)) ? 1 : 0);
+	};
+	char buffer[64];
+	if (transform == "year") {
+		return std::to_string(1970 + number);
+	}
+	if (transform == "month") {
+		auto year = 1970 + floor_div(number, 12);
+		auto month = number - floor_div(number, 12) * 12 + 1;
+		snprintf(buffer, sizeof(buffer), "%04lld-%02lld", static_cast<long long>(year), static_cast<long long>(month));
+		return buffer;
+	}
+	// the civil date of a day count, after Howard Hinnant's days_from_civil inverse
+	auto days = floor_div(number, 24);
+	auto hour = number - days * 24;
+	auto z = days + 719468;
+	auto era = floor_div(z, 146097);
+	auto doe = z - era * 146097;
+	auto yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	auto doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	auto mp = (5 * doy + 2) / 153;
+	auto day = doy - (153 * mp + 2) / 5 + 1;
+	auto month = mp < 10 ? mp + 3 : mp - 9;
+	auto year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+	snprintf(buffer, sizeof(buffer), "%04lld-%02lld-%02lld %02lld:00:00", static_cast<long long>(year),
+	         static_cast<long long>(month), static_cast<long long>(day), static_cast<long long>(hour));
+	return buffer;
+}
+
+std::string BytesLiteral(const std::string &bytes) {
+	static constexpr const char *DIGITS = "0123456789ABCDEF";
+	std::string result = "'";
+	for (auto c : bytes) {
+		auto byte = static_cast<uint8_t>(c);
+		result += "\\x";
+		result += DIGITS[byte >> 4];
+		result += DIGITS[byte & 15];
+	}
+	return result + "'::BLOB";
+}
+
+//! A bounds object of a VARIANT, flat by JSON path ($['a']['b']), nested by its path segments
+struct VariantBoundNode {
+	std::optional<std::string> leaf_sql;
+	std::string leaf_text;
+	std::vector<std::pair<std::string, std::unique_ptr<VariantBoundNode>>> children;
+
+	VariantBoundNode &Child(const std::string &key) {
+		for (auto &entry : children) {
+			if (entry.first == key) {
+				return *entry.second;
+			}
+		}
+		children.emplace_back(key, std::make_unique<VariantBoundNode>());
+		return *children.back().second;
+	}
+
+	std::string SQL() const {
+		if (leaf_sql || children.empty()) {
+			return leaf_sql ? *leaf_sql : std::string("NULL");
+		}
+		std::string result;
+		for (auto &entry : children) {
+			result += (result.empty() ? "" : ", ") + SQLString(entry.first) + ": " + entry.second->SQL();
+		}
+		return "{" + result + "}";
+	}
+
+	std::string Text() const {
+		if (leaf_sql || children.empty()) {
+			return leaf_sql ? leaf_text : std::string("NULL");
+		}
+		std::string result;
+		for (auto &entry : children) {
+			std::string key;
+			for (auto c : entry.first) {
+				key += c == '\'' ? std::string("\\'") : std::string(1, c);
+			}
+			result += (result.empty() ? "" : ", ") + std::string("'") + key + "': " + entry.second->Text();
+		}
+		return "{" + result + "}";
+	}
+};
+
+std::vector<std::string> JsonPathSegments(const std::string &path) {
+	std::vector<std::string> segments;
+	size_t pos = 0;
+	while ((pos = path.find("['", pos)) != std::string::npos) {
+		pos += 2;
+		auto end = path.find("']", pos);
+		if (end == std::string::npos) {
+			break;
+		}
+		segments.push_back(path.substr(pos, end - pos));
+		pos = end + 2;
+	}
+	return segments;
+}
+
+//! The nested VARIANT SQL literal and the text of a decoded bounds object, as the original rekeys it
+std::optional<std::pair<std::string, std::shared_ptr<VariantBoundNode>>> NestVariantBounds(const Value &decoded) {
+	if (decoded.IsNull()) {
+		return std::nullopt;
+	}
+	auto object = decoded.VariantToValue();
+	auto type = object.GetLogicalType();
+	if (object.IsNull() || type.GetTypeId() != LogicalTypeId::STRUCT) {
+		return std::nullopt;
+	}
+	auto root_pointer = std::make_shared<VariantBoundNode>();
+	auto &root = *root_pointer;
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		auto leaf = object.GetChild(i);
+		auto leaf_type = leaf.GetLogicalType();
+		auto node = &root;
+		for (auto &segment : JsonPathSegments(type.GetStructChildName(i))) {
+			node = &node->Child(segment);
+		}
+		auto id = leaf_type.GetTypeId();
+		if (id == LogicalTypeId::VARIANT || id == LogicalTypeId::STRUCT || id == LogicalTypeId::LIST) {
+			return std::nullopt;
+		}
+		node->leaf_sql =
+		    leaf.IsNull() ? std::string("NULL") : "CAST(" + leaf.ToSQLString() + " AS " + leaf_type.ToText() + ")";
+		node->leaf_text = leaf.IsNull() ? std::string("NULL") : leaf.ToText();
+	}
+	if (root.children.empty()) {
+		return std::nullopt;
+	}
+	return std::make_pair("(" + root.SQL() + ")::VARIANT", root_pointer);
+}
+
+//! One reason a data file may be ruled out: SQL false when no row of the file can match, or no SQL when it is known
+struct FileCheck {
+	idx_t file;
+	std::string sql;
+	std::string message;
+};
+
+struct DataFilePruner {
+	Context &context;
+	const ScanData &data;
+	const std::vector<FilterAtom> &atoms;
+	std::optional<std::set<int32_t>> mapped_ids;
+	//! The bounds objects of VARIANT columns by their bytes: as a nested VARIANT SQL literal and as text
+	std::map<std::string, std::optional<std::pair<std::string, std::shared_ptr<VariantBoundNode>>>> variant_bounds;
+
+	//! The text of the bounds of the field a comparison extracts, as the original logs them
+	static std::string VariantBoundsText(const VariantBoundNode &root, const FilterAtom &atom) {
+		auto node = &root;
+		for (auto &step : atom.variant_path) {
+			auto key = step.ToText();
+			const VariantBoundNode *child = nullptr;
+			for (auto &entry : node->children) {
+				if (entry.first == key) {
+					child = entry.second.get();
+				}
+			}
+			if (!child) {
+				return "N/A";
+			}
+			node = child;
+		}
+		return node->Text();
+	}
+
+	//! Whether the bounds of a VARIANT rule out a comparison of the key of the field it extracts, as the original:
+	//! only bounds of a scalar of the type rank of the constant say anything about it
+	std::optional<std::string> VariantCheck(const FilterAtom &atom, const IcebergDataFile &file,
+	                                        std::string &lower_text, std::string &upper_text) const {
+		auto id = atom.column.column->id;
+		auto lower = file.lower_bounds.find(id);
+		auto upper = file.upper_bounds.find(id);
+		if (lower == file.lower_bounds.end() || upper == file.upper_bounds.end() || atom.constants.empty() ||
+		    atom.constants[0].IsNull() || atom.constants[0].GetLogicalType().GetTypeId() != LogicalTypeId::BLOB) {
+			return std::nullopt;
+		}
+		auto low = variant_bounds.find(lower->second);
+		auto high = variant_bounds.find(upper->second);
+		if (low == variant_bounds.end() || high == variant_bounds.end() || !low->second || !high->second) {
+			return std::nullopt;
+		}
+		auto key = atom.constants[0].Get<blob_t>();
+		std::string constant(key.data(), key.size());
+		if (constant.empty()) {
+			return std::nullopt;
+		}
+		lower_text = VariantBoundsText(*low->second->second, atom);
+		upper_text = VariantBoundsText(*high->second->second, atom);
+		auto extract = [&](const std::string &bounds) {
+			auto result = "(" + bounds + ")";
+			for (auto &step : atom.variant_path) {
+				result = "variant_extract(" + result + ", " + step.ToSQLString() + ")";
+			}
+			return result;
+		};
+		auto rank = static_cast<uint8_t>(constant[0]);
+		auto same_rank = [&](const std::string &comparator) {
+			auto result = comparator + " >= " + BytesLiteral(std::string(1, static_cast<char>(rank)));
+			if (rank < 0xFF) {
+				result += " AND " + comparator + " < " + BytesLiteral(std::string(1, static_cast<char>(rank + 1)));
+			}
+			return result;
+		};
+		auto scalar = [&](const std::string &value) {
+			return "(" + value + " IS NOT NULL AND variant_typeof(" + value +
+			       ") <> 'VARIANT_NULL' AND NOT starts_with(" + "variant_typeof(" + value +
+			       "), 'OBJECT') AND NOT starts_with(variant_typeof(" + value + "), 'ARRAY'))";
+		};
+		auto low_value = extract(low->second->first);
+		auto high_value = extract(high->second->first);
+		auto low_key = "variant_comparator(" + low_value + ")";
+		auto high_key = "variant_comparator(" + high_value + ")";
+		auto known = scalar(low_value) + " AND " + scalar(high_value) + " AND " + same_rank(low_key) + " AND " +
+		             same_rank(high_key);
+		return "(NOT (" + known + ") OR " + CompareBounds(atom.type, true, low_key, high_key, BytesLiteral(constant)) +
+		       ")";
+	}
+
+	//! SQL comparing `low` and `high`, the bounds of the values of a file, to
+	//! `value`; transforms other than identity lose order within a partition value, so their comparisons include it
+	static std::string CompareBounds(ExpressionType type, bool identity, const std::string &low,
+	                                 const std::string &high, const std::string &value) {
+		switch (type) {
+		case ExpressionType::COMPARE_EQUAL:
+			return "(" + low + " <= " + value + " AND " + value + " <= " + high + ")";
+		case ExpressionType::COMPARE_LESSTHAN:
+			return low + (identity ? " < " : " <= ") + value;
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			return low + " <= " + value;
+		case ExpressionType::COMPARE_GREATERTHAN:
+			return high + (identity ? " > " : " >= ") + value;
+		default:
+			return high + " >= " + value;
+		}
+	}
+
+	static std::optional<bool> HasNaN(const IcebergDataFile &file, int32_t id) {
+		auto nan_count = file.nan_value_counts.find(id);
+		if (nan_count == file.nan_value_counts.end()) {
+			return std::nullopt;
+		}
+		return nan_count->second != 0;
+	}
+
+	//! Whether the partition value of the file rules it out for `atom`: false
+	//! when it does, SQL when a query decides it, nullopt when it does not
+	std::optional<std::string> PartitionCheck(const FilterAtom &atom, const IcebergPartitionField &field,
+	                                          const std::optional<std::string> &value,
+	                                          const IcebergDataFile &file) const {
+		auto &transform = field.transform;
+		if (atom.type == ExpressionType::OPERATOR_IS_NULL) {
+			// every transform but void maps NULL to NULL, and only NULL to NULL
+			return value ? std::optional<std::string>("false") : std::nullopt;
+		}
+		if (atom.type == ExpressionType::OPERATOR_IS_NOT_NULL) {
+			return value ? std::nullopt : std::optional<std::string>("false");
+		}
+		if (!value) {
+			// no comparison keeps a NULL
+			return std::string("false");
+		}
+		auto identity = transform == "identity";
+		auto monotonic = identity || transform == "year" || transform == "month" || transform == "day" ||
+		                 transform == "hour" || StartsWith(transform, "truncate");
+		auto bucket = StartsWith(transform, "bucket");
+		auto equality = atom.type == ExpressionType::COMPARE_EQUAL || atom.type == ExpressionType::COMPARE_IN;
+		if (!monotonic && !(bucket && equality)) {
+			return std::nullopt;
+		}
+		auto &column = *atom.column.column;
+		auto has_nan = HasNaN(file, field.source_id);
+		auto partition = "TRY_CAST(" + SQLString(*value) + " AS " + PartitionResultType(field, data.schema) + ")";
+		std::string result;
+		for (auto &constant : atom.constants) {
+			if (constant.IsNull()) {
+				continue;
+			}
+			auto type = atom.type == ExpressionType::COMPARE_IN ? ExpressionType::COMPARE_EQUAL : atom.type;
+			if (NaNMayMatch(constant, type, has_nan)) {
+				return std::nullopt;
+			}
+			auto transformed =
+			    "(" +
+			    PartitionTransformExpression(field, data.schema,
+			                                 "CAST(" + constant.ToSQLString() + " AS " + column.duckdb_type + ")") +
+			    ")";
+			result += (result.empty() ? "" : " OR ") + CompareBounds(type, identity, partition, partition, transformed);
+		}
+		return result.empty() ? std::string("false") : "(" + result + ")";
+	}
+
+	//! Whether the metrics of the file rule it out for `atom`, as PartitionCheck
+	std::optional<std::string> BoundsCheck(const FilterAtom &atom, const IcebergDataFile &file, std::string &lower_text,
+	                                       std::string &upper_text) const {
+		auto &column = *atom.column.column;
+		auto &type = column.type;
+		if (mapped_ids && !mapped_ids->count(column.id)) {
+			return std::nullopt;
+		}
+		if (atom.variant) {
+			return VariantCheck(atom, file, lower_text, upper_text);
+		}
+		// as the original, a VARIANT without both bounds is kept whatever its counts
+		if (type == "variant" && (!file.lower_bounds.count(column.id) || !file.upper_bounds.count(column.id))) {
+			return std::nullopt;
+		}
+		bool has_null, has_not_null;
+		FieldNullCounts(file, atom.column, has_null, has_not_null);
+		if (atom.type == ExpressionType::OPERATOR_IS_NULL) {
+			return has_null ? std::nullopt : std::optional<std::string>("false");
+		}
+		if (atom.type == ExpressionType::OPERATOR_IS_NOT_NULL) {
+			return has_not_null ? std::nullopt : std::optional<std::string>("false");
+		}
+		// UUID bounds of older Java writers compare signed; GEOMETRY and VARIANT bounds are not single values
+		if (!column.children.empty() || type == "struct" || type == "list" || type == "map" || type == "uuid" ||
+		    type == "variant" || StartsWith(type, "geometry") || StartsWith(type, "geography") ||
+		    column.duckdb_type.empty()) {
+			return std::nullopt;
+		}
+		if (!has_not_null) {
+			// every value is NULL, which no comparison keeps
+			return std::string("false");
+		}
+		auto lower = file.lower_bounds.find(column.id);
+		auto upper = file.upper_bounds.find(column.id);
+		auto floating = type == "float" || type == "double";
+		if (lower == file.lower_bounds.end() || upper == file.upper_bounds.end() ||
+		    (floating && (IsNaNBound(lower->second) || IsNaNBound(upper->second)))) {
+			return std::nullopt;
+		}
+		auto &factory = context.GetFactory();
+		auto low = DecodeIcebergPruningBound(factory, column, lower->second, false);
+		auto high = DecodeIcebergPruningBound(factory, column, upper->second, true);
+		if (!low || !high) {
+			return std::nullopt;
+		}
+		lower_text = *low;
+		upper_text = *high;
+		auto has_nan = floating ? HasNaN(file, column.id) : std::optional<bool>(false);
+		auto low_sql = "TRY_CAST(" + SQLString(*low) + " AS " + column.duckdb_type + ")";
+		auto high_sql = "TRY_CAST(" + SQLString(*high) + " AS " + column.duckdb_type + ")";
+		std::string result;
+		for (auto &constant : atom.constants) {
+			if (constant.IsNull()) {
+				continue;
+			}
+			auto compare = atom.type == ExpressionType::COMPARE_IN ? ExpressionType::COMPARE_EQUAL : atom.type;
+			if (NaNMayMatch(constant, compare, has_nan)) {
+				return std::nullopt;
+			}
+			auto value = "CAST(" + constant.ToSQLString() + " AS " + column.duckdb_type + ")";
+			result += (result.empty() ? "" : " OR ") + CompareBounds(compare, true, low_sql, high_sql, value);
+		}
+		return result.empty() ? std::string("false") : "(" + result + ")";
+	}
+
+	//! The checks of a file, in the order the original applies them: partition
+	//! values first, then the metrics. Stops at a check that rules the file out without a query.
+	void AddChecks(idx_t index, const IcebergScanFile &scan_file, std::vector<FileCheck> &result) const {
+		auto &file = *scan_file.data_file;
+		auto spec = data.specs.find(scan_file.spec_id);
+		if (spec != data.specs.end()) {
+			for (auto &field : spec->second.fields) {
+				if (field.transform == "void") {
+					continue;
+				}
+				auto value = std::find_if(file.partition.begin(), file.partition.end(),
+				                          [&](const std::pair<std::string, std::optional<std::string>> &entry) {
+					                          return entry.first == field.name;
+				                          });
+				if (value == file.partition.end()) {
+					continue;
+				}
+				for (auto &atom : atoms) {
+					if (atom.column.column->id != field.source_id) {
+						continue;
+					}
+					auto check = PartitionCheck(atom, field, value->second, file);
+					if (!check) {
+						continue;
+					}
+					auto raw = value->second ? *value->second : std::string("NULL");
+					auto transformed = value->second ? TransformedPartitionValue(field.transform, raw) : raw;
+					auto message = "Iceberg Filter Pushdown, skipped 'data_file': '" + file.file_path +
+					               "', partition column '" + atom.column.column->name + "' has raw value " + raw +
+					               " with transform '" + field.transform + "'. '" + field.transform + "(" + raw +
+					               ")=" + transformed + "' does not match filter: " + atom.text;
+					result.push_back(FileCheck {index, *check == "false" ? std::string() : *check, message});
+					if (*check == "false") {
+						return;
+					}
+				}
+			}
+		}
+		for (auto &atom : atoms) {
+			std::string lower = "N/A";
+			std::string upper = "N/A";
+			auto check = BoundsCheck(atom, file, lower, upper);
+			if (!check) {
+				continue;
+			}
+			auto message = "Iceberg Filter Pushdown, skipped 'data_file': '" + file.file_path + "', column '" +
+			               (atom.variant ? atom.variant_name : atom.column.name) + "' with bounds [" + lower + ", " +
+			               upper + "] did not match filter: " + atom.text;
+			result.push_back(FileCheck {index, *check == "false" ? std::string() : *check, message});
+			if (*check == "false") {
+				return;
+			}
+		}
+	}
+};
+
+void PruneDataFiles(TableFunction::FilterPushdownInput &input, ScanData &data) {
+	std::vector<FilterAtom> atoms;
+	for (idx_t f = 0; f < input.GetFilterCount(); f++) {
+		CollectFilterAtoms(data, input, input.GetFilter(f), atoms);
+	}
+	if (atoms.empty() || data.files.empty()) {
+		return;
+	}
+	auto &context = input.GetContext();
+	DataFilePruner pruner {context, data, atoms, std::nullopt};
+	if (data.name_mapping) {
+		pruner.mapped_ids.emplace();
+		for (auto &entry : data.mapped_field_ids) {
+			pruner.mapped_ids->insert(entry.second);
+		}
+	}
+	// decode the bounds of the VARIANT columns that comparisons use, batched as the checks
+	std::set<int32_t> variant_ids;
+	for (auto &atom : atoms) {
+		if (atom.variant) {
+			variant_ids.insert(atom.column.column->id);
+		}
+	}
+	if (!variant_ids.empty()) {
+		std::vector<std::string> blobs;
+		for (auto &file : data.files) {
+			if (!file.data_file) {
+				continue;
+			}
+			for (auto id : variant_ids) {
+				for (auto bounds : {&file.data_file->lower_bounds, &file.data_file->upper_bounds}) {
+					auto bound = bounds->find(id);
+					if (bound != bounds->end() && pruner.variant_bounds.emplace(bound->second, std::nullopt).second) {
+						blobs.push_back(bound->second);
+					}
+				}
+			}
+		}
+		static constexpr idx_t BOUNDS_PER_QUERY = 500;
+		for (idx_t start = 0; start < blobs.size(); start += BOUNDS_PER_QUERY) {
+			auto end = std::min<idx_t>(blobs.size(), start + BOUNDS_PER_QUERY);
+			std::string select;
+			for (idx_t i = start; i < end; i++) {
+				select += (select.empty() ? "" : ", ") + std::string("TRY(variant_bytes_to_variant(") +
+				          BytesLiteral(blobs[i]) + "))";
+			}
+			try {
+				auto rows = QueryInTransaction(context, "SELECT " + select);
+				for (idx_t i = start; !rows.empty() && i < end && i - start < rows[0].size(); i++) {
+					try {
+						pruner.variant_bounds[blobs[i]] = NestVariantBounds(rows[0][i - start]);
+					} catch (std::exception &) {
+						// bounds that do not decode say nothing about the file
+					}
+				}
+			} catch (std::exception &) {
+				// bounds that do not decode say nothing about the files
+			}
+		}
+	}
+	std::vector<FileCheck> checks;
+	for (idx_t i = 0; i < data.files.size(); i++) {
+		if (data.files[i].data_file) {
+			pruner.AddChecks(i, data.files[i], checks);
+		}
+	}
+	// whether each check rules its file out
+	std::vector<bool> rules_out(checks.size(), false);
+	static constexpr idx_t CHECKS_PER_QUERY = 500;
+	std::vector<idx_t> pending;
+	auto evaluate = [&]() {
+		if (pending.empty()) {
+			return;
+		}
+		std::string select;
+		for (auto index : pending) {
+			select += (select.empty() ? "" : ", ") + std::string("coalesce(") + checks[index].sql + ", true)";
+		}
+		try {
+			auto rows = QueryInTransaction(context, "SELECT " + select);
+			for (idx_t i = 0; !rows.empty() && i < pending.size() && i < rows[0].size(); i++) {
+				auto &match = rows[0][i];
+				rules_out[pending[i]] = !match.IsNull() && !match.Get<bool>();
+			}
+		} catch (std::exception &) {
+			// a check the table's types do not support keeps its files; the reader applies the filter to the rows
+		}
+		pending.clear();
+	};
+	for (idx_t i = 0; i < checks.size(); i++) {
+		if (checks[i].sql.empty()) {
+			rules_out[i] = true;
+			continue;
+		}
+		pending.push_back(i);
+		if (pending.size() == CHECKS_PER_QUERY) {
+			evaluate();
+		}
+	}
+	evaluate();
+	std::set<idx_t> skipped;
+	for (idx_t i = 0; i < checks.size(); i++) {
+		if (rules_out[i] && skipped.insert(checks[i].file).second) {
+			context.Log(LogLevel::LOG_INFO, checks[i].message, "Iceberg");
+		}
+	}
+	if (skipped.empty()) {
+		return;
+	}
+	std::vector<IcebergScanFile> kept;
+	for (idx_t i = 0; i < data.files.size(); i++) {
+		if (!skipped.count(i)) {
+			kept.push_back(std::move(data.files[i]));
+		}
+	}
+	data.files = std::move(kept);
+}
+
+void PruneManifests(TableFunction::FilterPushdownInput &input, ScanData &data) {
 	if (data.files.empty() || data.manifests.empty()) {
 		return;
 	}
 	auto &context = input.GetContext();
 	ManifestPruner pruner {context, data, input};
+	// a manifest whose files are all ruled out already, also by an earlier call, is not checked again
+	std::set<idx_t> listed;
+	for (auto &file : data.files) {
+		listed.insert(file.manifest_index);
+	}
 	std::vector<idx_t> candidates;
 	std::string select;
 	for (idx_t m = 0; m < data.manifests.size(); m++) {
+		if (!listed.count(m)) {
+			continue;
+		}
 		auto &manifest = data.manifests[m];
 		auto spec = data.specs.find(manifest.partition_spec_id);
 		if (spec == data.specs.end() || spec->second.fields.empty() ||
@@ -754,12 +1751,23 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	data.files = std::move(kept);
 }
 
+void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &data = input.GetBindData<ScanData>();
+	auto disabled = input.GetContext().GetConfig().TryGetOption("iceberg_test_disable_file_pruning");
+	if (disabled && !disabled->value.IsNull() && disabled->value.Get<bool>()) {
+		return;
+	}
+	PruneManifests(input, data);
+	PruneDataFiles(input, data);
+	RecordPlanCapture(data);
+}
+
 struct ScanState {
 	idx_t next = 0;
 };
 
 constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGINT, filter_query VARCHAR, "
-                                       "column_values MAP(VARCHAR, VARCHAR), "
+                                       "column_values MAP(VARCHAR, VARCHAR), column_defaults MAP(VARCHAR, VARCHAR), "
                                        "column_statistics MAP(VARCHAR, MAP(VARCHAR, VARCHAR)), "
                                        "field_ids MAP(VARCHAR, INTEGER))";
 
@@ -795,6 +1803,17 @@ void ScanExec(TableFunction::ExecInput &input) {
 				                                 : Value::CreateNull(factory, varchar));
 			}
 			fields.emplace_back("column_values", Value::CreateMap(factory, values));
+		}
+		if (file.column_defaults.empty()) {
+			fields.emplace_back("column_defaults",
+			                    Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, VARCHAR)")));
+		} else {
+			std::vector<std::pair<Value, Value>> defaults;
+			for (auto &entry : file.column_defaults) {
+				defaults.emplace_back(Value::Create(factory, varchar_t(entry.first)),
+				                      Value::Create(factory, varchar_t(entry.second)));
+			}
+			fields.emplace_back("column_defaults", Value::CreateMap(factory, defaults));
 		}
 		if (file.column_statistics.empty()) {
 			fields.emplace_back("column_statistics",
@@ -838,6 +1857,681 @@ void IcebergScanBind(TableFunction::BindInput &input) {
 	auto options = IcebergOptions::FromArguments(input);
 	auto table = ResolveTableMetadata(context, PathArgument(input), options);
 	BindScan(input, table, options);
+}
+
+//===--------------------------------------------------------------------===//
+// Stored scan tasks: iceberg_scan_plan lists the files of a scan with what reading them needs, iceberg_scan_tasks
+// reads such a list back
+//===--------------------------------------------------------------------===//
+constexpr const char *DELETE_FILE_TYPE = "STRUCT(file_path VARCHAR, file_format VARCHAR, content INTEGER, "
+                                         "file_size_in_bytes BIGINT, record_count BIGINT, equality_ids INTEGER[], "
+                                         "referenced_data_file VARCHAR, content_offset BIGINT, "
+                                         "content_size_in_bytes BIGINT)";
+
+//! The columns of a scan task, in the order iceberg_scan_plan returns them; a type of nullptr is any STRUCT
+constexpr const char *TASK_COLUMNS[][2] = {{"file_path", "VARCHAR"},
+                                           {"file_format", "VARCHAR"},
+                                           {"file_size_in_bytes", "BIGINT"},
+                                           {"record_count", "BIGINT"},
+                                           {"sequence_number", "BIGINT"},
+                                           {"first_row_id", "BIGINT"},
+                                           {"partition_spec_id", "INTEGER"},
+                                           {"partition_constants", nullptr},
+                                           {"delete_files", nullptr},
+                                           {"snapshot_id", "BIGINT"},
+                                           {"schema_id", "INTEGER"},
+                                           {"metadata", "VARIANT"},
+                                           {"schema", nullptr},
+                                           {"row_filter", "VARCHAR"}};
+constexpr idx_t NO_TASK_FIELD = static_cast<idx_t>(-1);
+
+enum TaskColumn : idx_t {
+	TASK_FILE_PATH,
+	TASK_FILE_FORMAT,
+	TASK_FILE_SIZE,
+	TASK_RECORD_COUNT,
+	TASK_SEQUENCE_NUMBER,
+	TASK_FIRST_ROW_ID,
+	TASK_PARTITION_SPEC_ID,
+	TASK_PARTITION_CONSTANTS,
+	TASK_DELETE_FILES,
+	TASK_SNAPSHOT_ID,
+	TASK_SCHEMA_ID,
+	TASK_METADATA,
+	TASK_SCHEMA,
+	TASK_ROW_FILTER,
+	TASK_COLUMN_COUNT
+};
+
+//! The STRUCT type of the rows of a schema, as SQL
+std::string SchemaStructSQL(const IcebergSchema &schema) {
+	std::string fields;
+	for (auto &column : schema.columns) {
+		fields += (fields.empty() ? "" : ", ") + SQLIdentifier(column.name) + " " + column.duckdb_type;
+	}
+	return "STRUCT(" + fields + ")";
+}
+
+//! Checks that a row filter is one Boolean expression of comparisons, Boolean operators, IN and null checks
+void ValidateRowFilter(Context &context, const std::string &row_filter) {
+	using namespace duckdb_yyjson; // NOLINT
+	auto rows =
+	    QueryInTransaction(context, "SELECT json_serialize_sql(" + SQLString("SELECT " + row_filter) + ")::VARCHAR");
+	if (rows.empty() || rows[0].empty() || rows[0][0].IsNull()) {
+		return;
+	}
+	auto text = rows[0][0].ToText();
+	auto doc = yyjson_read(text.data(), text.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		return;
+	}
+	std::unique_ptr<yyjson_doc, void (*)(yyjson_doc *)> owned(doc, yyjson_doc_free);
+	auto root = yyjson_doc_get_root(doc);
+	if (yyjson_get_bool(yyjson_obj_get(root, "error"))) {
+		// the scan of the filter reports the parser error
+		return;
+	}
+	static constexpr const char *UNSUPPORTED =
+	    "Iceberg row_filter supports comparisons, Boolean operators, IN and null checks; subqueries, parameters and "
+	    "function calls are not supported";
+	auto statements = yyjson_obj_get(root, "statements");
+	auto node = yyjson_obj_get(yyjson_arr_get_first(statements), "node");
+	auto select_list = yyjson_obj_get(node, "select_list");
+	if (yyjson_arr_size(statements) != 1 || yyjson_arr_size(select_list) != 1) {
+		throw BinderException("Iceberg row_filter requires exactly one Boolean expression");
+	}
+	// a filter that is more than an expression, e.g. that ends a FROM clause, is no row filter
+	auto node_type = yyjson_get_str(yyjson_obj_get(node, "type"));
+	auto from_type = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(node, "from_table"), "type"));
+	auto is_set = [&](const char *key) {
+		auto value = yyjson_obj_get(node, key);
+		return value && !yyjson_is_null(value) && !(yyjson_is_arr(value) && yyjson_arr_size(value) == 0);
+	};
+	auto cte_map = yyjson_obj_get(yyjson_obj_get(node, "cte_map"), "map");
+	if (!node_type || std::string(node_type) != "SELECT_NODE" || !from_type || std::string(from_type) != "EMPTY" ||
+	    is_set("where_clause") || is_set("group_expressions") || is_set("having") || is_set("qualify") ||
+	    is_set("sample") || is_set("modifiers") || yyjson_arr_size(cte_map) != 0) {
+		throw BinderException(UNSUPPORTED);
+	}
+	static constexpr const char *ALLOWED[] = {"COLUMN_REF",  "CONSTANT", "CAST",    "COMPARISON",
+	                                          "CONJUNCTION", "BETWEEN",  "OPERATOR"};
+	std::vector<yyjson_val *> pending {yyjson_arr_get_first(select_list)};
+	while (!pending.empty()) {
+		auto val = pending.back();
+		pending.pop_back();
+		if (yyjson_is_arr(val)) {
+			size_t idx, max;
+			yyjson_val *child;
+			yyjson_arr_foreach(val, idx, max, child) {
+				pending.push_back(child);
+			}
+		} else if (yyjson_is_obj(val)) {
+			size_t idx, max;
+			yyjson_val *key, *child;
+			yyjson_obj_foreach(val, idx, max, key, child) {
+				if (std::string(yyjson_get_str(key)) == "class") {
+					auto expression_class = yyjson_get_str(child);
+					bool allowed = false;
+					for (auto candidate : ALLOWED) {
+						allowed = allowed || (expression_class && std::string(expression_class) == candidate);
+					}
+					if (!allowed) {
+						throw BinderException(UNSUPPORTED);
+					}
+				} else if (std::string(yyjson_get_str(key)) != "value") {
+					// the value of a constant is data, not an expression
+					pending.push_back(child);
+				}
+			}
+		}
+	}
+}
+
+//! The SQL literal of a nullable string
+std::string OptionalLiteral(const std::optional<std::string> &value) {
+	return value ? SQLString(*value) : std::string("NULL");
+}
+
+std::string OptionalLiteral(const std::optional<int64_t> &value) {
+	return value ? std::to_string(*value) : std::string("NULL");
+}
+
+std::string DeleteFileLiteral(const IcebergDataFile &file) {
+	std::string ids;
+	for (auto id : file.equality_ids) {
+		ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+	}
+	return "{'file_path': " + SQLString(file.file_path) + ", 'file_format': " + SQLString(file.file_format) +
+	       ", 'content': " + std::to_string(static_cast<int32_t>(file.content)) +
+	       ", 'file_size_in_bytes': " + std::to_string(file.file_size_in_bytes) +
+	       ", 'record_count': " + std::to_string(file.record_count) + ", 'equality_ids': [" + ids +
+	       "]::INTEGER[], 'referenced_data_file': " + OptionalLiteral(file.referenced_data_file) +
+	       ", 'content_offset': " + OptionalLiteral(file.content_offset) +
+	       ", 'content_size_in_bytes': " + OptionalLiteral(file.content_size_in_bytes) + "}";
+}
+
+//! The column of a schema of the table that a partition field takes its values from: in the selected schema, or in
+//! an earlier one
+const IcebergColumn *PartitionSource(const IcebergTableMetadata &metadata, const IcebergSchema &schema,
+                                     int32_t source_id) {
+	if (auto column = schema.FindColumn(source_id)) {
+		return column;
+	}
+	for (auto &candidate : metadata.schemas) {
+		if (auto column = candidate.second.FindColumn(source_id)) {
+			return column;
+		}
+	}
+	return nullptr;
+}
+
+//! Fails when the name refers to a table that is not one of an Iceberg catalog
+void CheckNotOtherTable(Context &context, const std::string &name) {
+	auto parts = ParseQualifiedName(name);
+	if (parts.size() < 2 || parts.size() > 3 || name.find('/') != std::string::npos) {
+		return;
+	}
+	std::string qualified;
+	for (auto &part : parts) {
+		qualified += (qualified.empty() ? "" : ".") + SQLIdentifier(part);
+	}
+	try {
+		QueryInTransaction(context, "SELECT 1 FROM " + qualified + " LIMIT 0");
+	} catch (std::exception &) {
+		// not a table: a table location
+		return;
+	}
+	throw InvalidInputException("Table '" + name + "' is not an Iceberg REST catalog table");
+}
+
+void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto first = input.GetConstantArgument(0);
+	if (first.IsNull()) {
+		throw InvalidInputException("Expected a table name (catalog.schema.table) or a table location, got NULL");
+	}
+	std::optional<std::string> row_filter;
+	bool produce_sequence_number = false;
+	std::string scan_options;
+	for (idx_t i = 1; i < input.GetArgCount(); i++) {
+		auto name = Lower(input.GetArgName(i));
+		auto value = input.GetConstantArgument(i);
+		if (value.IsNull()) {
+			if (name == "row_filter") {
+				throw InvalidInputException("iceberg_scan_plan row_filter cannot be NULL");
+			}
+			if (name == "produce_sequence_number") {
+				throw InvalidInputException("iceberg_scan_plan produce_sequence_number cannot be NULL");
+			}
+			throw InvalidInputException("iceberg_scan_plan snapshot arguments cannot be NULL");
+		}
+		if (name == "row_filter") {
+			row_filter = value.ToText();
+		} else if (name == "produce_sequence_number") {
+			produce_sequence_number = value.Get<bool>();
+		} else if (!name.empty()) {
+			scan_options += ", " + SQLIdentifier(name) + " = " + value.ToSQLString();
+		}
+	}
+	auto options = IcebergOptions::FromArguments(input);
+	auto name = first.ToText();
+	auto catalog_table = ResolveCatalogTable(context, name);
+	if (!catalog_table) {
+		CheckNotOtherTable(context, name);
+	}
+	auto table = catalog_table ? std::move(*catalog_table) : ResolveTableMetadata(context, name, options);
+	auto &metadata = table.metadata;
+	auto scan = table.GetSnapshot(options);
+	auto &schema = metadata.GetSchema(scan.schema_id);
+	auto plan = PlanScan(context, table, scan, options);
+
+	// a row filter keeps the files its pushdown into a scan of the table does not rule out by their metadata: the
+	// pushdown of a plan of that scan records them, and no data is read
+	std::optional<std::set<std::string>> matching;
+	if (row_filter) {
+		ValidateRowFilter(context, *row_filter);
+		static std::atomic<uint64_t> next_token {0};
+		auto token = std::to_string(reinterpret_cast<uintptr_t>(&table)) + "-" + std::to_string(++next_token);
+		auto &captures = GetPlanCaptures();
+		struct CaptureCleanup {
+			PlanCaptures &captures;
+			std::string token;
+			~CaptureCleanup() {
+				std::lock_guard<std::mutex> guard(captures.lock);
+				captures.files.erase(token);
+			}
+		} cleanup {captures, token};
+		auto rows = QueryInTransaction(context, "EXPLAIN SELECT 1 FROM __iceberg_plan_capture(" + SQLString(name) +
+		                                            ", " + SQLString(token) + scan_options + ") WHERE " + *row_filter);
+		bool empty_result = false;
+		for (auto &row : rows) {
+			for (auto &value : row) {
+				auto text = value.IsNull() ? std::string() : value.ToText();
+				empty_result = empty_result || text.find("EMPTY_RESULT") != std::string::npos ||
+				               text.find("Empty Result") != std::string::npos;
+			}
+		}
+		matching.emplace();
+		if (!empty_result) {
+			std::lock_guard<std::mutex> guard(captures.lock);
+			auto entry = captures.files.find(token);
+			if (entry == captures.files.end()) {
+				matching.reset();
+			} else {
+				matching->insert(entry->second.begin(), entry->second.end());
+			}
+		}
+	}
+
+	// the identity partition sources of every spec, also those the selected schema does not have
+	std::map<int32_t, const IcebergColumn *> sources;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			auto source = PartitionSource(metadata, schema, field.source_id);
+			if (field.transform == "identity" && source && source->children.empty()) {
+				sources.emplace(field.source_id, source);
+			}
+		}
+	}
+	auto snapshot_id = scan.snapshot ? std::to_string(scan.snapshot->snapshot_id) : std::string("NULL");
+	std::vector<std::string> rows;
+	for (auto &file : plan.files) {
+		if (matching && !matching->count(file.path)) {
+			continue;
+		}
+		auto &data_file = *file.data_file;
+		auto spec = metadata.partition_specs.find(file.spec_id);
+		std::string constants;
+		for (auto &source : sources) {
+			std::optional<std::string> value;
+			if (spec != metadata.partition_specs.end()) {
+				for (auto &field : spec->second.fields) {
+					if (field.transform != "identity" || field.source_id != source.first) {
+						continue;
+					}
+					for (auto &partition_value : data_file.partition) {
+						if (partition_value.first == field.name) {
+							value = partition_value.second;
+						}
+					}
+				}
+			}
+			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(" +
+			             OptionalLiteral(value) + " AS " + source.second->duckdb_type + ")";
+		}
+		std::string deletes;
+		for (auto &delete_file : file.delete_files) {
+			deletes += (deletes.empty() ? "" : ", ") + DeleteFileLiteral(*delete_file);
+		}
+		rows.push_back("(" + SQLString(data_file.file_path) + ", " + SQLString(data_file.file_format) + ", " +
+		               std::to_string(data_file.file_size_in_bytes) + "::BIGINT, " +
+		               std::to_string(data_file.record_count) + "::BIGINT, " +
+		               (produce_sequence_number ? std::to_string(file.sequence_number) : std::string("NULL")) +
+		               "::BIGINT, " + OptionalLiteral(file.first_row_id) + "::BIGINT, " + std::to_string(file.spec_id) +
+		               "::INTEGER, {" + constants + "}, CAST([" + deletes + "] AS " + DELETE_FILE_TYPE + "[]), " +
+		               snapshot_id + "::BIGINT, " + std::to_string(scan.schema_id) + "::INTEGER)");
+	}
+	std::string where;
+	if (rows.empty()) {
+		// a row of the types, which no row passes
+		std::string constants;
+		for (auto &source : sources) {
+			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(NULL AS " +
+			             source.second->duckdb_type + ")";
+		}
+		rows.push_back("(NULL::VARCHAR, NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, "
+		               "NULL::INTEGER, {" +
+		               constants + "}, CAST([] AS " + DELETE_FILE_TYPE + "[]), NULL::BIGINT, NULL::INTEGER)");
+		where = " WHERE false";
+	}
+	std::string values;
+	for (auto &row : rows) {
+		values += (values.empty() ? "" : ", ") + row;
+	}
+	input.ReplaceWithQuery(
+	    "SELECT t.*, m.metadata, CAST(NULL AS " + SchemaStructSQL(schema) + ") AS \"schema\", CAST(" +
+	    OptionalLiteral(row_filter) + " AS VARCHAR) AS row_filter FROM (VALUES " + values +
+	    ") t(file_path, file_format, file_size_in_bytes, record_count, sequence_number, first_row_id, "
+	    "partition_spec_id, partition_constants, delete_files, snapshot_id, schema_id), (SELECT CAST(CAST(" +
+	    SQLString(metadata.metadata_json) + " AS JSON) AS VARIANT) AS metadata) m" + where);
+}
+
+//! Where the columns of a scan task are in the task structs of a call
+struct TaskLayout {
+	//! The field of each column, NO_TASK_FIELD for a row_filter it lacks
+	std::vector<idx_t> fields;
+	std::optional<LogicalType> schema_type;
+	//! The field ids the partition constants are named by
+	std::vector<int32_t> partition_ids;
+};
+
+TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type) {
+	TaskLayout result;
+	std::map<std::string, idx_t> indexes;
+	for (idx_t i = 0; i < task_type.GetStructChildCount(); i++) {
+		auto name = task_type.GetStructChildName(i);
+		if (!indexes.emplace(Lower(name), i).second) {
+			throw BinderException("iceberg_scan_tasks input contains duplicate column " + name);
+		}
+	}
+	auto delete_files_type = std::string(DELETE_FILE_TYPE) + "[]";
+	for (idx_t c = 0; c < TASK_COLUMN_COUNT; c++) {
+		std::string name = TASK_COLUMNS[c][0];
+		auto entry = indexes.find(name);
+		if (entry == indexes.end()) {
+			if (c == TASK_ROW_FILTER) {
+				result.fields.push_back(NO_TASK_FIELD);
+				continue;
+			}
+			throw BinderException("iceberg_scan_tasks missing required input column '" + name + "'");
+		}
+		auto type = task_type.GetStructChildType(entry->second);
+		std::string expected = c == TASK_DELETE_FILES ? delete_files_type
+		                       : TASK_COLUMNS[c][1]   ? std::string(TASK_COLUMNS[c][1])
+		                                              : std::string("STRUCT");
+		bool valid = TASK_COLUMNS[c][1] || c == TASK_DELETE_FILES ? type == factory.ParseType(expected)
+		                                                          : type.GetTypeId() == LogicalTypeId::STRUCT;
+		if (!valid) {
+			throw BinderException("iceberg_scan_tasks input column '" + name + "' has unexpected type " +
+			                      type.ToText() + " (expected " + factory.ParseType(expected).ToText() + ")");
+		}
+		result.fields.push_back(entry->second);
+	}
+	result.schema_type.emplace(task_type.GetStructChildType(result.fields[TASK_SCHEMA]));
+	if (result.schema_type->GetStructChildCount() == 0) {
+		throw BinderException("iceberg_scan_tasks schema must contain at least one column");
+	}
+	auto partition_type = task_type.GetStructChildType(result.fields[TASK_PARTITION_CONSTANTS]);
+	std::set<int32_t> ids;
+	for (idx_t i = 0; i < partition_type.GetStructChildCount(); i++) {
+		auto name = partition_type.GetStructChildName(i);
+		int32_t id = 0;
+		bool numeric = !name.empty() && name.size() < 10 && name.find_first_not_of("0123456789") == std::string::npos;
+		if (numeric) {
+			id = std::stoi(name);
+		}
+		if (!numeric || id <= 0 || !ids.insert(id).second) {
+			throw BinderException("iceberg_scan_tasks partition constant names must be distinct positive field IDs");
+		}
+		result.partition_ids.push_back(id);
+	}
+	return result;
+}
+
+//! A column of a task, which only the optional columns may leave NULL
+Value TaskValue(Factory &factory, const Value &task, const TaskLayout &layout, TaskColumn column,
+                bool nullable = false) {
+	if (layout.fields[column] == NO_TASK_FIELD) {
+		return Value::CreateNull(factory, factory.ParseType("VARCHAR"));
+	}
+	auto value = task.GetChild(layout.fields[column]);
+	if (!nullable && value.IsNull()) {
+		throw InvalidInputException(std::string("iceberg_scan_tasks input column '") + TASK_COLUMNS[column][0] +
+		                            "' cannot be NULL");
+	}
+	return value;
+}
+
+//! The metadata of the tasks of a call, which they all share
+struct TaskMetadata {
+	std::string json;
+	std::string schema_id;
+	std::string snapshot_id;
+	IcebergTableMetadata metadata;
+	const IcebergSchema *schema = nullptr;
+};
+
+void ReadTaskMetadata(Factory &factory, const std::string &json, const Value &schema_id, const Value &snapshot_id,
+                      const LogicalType &schema_type, TaskMetadata &result) {
+	using namespace duckdb_yyjson; // NOLINT
+	auto doc = yyjson_read(json.data(), json.size(), YYJSON_READ_NOFLAG);
+	if (doc) {
+		std::unique_ptr<yyjson_doc, void (*)(yyjson_doc *)> owned(doc, yyjson_doc_free);
+		auto root = yyjson_doc_get_root(doc);
+		auto present = [](yyjson_val *obj, const char *key) {
+			auto value = yyjson_obj_get(obj, key);
+			return value && !yyjson_is_null(value);
+		};
+		if (!present(root, "location") || !present(root, "last-updated-ms")) {
+			throw InvalidInputException("iceberg_scan_tasks metadata requires location and last-updated-ms");
+		}
+		size_t idx, max;
+		yyjson_val *item;
+		yyjson_arr_foreach(yyjson_obj_get(root, "schemas"), idx, max, item) {
+			if (!present(item, "schema-id")) {
+				throw InvalidInputException("iceberg_scan_tasks metadata schema requires schema-id");
+			}
+		}
+		yyjson_arr_foreach(yyjson_obj_get(root, "partition-specs"), idx, max, item) {
+			if (!present(item, "spec-id")) {
+				throw InvalidInputException("iceberg_scan_tasks metadata partition spec requires spec-id");
+			}
+		}
+	}
+	result.metadata = ParseTableMetadata(json);
+	auto schema = result.metadata.schemas.find(static_cast<int32_t>(GetInt(schema_id, 0)));
+	if (schema == result.metadata.schemas.end()) {
+		throw InvalidInputException("iceberg_scan_tasks schema_id is absent from the metadata");
+	}
+	result.schema = &schema->second;
+	if (factory.ParseType(SchemaStructSQL(*result.schema)) != schema_type) {
+		throw InvalidInputException("iceberg_scan_tasks schema column does not match the selected metadata schema");
+	}
+	if (!snapshot_id.IsNull() && !result.metadata.FindSnapshot(GetInt(snapshot_id, 0))) {
+		throw InvalidInputException("iceberg_scan_tasks snapshot_id is absent from the metadata");
+	}
+}
+
+IcebergDataFile ReadDeleteDescriptor(Factory &factory, const Value &descriptor) {
+	static constexpr const char *FIELDS[] = {"file_path",          "file_format",  "content",
+	                                         "file_size_in_bytes", "record_count", "equality_ids"};
+	if (descriptor.IsNull() || descriptor.GetLogicalType() != factory.ParseType(DELETE_FILE_TYPE)) {
+		throw InvalidInputException("iceberg_scan_tasks requires non-NULL delete descriptors of the scan-plan type");
+	}
+	for (idx_t i = 0; i < 6; i++) {
+		if (descriptor.GetChild(i).IsNull()) {
+			throw InvalidInputException(std::string("iceberg_scan_tasks delete descriptor ") + FIELDS[i] +
+			                            " cannot be NULL");
+		}
+	}
+	IcebergDataFile file;
+	file.file_path = descriptor.GetChild(0).ToText();
+	file.file_format = descriptor.GetChild(1).ToText();
+	auto content = descriptor.GetChild(2).Get<int32_t>();
+	if (content != 1 && content != 2) {
+		throw InvalidInputException("iceberg_scan_tasks invalid delete content " + std::to_string(content));
+	}
+	file.content = static_cast<FileContent>(content);
+	file.file_size_in_bytes = descriptor.GetChild(3).Get<int64_t>();
+	file.record_count = descriptor.GetChild(4).Get<int64_t>();
+	if (file.file_path.empty() || file.file_size_in_bytes < 0 || file.record_count < 0) {
+		throw InvalidInputException(
+		    "iceberg_scan_tasks delete file requires a path and nonnegative size and record count");
+	}
+	auto ids = descriptor.GetChild(5);
+	std::set<int32_t> seen;
+	for (idx_t i = 0; i < ids.GetChildCount(); i++) {
+		auto id = ids.GetChild(i);
+		if (id.IsNull() || id.Get<int32_t>() <= 0 || !seen.insert(id.Get<int32_t>()).second) {
+			throw InvalidInputException("iceberg_scan_tasks equality_ids must contain distinct positive field IDs");
+		}
+		file.equality_ids.push_back(id.Get<int32_t>());
+	}
+	if (content == 2 && file.equality_ids.empty()) {
+		throw InvalidInputException("iceberg_scan_tasks equality delete requires equality_ids");
+	}
+	if (!descriptor.GetChild(6).IsNull()) {
+		file.referenced_data_file = descriptor.GetChild(6).ToText();
+	}
+	if (!descriptor.GetChild(7).IsNull()) {
+		file.content_offset = descriptor.GetChild(7).Get<int64_t>();
+	}
+	if (!descriptor.GetChild(8).IsNull()) {
+		file.content_size_in_bytes = descriptor.GetChild(8).Get<int64_t>();
+	}
+	auto format = Lower(file.file_format);
+	if (format == "puffin") {
+		if (content != 1 || !file.referenced_data_file || file.referenced_data_file->empty() || !file.content_offset ||
+		    !file.content_size_in_bytes || *file.content_offset < 0 || *file.content_size_in_bytes < 12 ||
+		    *file.content_offset > file.file_size_in_bytes ||
+		    *file.content_size_in_bytes > file.file_size_in_bytes - *file.content_offset) {
+			throw InvalidInputException("iceberg_scan_tasks invalid Puffin deletion-vector descriptor");
+		}
+	} else if (format != "parquet") {
+		throw NotImplementedException("File format '" + file.file_format + "' not supported for deletes");
+	}
+	return file;
+}
+
+void ScanTasksBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto list_type = input.GetArgType(0);
+	if (list_type.GetTypeId() != LogicalTypeId::LIST ||
+	    list_type.GetListChildType().GetTypeId() != LogicalTypeId::STRUCT) {
+		throw BinderException("iceberg_scan_tasks requires a list of task structs");
+	}
+	auto layout = BindTaskLayout(factory, list_type.GetListChildType());
+	auto tasks = input.GetConstantArgument(0);
+	auto task_count = tasks.IsNull() ? 0 : tasks.GetChildCount();
+
+	std::optional<TaskMetadata> shared;
+	std::map<std::string, bool> validated_filters;
+	IcebergOptions options;
+	bool exact_count = true;
+	idx_t cardinality = 0;
+	ScanData data;
+	auto json_type = factory.ParseType("JSON");
+	for (idx_t t = 0; t < task_count; t++) {
+		auto task = tasks.GetChild(t);
+		if (task.IsNull()) {
+			throw InvalidInputException("iceberg_scan_tasks requires non-NULL task structs");
+		}
+		auto schema_id = TaskValue(factory, task, layout, TASK_SCHEMA_ID, true);
+		auto snapshot_id = TaskValue(factory, task, layout, TASK_SNAPSHOT_ID, true);
+		auto metadata_value = TaskValue(factory, task, layout, TASK_METADATA, true);
+		if (metadata_value.IsNull() || schema_id.IsNull()) {
+			throw InvalidInputException("iceberg_scan_tasks metadata and schema_id cannot be NULL");
+		}
+		auto json = metadata_value.Cast(factory, json_type).ToText();
+		auto snapshot_text = snapshot_id.IsNull() ? std::string() : snapshot_id.ToText();
+		if (shared) {
+			if (json != shared->json || schema_id.ToText() != shared->schema_id ||
+			    snapshot_text != shared->snapshot_id) {
+				throw InvalidInputException(
+				    "iceberg_scan_tasks requires one metadata document, schema ID, and snapshot ID");
+			}
+		} else {
+			shared.emplace();
+			ReadTaskMetadata(factory, json, schema_id, snapshot_id, *layout.schema_type, *shared);
+			shared->json = std::move(json);
+			shared->schema_id = schema_id.ToText();
+			shared->snapshot_id = snapshot_text;
+		}
+		auto &metadata = shared->metadata;
+		auto &schema = *shared->schema;
+		auto path = TaskValue(factory, task, layout, TASK_FILE_PATH);
+		auto format = TaskValue(factory, task, layout, TASK_FILE_FORMAT);
+		auto size = TaskValue(factory, task, layout, TASK_FILE_SIZE);
+		auto count = TaskValue(factory, task, layout, TASK_RECORD_COUNT);
+		if (count.Get<int64_t>() < 0) {
+			throw InvalidInputException("iceberg_scan_tasks record_count cannot be negative");
+		}
+		auto spec_id = TaskValue(factory, task, layout, TASK_PARTITION_SPEC_ID).Get<int32_t>();
+		auto spec = metadata.partition_specs.find(spec_id);
+		if (spec == metadata.partition_specs.end()) {
+			throw InvalidInputException("iceberg_scan_tasks partition_spec_id is absent from the metadata");
+		}
+		IcebergDataFile data_file;
+		data_file.file_path = path.ToText();
+		data_file.file_format = format.ToText();
+		data_file.file_size_in_bytes = size.Get<int64_t>();
+		data_file.record_count = count.Get<int64_t>();
+
+		IcebergScanFile file;
+		file.path = data_file.file_path;
+		file.spec_id = spec_id;
+		auto partition_constants = TaskValue(factory, task, layout, TASK_PARTITION_CONSTANTS);
+		std::map<int32_t, std::string> constants;
+		for (idx_t i = 0; i < layout.partition_ids.size(); i++) {
+			auto id = layout.partition_ids[i];
+			auto value = partition_constants.GetChild(i);
+			auto source = PartitionSource(metadata, schema, id);
+			if (!source || factory.ParseType(source->duckdb_type) != value.GetLogicalType()) {
+				throw InvalidInputException("iceberg_scan_tasks partition constant " + std::to_string(id) +
+				                            " does not match the table schemas");
+			}
+			// the constants of the identity sources of the other specs are no values of this file
+			bool identity = false;
+			for (auto &field : spec->second.fields) {
+				identity = identity || (field.transform == "identity" && field.source_id == id);
+			}
+			const IcebergColumn *column = nullptr;
+			for (auto &candidate : schema.columns) {
+				if (candidate.id == id) {
+					column = &candidate;
+				}
+			}
+			// a NULL constant leaves a column the file lacks its default
+			if (identity && column && !value.IsNull()) {
+				file.column_defaults.emplace_back(column->name, value.ToText());
+				constants[id] = value.ToText();
+			}
+		}
+		std::vector<IcebergDataFile> delete_files;
+		auto deletes = TaskValue(factory, task, layout, TASK_DELETE_FILES);
+		for (idx_t i = 0; i < deletes.GetChildCount(); i++) {
+			delete_files.push_back(ReadDeleteDescriptor(factory, deletes.GetChild(i)));
+		}
+		if (Lower(data_file.file_format) != "parquet") {
+			throw NotImplementedException("File format '" + data_file.file_format +
+			                              "' not supported, only supports 'parquet' currently");
+		}
+		if (data_file.file_path.empty() || data_file.file_size_in_bytes < 0) {
+			throw InvalidInputException("Iceberg data file requires a path and nonnegative size");
+		}
+		std::vector<const IcebergDataFile *> positional;
+		std::vector<const IcebergDataFile *> equality;
+		for (auto &delete_file : delete_files) {
+			(delete_file.content == FileContent::EQUALITY_DELETES ? equality : positional).push_back(&delete_file);
+		}
+		auto filter = TaskValue(factory, task, layout, TASK_ROW_FILTER, true);
+		std::string row_filter = filter.IsNull() ? std::string() : filter.ToText();
+		if (!row_filter.empty() && !validated_filters.count(row_filter)) {
+			ValidateRowFilter(context, row_filter);
+			validated_filters[row_filter] = true;
+		}
+		FoldDeletes(factory, options, metadata.location, metadata, schema, data_file, positional, equality, row_filter,
+		            constants, file, exact_count);
+		cardinality += static_cast<idx_t>(data_file.record_count);
+		data.files.push_back(std::move(file));
+	}
+	if (shared) {
+		data.schema = *shared->schema;
+		data.specs = shared->metadata.partition_specs;
+		data.mapped_field_ids = NameMappingFieldIds(shared->metadata);
+		data.name_mapping = shared->metadata.properties.count("schema.name-mapping.default") > 0;
+	} else {
+		// no task: the columns of the schema column, which no file is read with
+		for (idx_t i = 0; i < layout.schema_type->GetStructChildCount(); i++) {
+			IcebergColumn column;
+			column.id = static_cast<int32_t>(i + 1);
+			column.name = layout.schema_type->GetStructChildName(i);
+			column.duckdb_type = layout.schema_type->GetStructChildType(i).ToText();
+			data.schema.columns.push_back(std::move(column));
+		}
+	}
+	input.SetCardinality(cardinality, exact_count);
+	input.SetReaderOption("schema", MakeReaderSchema(factory, data.schema));
+	input.SetReaderOption("allow_empty", Value::Create(factory, true));
+	input.SetBindData<ScanData>(std::move(data));
+}
+
+void ScanPlanUnreachableBind(TableFunction::BindInput &) {
+	throw InvalidInputException("iceberg_scan_plan is replaced by a query before it is bound");
+}
+
+void ScanPlanUnreachableExec(TableFunction::ExecInput &) {
 }
 
 //===--------------------------------------------------------------------===//
@@ -1134,7 +2828,8 @@ bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &sc
 }
 
 template <class INPUT>
-static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, const IcebergOptions &options) {
+static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, const IcebergOptions &options,
+                             const std::string &capture_token = std::string()) {
 	auto &context = input.GetContext();
 	auto scan = table.GetSnapshot(options);
 	auto &schema = table.metadata.GetSchema(scan.schema_id);
@@ -1175,6 +2870,9 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
 	data.mapped_field_ids = NameMappingFieldIds(table.metadata);
+	data.name_mapping = table.metadata.properties.count("schema.name-mapping.default") > 0;
+	data.capture_token = capture_token;
+	RecordPlanCapture(data);
 	input.template SetBindData<ScanData>(std::move(data));
 }
 
@@ -1187,6 +2885,14 @@ void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTabl
 	BindScanInternal(input, table, options);
 }
 
+//! The scan iceberg_scan_plan plans a row filter with: it records the files the pushdown of the filter leaves
+static void PlanCaptureBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	BindScanInternal(input, table, options, input.GetConstantArgument(1).ToText());
+}
+
 void RegisterScanFunctions(Extension &extension, Factory &factory) {
 	auto scan = MakeScanFunction(factory, "iceberg_scan");
 	scan.WithSignature([&](FunctionSignature &signature) {
@@ -1195,6 +2901,34 @@ void RegisterScanFunctions(Extension &extension, Factory &factory) {
 	});
 	scan.SetBindCallback(IcebergScanBind);
 	extension.Register(scan);
+
+	auto plan_capture = MakeScanFunction(factory, "__iceberg_plan_capture");
+	plan_capture.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		AddIcebergOptions(signature, factory, true);
+	});
+	plan_capture.SetBindCallback(PlanCaptureBind);
+	extension.Register(plan_capture);
+
+	auto scan_tasks = MakeScanFunction(factory, "iceberg_scan_tasks");
+	scan_tasks.WithSignature(
+	    [&](FunctionSignature &signature) { signature.AddParameter(factory.CreateType(LogicalTypeId::ANY)); });
+	scan_tasks.SetBindCallback(ScanTasksBind);
+	extension.Register(scan_tasks);
+
+	auto scan_plan = TableFunction::Create(factory);
+	scan_plan.SetName("iceberg_scan_plan");
+	scan_plan.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		AddIcebergOptions(signature, factory, true);
+		signature.AddTypedKwarg("options", "row_filter", factory.ParseType("VARCHAR"));
+		signature.AddTypedKwarg("options", "produce_sequence_number", factory.ParseType("BOOLEAN"));
+	});
+	scan_plan.SetBindReplaceCallback(ScanPlanBindReplace);
+	scan_plan.SetBindCallback(ScanPlanUnreachableBind);
+	scan_plan.SetExecCallback(ScanPlanUnreachableExec);
+	extension.Register(scan_plan);
 
 	auto deletion_vector = TableFunction::Create(factory);
 	deletion_vector.SetName("__iceberg_deletion_vector");

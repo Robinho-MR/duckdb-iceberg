@@ -366,9 +366,119 @@ struct Overload {
 	ScalarFunction::ExecCallback exec;
 };
 
+//===--------------------------------------------------------------------===//
+// ICEBERG_FIXED: a BLOB of a fixed length, written ICEBERG_FIXED(n)
+//===--------------------------------------------------------------------===//
+constexpr const char *FIXED_TYPE_NAME = "ICEBERG_FIXED";
+
+void BindFixedType(const LogicalType &type) {
+	if (type.GetParam(0).GetValue().Get<int32_t>() <= 0) {
+		throw InvalidInputException("ICEBERG_FIXED length must be a positive integer");
+	}
+}
+
+//! Writes the bytes of `blob` into the result, refusing those of another length than the result's ICEBERG_FIXED
+template <bool TRY>
+void WriteFixed(ScalarFunction::ExecInput &input, const Vector &blob) {
+	auto result = input.GetResult();
+	auto length = result.GetLogicalType().GetParam(0).GetValue().Get<int32_t>();
+	auto view = blob.GetView();
+	auto validity = result.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		auto bytes = view.Data<blob_t>()[view.SelAt(i)].view();
+		if (bytes.size() != static_cast<size_t>(length)) {
+			if (TRY) {
+				validity.SetInvalid(i);
+				continue;
+			}
+			throw InvalidInputException("Expected " + std::to_string(length) + " bytes for ICEBERG_FIXED(" +
+			                            std::to_string(length) + "), got " + std::to_string(bytes.size()));
+		}
+		result.AssignString(i, bytes);
+	}
+}
+
+//! A cast to ICEBERG_FIXED(n): the value as a BLOB, which must have n bytes
+template <bool TRY>
+void ToFixedExec(ScalarFunction::ExecInput &input) {
+	auto source = input.GetArg(0);
+	if (source.GetLogicalType().GetTypeId() == LogicalTypeId::BLOB) {
+		WriteFixed<TRY>(input, source);
+		return;
+	}
+	auto &factory = input.GetContext().GetFactory();
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("BLOB"));
+	DataChunk converted(factory, types);
+	auto blob = converted.GetVector(0);
+	if (TRY) {
+		source.TryCast(factory, blob);
+	} else {
+		source.Cast(factory, blob);
+	}
+	WriteFixed<TRY>(input, blob);
+}
+
+void FixedToBlobExec(ScalarFunction::ExecInput &input) {
+	auto source = input.GetArg(0);
+	auto result = input.GetResult();
+	auto view = source.GetView();
+	auto validity = result.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		result.AssignString(i, view.Data<blob_t>()[view.SelAt(i)].view());
+	}
+}
+
+ScalarFunction MakeFixedCastFunction(Factory &factory, const LogicalType &source, const LogicalType &target,
+                                     ScalarFunction::ExecCallback exec) {
+	auto function = ScalarFunction::Create(factory);
+	function.SetName("iceberg_fixed_cast");
+	function.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter("value", source);
+		signature.SetReturnType(target);
+	});
+	function.SetExecCallback(exec);
+	return function;
+}
+
+void RegisterFixedCast(Extension &extension, Factory &factory, const LogicalType &source, const LogicalType &target,
+                       ScalarFunction::ExecCallback exec, ScalarFunction::ExecCallback try_exec, int64_t cost) {
+	auto function = MakeFixedCastFunction(factory, source, target, exec);
+	auto try_function = MakeFixedCastFunction(factory, source, target, try_exec);
+	auto cast = CastFunction::Create(factory);
+	cast.SetSourceType(source).SetTargetType(target).SetImplicitCastCost(cost);
+	cast.SetFunction(function).SetTryFunction(try_function);
+	extension.Register(cast);
+}
+
+void RegisterFixedType(Extension &extension, Factory &factory) {
+	auto blob = factory.ParseType("BLOB");
+	auto type = CustomType::Create(factory);
+	type.SetName(FIXED_TYPE_NAME).SetBaseType(blob);
+	type.AddParameter("length", factory.ParseType("INTEGER")).SetBindCallback(BindFixedType);
+	extension.Register(type);
+	auto fixed = blob.WithAlias(factory, FIXED_TYPE_NAME);
+	// JSON is an alias of VARCHAR, and must not bypass the length check
+	for (auto source : {"BLOB", "VARCHAR", "JSON", "UUID", "BIT", "VARIANT"}) {
+		RegisterFixedCast(extension, factory, factory.ParseType(source), fixed, ToFixedExec<false>, ToFixedExec<true>,
+		                  -1);
+	}
+	RegisterFixedCast(extension, factory, fixed, fixed, ToFixedExec<false>, ToFixedExec<true>, -1);
+	RegisterFixedCast(extension, factory, fixed, blob, FixedToBlobExec, FixedToBlobExec, 0);
+}
+
 } // namespace
 
 void RegisterTransformFunctions(Extension &extension, Factory &factory) {
+	RegisterFixedType(extension, factory);
 	static constexpr Overload BUCKETS[] = {{"INTEGER", BucketInteger},
 	                                       {"BIGINT", BucketBigint},
 	                                       {"VARCHAR", BucketString},
