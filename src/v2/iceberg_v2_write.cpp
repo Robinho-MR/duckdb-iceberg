@@ -1014,9 +1014,7 @@ std::string BoundsMap(Factory &factory, const std::vector<MetricsField> &fields,
 			}
 		}
 	}
-	if (entries.empty()) {
-		return "NULL::MAP(INTEGER, BLOB)";
-	}
+	// as the original, a file without bounds has an empty map, not a NULL one
 	return "CAST(MAP {" + entries + "} AS MAP(INTEGER, BLOB))";
 }
 
