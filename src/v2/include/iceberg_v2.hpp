@@ -258,11 +258,13 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json);
 //! The path of the metadata file of a table location
 std::string GetMetadataPath(Context &context, const std::string &path, const IcebergOptions &options);
 //! Reads the metadata of the table at a path (a table directory or a metadata
-//! file)
-IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options);
+//! file); with `committed`, a catalog table as the transaction first saw it, without its own changes
+IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options,
+                                          bool committed = false);
 //! The table of an attached Iceberg catalog that a name `database.schema.table` refers to, as the transaction of
-//! the context sees it; nullopt when the name refers to none
-std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const std::string &name);
+//! the context sees it (with `committed`, as it first saw it); nullopt when the name refers to none
+std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const std::string &name,
+                                                        bool committed = false);
 //! The components of a qualified name, unquoted
 std::vector<std::string> ParseQualifiedName(const std::string &name);
 //! The DuckDB type of a primitive Iceberg type, as SQL

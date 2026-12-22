@@ -875,6 +875,12 @@ public:
 	void CacheTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema, const std::string &name,
 	                std::shared_ptr<LoadedTable> table);
 	IcebergRestSchema &GetSchemaEntry(const std::vector<std::string> &levels);
+	//! What the catalog knows of a schema, which the original hands out without asking the catalog
+	enum class SchemaState { ASSUMED, EXISTS, MISSING };
+	SchemaState GetSchemaState(const std::string &name);
+	void SetSchemaState(const std::string &name, SchemaState state);
+	//! Asks the catalog whether a schema exists, and records the answer
+	bool VerifySchema(Context &context, const std::string &name);
 	//! The levels of a schema name
 	std::vector<std::string> SchemaLevels(const std::string &name) const;
 	//! Sends the changes of a transaction to the catalog
@@ -896,6 +902,8 @@ public:
 private:
 	std::mutex lock;
 	std::map<std::string, std::unique_ptr<IcebergRestSchema>> schemas;
+	//! What the catalog said of the schemas it was asked about, for every transaction
+	std::map<std::string, SchemaState> schema_states;
 };
 
 //===--------------------------------------------------------------------===//
@@ -1347,6 +1355,7 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			                                    "attach");
 		}
 		input.SetDefaultSchema(*default_schema);
+		SetSchemaState(*default_schema, SchemaState::EXISTS);
 	}
 }
 
@@ -1582,6 +1591,29 @@ IcebergRestSchema &IcebergRestDatabase::GetSchemaEntry(const std::vector<std::st
 	return *entry;
 }
 
+IcebergRestDatabase::SchemaState IcebergRestDatabase::GetSchemaState(const std::string &name) {
+	std::lock_guard<std::mutex> guard(lock);
+	auto entry = schema_states.find(name);
+	return entry == schema_states.end() ? SchemaState::ASSUMED : entry->second;
+}
+
+void IcebergRestDatabase::SetSchemaState(const std::string &name, SchemaState state) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (state == SchemaState::ASSUMED) {
+		schema_states.erase(name);
+	} else {
+		schema_states[name] = state;
+	}
+}
+
+bool IcebergRestDatabase::VerifySchema(Context &context, const std::string &name) {
+	auto missing =
+	    Request(context, options, Url("namespaces/" + EncodeNamespace(options, SchemaLevels(name))), false, true)
+	        .missing;
+	SetSchemaState(name, missing ? SchemaState::MISSING : SchemaState::EXISTS);
+	return !missing;
+}
+
 VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto name = std::string(input.GetName());
@@ -1595,9 +1627,12 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 			return &GetSchemaEntry(levels);
 		}
 	}
-	auto response =
-	    Request(input.GetContext(), options, Url("namespaces/" + EncodeNamespace(options, levels)), false, true);
-	if (response.missing) {
+	// as the original, CREATE SCHEMA and DROP SCHEMA ask the catalog; other lookups assume the schema exists until
+	// a table lookup in it finds that it does not
+	if (input.IsDDL()) {
+		return VerifySchema(input.GetContext(), name) ? &GetSchemaEntry(levels) : nullptr;
+	}
+	if (GetSchemaState(name) == SchemaState::MISSING) {
 		return nullptr;
 	}
 	return &GetSchemaEntry(levels);
@@ -1614,6 +1649,7 @@ void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
 	for (auto &levels : ListNamespaces(input.GetContext(), {})) {
 		auto &schema = GetSchemaEntry(levels);
 		auto name = std::string(schema.GetName());
+		SetSchemaState(name, SchemaState::EXISTS);
 		if (!dropped.count(name)) {
 			created.erase(name);
 			input.Add(schema);
@@ -1801,8 +1837,19 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto name = std::string(input.GetName());
-	auto loaded = GetRestDatabase().LoadTable(context, transaction, *this, name);
+	auto &database = GetRestDatabase();
+	auto loaded = database.LoadTable(context, transaction, *this, name);
 	if (!loaded) {
+		// as the original, a table that is not found has the catalog asked whether its schema exists
+		auto schema_name = std::string(GetName());
+		bool created;
+		{
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			created = transaction.created_schemas.count(schema_name) > 0;
+		}
+		if (!created && database.GetSchemaState(schema_name) == IcebergRestDatabase::SchemaState::ASSUMED) {
+			database.VerifySchema(context, schema_name);
+		}
 		return nullptr;
 	}
 	return &GetTableEntry(context, transaction, name, loaded, AtClauseOptions(input.GetAtClause()));
@@ -3103,6 +3150,26 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		                   "PARTITION_BY (__iceberg_file), WRITE_PARTITION_COLUMNS false, "
 		                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, "
 		                   "RETURN_STATS)";
+		// a row changed twice would get two delete entries: refuse it, as the original's delete operator does
+		if (!parts.empty()) {
+			std::string positions_sql;
+			for (idx_t i = 0; i < parts.size(); i++) {
+				positions_sql += std::string(i == 0 ? "" : " UNION ALL ") + "SELECT " + FILENAME_COLUMN + ", " +
+				                 POSITION_COLUMN + " FROM __iceberg_rows_" + std::to_string(i);
+			}
+			auto statements =
+			    connection.ParseSQL("SELECT " + std::string(FILENAME_COLUMN) + ", " + POSITION_COLUMN + " FROM (" +
+			                        positions_sql + ") GROUP BY ALL HAVING count(*) > 1 LIMIT 1");
+			auto statement = statements.Next();
+			for (idx_t i = 0; i < parts.size(); i++) {
+				statement.AddCollection("__iceberg_rows_" + std::to_string(i), *parts[i].rows, parts[i].names);
+			}
+			if (!FetchAll(connection.Execute(statement)).empty()) {
+				throw NotImplementedException(
+				    "The same row was updated multiple times - this is not (yet) supported in "
+				    "Iceberg. Eliminate duplicate matches prior to running the UPDATE");
+			}
+		}
 		int64_t deleted = 0;
 		idx_t changed_rows = 0;
 		std::vector<CopiedFile> copied_files;
@@ -3170,9 +3237,14 @@ std::string IcebergRestDatabase::QualifiedName(const std::vector<std::string> &l
 
 // The transaction creates and drops schemas when it commits
 VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) {
+	if (input.IsReplace()) {
+		throw NotImplementedException(
+		    "CREATE OR REPLACE not supported in DuckDB-Iceberg. Please use separate Drop and Create Statements");
+	}
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto name = std::string(input.GetName());
 	auto levels = SchemaLevels(name);
+	SetSchemaState(name, SchemaState::ASSUMED);
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		if (!transaction.dropped_schemas.erase(name)) {
@@ -3186,6 +3258,7 @@ void IcebergRestDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto &rest_schema = schema.Cast<IcebergRestSchema>();
 	auto name = std::string(rest_schema.GetName());
+	SetSchemaState(name, SchemaState::ASSUMED);
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	if (!transaction.created_schemas.erase(name)) {
 		transaction.dropped_schemas[name] = rest_schema.levels;
@@ -3473,6 +3546,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 	for (auto &schema : transaction.created_schemas) {
 		auto body = "{\"namespace\": " + NamespaceJSON(schema.second) + ", \"properties\": {}}";
 		Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body);
+		SetSchemaState(schema.first, SchemaState::EXISTS);
 	}
 	for (auto &schema : transaction.schema_properties) {
 		std::string updates, removals;
@@ -3603,6 +3677,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 	for (auto &schema : transaction.dropped_schemas) {
 		Request(context, options, Url("namespaces/" + EncodeNamespace(options, schema.second)), false, false,
 		        HttpMethod::HTTP_DELETE);
+		SetSchemaState(schema.first, SchemaState::ASSUMED);
 	}
 }
 
@@ -3647,6 +3722,29 @@ std::vector<std::string> CreateTableUpdates(const std::string &metadata_json) {
 	        "{\"action\": \"set-properties\", \"updates\": {" + properties + "}}"};
 }
 
+//! Whether a type is, or nests, a VARCHAR with a collation
+static bool HasCollation(const LogicalType &type) {
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::VARCHAR:
+		return type.GetParamCount() > 0;
+	case LogicalTypeId::LIST:
+		return HasCollation(type.GetListChildType());
+	case LogicalTypeId::ARRAY:
+		return HasCollation(type.GetArrayChildType());
+	case LogicalTypeId::MAP:
+		return HasCollation(type.GetMapKeyType()) || HasCollation(type.GetMapValueType());
+	case LogicalTypeId::STRUCT:
+		for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+			if (HasCollation(type.GetStructChildType(i))) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
 VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
@@ -3660,8 +3758,22 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 		if (input.GetColumnGenerated(i)) {
 			throw NotImplementedException("Generated columns are not supported for Iceberg tables");
 		}
+		if (HasCollation(input.GetColumnType(i))) {
+			throw NotImplementedException("Column collations are not supported for Iceberg tables");
+		}
 		names.emplace_back(input.GetColumnName(i));
 		types.push_back(input.GetColumnType(i));
+	}
+	{
+		auto schema_name = std::string(GetName());
+		bool created;
+		{
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			created = transaction.created_schemas.count(schema_name) > 0;
+		}
+		if (!created && GetRestDatabase().GetSchemaState(schema_name) == IcebergRestDatabase::SchemaState::MISSING) {
+			throw InvalidInputException("Schema with name \"" + schema_name + "\" does not exist");
+		}
 	}
 	auto options = ParseCreateOptions(context, input.GetOptions());
 	int32_t last_column_id = 0;
@@ -3684,6 +3796,11 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	            ClientSortOrderJSON(context, sort_keys, iceberg_schema, sort_keys.empty() ? 0 : 1) +
 	            ", \"properties\": {" + properties + "}" +
 	            (options.location.empty() ? std::string() : ", \"location\": " + JsonQuote(options.location)) + "}";
+	// the clauses are validated first, as the original does before CREATE OR REPLACE is refused
+	if (input.IsReplace()) {
+		throw NotImplementedException(
+		    "CREATE OR REPLACE not supported in DuckDB-Iceberg. Please use separate Drop and Create Statements");
+	}
 	auto &database = GetRestDatabase();
 	auto stage = database.options.stage_create_tables;
 	TableKey key(encoded, name);
@@ -3809,9 +3926,6 @@ IcebergColumn &FindField(IcebergSchema &schema, const std::vector<std::string> &
 	auto *fields = &schema.columns;
 	IcebergColumn *result = nullptr;
 	for (idx_t i = 0; i < path.size(); i++) {
-		if (result && result->type == "map" && Lower(path[i]) == "key") {
-			throw CatalogError("Cannot alter '" + DottedPath(path) + "': map keys can't be changed");
-		}
 		result = nullptr;
 		for (auto &field : *fields) {
 			if (Lower(field.name) == Lower(path[i])) {
@@ -3825,6 +3939,25 @@ IcebergColumn &FindField(IcebergSchema &schema, const std::vector<std::string> &
 		fields = &result->children;
 	}
 	return *result;
+}
+
+//! The column or field at a path of a schema, or null when there is none
+IcebergColumn *TryFindField(IcebergSchema &schema, const std::vector<std::string> &path) {
+	auto *fields = &schema.columns;
+	IcebergColumn *result = nullptr;
+	for (auto &name : path) {
+		result = nullptr;
+		for (auto &field : *fields) {
+			if (Lower(field.name) == Lower(name)) {
+				result = &field;
+			}
+		}
+		if (!result) {
+			return nullptr;
+		}
+		fields = &result->children;
+	}
+	return result;
 }
 
 //! Removes the column or field at a path of a schema
@@ -4170,6 +4303,28 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		if (kind == Alteration::ADD_COLUMN && nested) {
 			throw NotImplementedException("ADD COLUMN for Nested Types not supported for Iceberg tables");
 		}
+		// the catalog validates alterations itself, with the original's messages
+		if (kind == Alteration::ADD_COLUMN) {
+			if (TryFindField(schema, {new_name})) {
+				throw CatalogError("Column with name \"" + new_name + "\" already exists!");
+			}
+		} else {
+			auto field_path = path;
+			field_path.push_back(new_name);
+			auto *parent = TryFindField(schema, path);
+			if (!parent) {
+				throw CatalogError("The parent column ('" + DottedPath(path) + "') does not exist on the table '" +
+				                   table_name + "', ADD COLUMN failed to add a new field");
+			}
+			if (TryFindField(schema, field_path)) {
+				throw CatalogError("The column ('" + DottedPath(field_path) + "') already exists on the table '" +
+				                   table_name + "', ADD COLUMN failed to add a new field");
+			}
+			if (parent->type != "struct") {
+				throw CatalogError("Can't add field '" + new_name + "' to column '" + DottedPath(path) +
+				                   "', because the parent is not a struct (type: " + parent->duckdb_type + ")");
+			}
+		}
 		auto column = MakeIcebergColumn(new_name, type, metadata.format_version, last_column_id);
 		if (has_default()) {
 			SetColumnDefaults(context, column, std::string(*input.GetColumnDefault()), metadata.format_version, true);
@@ -4177,17 +4332,35 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		if (kind == Alteration::ADD_COLUMN) {
 			schema.columns.push_back(std::move(column));
 		} else {
-			auto &parent = FindField(schema, path, table_name);
-			if (parent.type != "struct") {
-				throw CatalogError("Can't add field '" + new_name + "' to column '" + DottedPath(path) +
-				                   "', because the parent is not a struct");
-			}
-			parent.children.push_back(std::move(column));
+			FindField(schema, path, table_name).children.push_back(std::move(column));
 		}
 		break;
 	}
 	case Alteration::DROP_COLUMN:
 	case Alteration::DROP_FIELD: {
+		if (kind == Alteration::DROP_COLUMN) {
+			if (!TryFindField(schema, path)) {
+				throw CatalogError("Attempted to drop column '" + DottedPath(path) + "' from table '" + table_name +
+				                   "', but no column by this name exists in the current schema (id: " +
+				                   std::to_string(metadata.current_schema_id) + ")");
+			}
+		} else {
+			auto parent_path = path;
+			parent_path.pop_back();
+			auto *parent = TryFindField(schema, parent_path);
+			if (!parent || !TryFindField(schema, path)) {
+				throw CatalogError("The column ('" + DottedPath(path) + "') doesnt exist on the table '" + table_name +
+				                   "', DROP COLUMN failed to remove the field");
+			}
+			if (parent->type != "struct") {
+				throw CatalogError("Cannot drop field \"" + path.back() + "\" from column \"" + path.front() +
+				                   "\" - it's not a struct");
+			}
+			if (parent->children.size() == 1) {
+				throw CatalogError("Can't drop field '" + DottedPath(path) +
+				                   "' because it's the last field of the STRUCT!");
+			}
+		}
 		auto &field = FindField(schema, path, table_name);
 		auto &spec = metadata.GetPartitionSpec(metadata.default_spec_id);
 		for (auto &partition_field : spec.fields) {
@@ -4216,9 +4389,37 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		break;
 	}
 	case Alteration::RENAME_COLUMN:
-	case Alteration::RENAME_FIELD:
+	case Alteration::RENAME_FIELD: {
+		if (kind == Alteration::RENAME_COLUMN) {
+			if (!TryFindField(schema, path)) {
+				throw BinderException("Column with name '" + DottedPath(path) + "' does not exist on the table '" +
+				                      table_name + "', RENAME COLUMN failed");
+			}
+			if (TryFindField(schema, {new_name})) {
+				throw BinderException("Column with name '" + new_name + "' already exists on the table '" + table_name +
+				                      "', RENAME COLUMN failed");
+			}
+		} else {
+			if (!TryFindField(schema, path)) {
+				throw CatalogError("The column ('" + DottedPath(path) + "') doesn't exist on the table '" + table_name +
+				                   "', RENAME COLUMN failed");
+			}
+			auto parent_path = path;
+			parent_path.pop_back();
+			if (TryFindField(schema, parent_path)->type != "struct") {
+				throw CatalogError("Cannot rename field \"" + path.back() + "\" from column \"" + path.front() +
+				                   "\" - can only rename fields inside a struct");
+			}
+			auto new_path = parent_path;
+			new_path.push_back(new_name);
+			if (TryFindField(schema, new_path)) {
+				throw CatalogError("The column ('" + DottedPath(new_path) + "') already exists on the table '" +
+				                   table_name + "', RENAME COLUMN failed to rename the field");
+			}
+		}
 		FindField(schema, path, table_name).name = new_name;
 		break;
+	}
 	case Alteration::SET_COLUMN_TYPE: {
 		if (input.GetUsingExpression()) {
 			throw NotImplementedException("ALTER TYPE with a USING expression is not "
@@ -4233,6 +4434,13 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		if (metadata.format_version < 3) {
 			target = MakeIcebergColumn(column.name, input.GetColumnType(), metadata.format_version, unused_id);
 		}
+		if (column.children.empty() && !target.children.empty()) {
+			// as the original, the field keeps its id and the nested fields it gains get new ones
+			auto next_id = last_column_id - 1;
+			target = MakeIcebergColumn(column.name, input.GetColumnType(), metadata.format_version, next_id);
+			last_column_id = std::max(last_column_id, next_id);
+			column.children = std::move(target.children);
+		}
 		column.type = target.type;
 		column.duckdb_type = target.duckdb_type;
 		column.write_default.reset();
@@ -4242,9 +4450,17 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	case Alteration::SET_COLUMN_NOT_NULL:
 		throw InvalidInputException("Cannot change nullable column to non-nullable");
 	case Alteration::DROP_COLUMN_NOT_NULL:
+		if (!TryFindField(schema, path)) {
+			throw BinderException("Binder Error: Table \"" + table_name + "\" does not have a column with name \"" +
+			                      path.back() + "\"");
+		}
 		FindField(schema, path, table_name).required = false;
 		break;
 	case Alteration::SET_COLUMN_DEFAULT: {
+		if (!TryFindField(schema, path)) {
+			throw BinderException("Binder Error: Table \"" + table_name + "\" does not have a column with name \"" +
+			                      path.back() + "\"");
+		}
 		auto &column = FindField(schema, path, table_name);
 		if (has_default()) {
 			SetColumnDefaults(context, column, std::string(*input.GetColumnDefault()), metadata.format_version, false);
@@ -4978,7 +5194,17 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		                            std::to_string(min_size) + ") must be <= 'max_file_size_bytes' (" +
 		                            std::to_string(max_size) + ")");
 	}
-	if (metadata.format_version >= 3) {
+	// as the original, the version the table had when the transaction first saw it decides, not an upgrade the
+	// transaction made
+	auto committed_version = metadata.format_version;
+	{
+		std::lock_guard<std::mutex> guard(object->transaction->lock);
+		auto pending = object->transaction->pending.find(key);
+		if (pending != object->transaction->pending.end() && pending->second.base) {
+			committed_version = pending->second.base->table.metadata.format_version;
+		}
+	}
+	if (committed_version >= 3) {
 		throw NotImplementedException("iceberg_rewrite_data_files does not yet support V3 tables");
 	}
 	auto output_spec_id = rewrite.output_spec_id.value_or(metadata.default_spec_id);
@@ -5286,10 +5512,17 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 
 } // namespace
 
-std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const std::string &name) {
+std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const std::string &name, bool committed) {
 	auto object = FindCatalogObject(context, name, true);
 	if (!object || !object->loaded) {
 		return std::nullopt;
+	}
+	if (committed) {
+		std::lock_guard<std::mutex> guard(object->transaction->lock);
+		auto pending = object->transaction->pending.find(std::make_pair(object->schema->encoded, object->name));
+		if (pending != object->transaction->pending.end() && pending->second.base) {
+			return pending->second.base->table;
+		}
 	}
 	return object->loaded->table;
 }
@@ -5307,6 +5540,8 @@ void RegisterCatalog(Extension &extension, Factory &factory) {
 
 	auto catalog = VirtualCatalog::Create<IcebergRestDatabase>(factory, "iceberg");
 	catalog.SetTimeTravel(true);
+	// the alter and comment callbacks report the original's messages for alterations that do not apply
+	catalog.SetValidatesAlterations(true);
 	catalog.SetTableClauseSupported(TableClause::PARTITIONED_BY)
 	    .SetTableClauseSupported(TableClause::SORTED_BY)
 	    .SetTableClauseSupported(TableClause::WITH_OPTIONS);

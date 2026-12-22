@@ -556,28 +556,19 @@ struct ScanData {
 	std::string capture_token;
 };
 
-//! The files the filter pushdown of planning scans left, by capture token
-struct PlanCaptures {
-	std::mutex lock;
-	std::map<std::string, std::vector<std::string>> files;
-};
+//! The object cache entry type under which planning scans leave the files their filter pushdown kept
+constexpr const char *PLAN_CAPTURE_CACHE_TYPE = "iceberg_plan_capture";
 
-PlanCaptures &GetPlanCaptures() {
-	static auto *captures = new PlanCaptures();
-	return *captures;
-}
-
-void RecordPlanCapture(const ScanData &data) {
+void RecordPlanCapture(Context &context, const ScanData &data) {
 	if (data.capture_token.empty()) {
 		return;
 	}
-	std::vector<std::string> paths;
+	auto paths = std::make_shared<std::vector<std::string>>();
 	for (auto &file : data.files) {
-		paths.push_back(file.path);
+		paths->push_back(file.path);
 	}
-	auto &captures = GetPlanCaptures();
-	std::lock_guard<std::mutex> guard(captures.lock);
-	captures.files[data.capture_token] = std::move(paths);
+	// pinned (size 0): the entry lives until iceberg_scan_plan deletes it after reading it
+	context.GetObjectCache().Put(PLAN_CAPTURE_CACHE_TYPE, data.capture_token, std::move(paths));
 }
 
 //! Adds the column paths and field ids of a list of name mappings to `result`
@@ -1759,7 +1750,7 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	}
 	PruneManifests(input, data);
 	PruneDataFiles(input, data);
-	RecordPlanCapture(data);
+	RecordPlanCapture(input.GetContext(), data);
 }
 
 struct ScanState {
@@ -2092,15 +2083,17 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		ValidateRowFilter(context, *row_filter);
 		static std::atomic<uint64_t> next_token {0};
 		auto token = std::to_string(reinterpret_cast<uintptr_t>(&table)) + "-" + std::to_string(++next_token);
-		auto &captures = GetPlanCaptures();
+		// the nested connection of the EXPLAIN shares the database, and so its object cache
 		struct CaptureCleanup {
-			PlanCaptures &captures;
+			ObjectCache cache;
 			std::string token;
 			~CaptureCleanup() {
-				std::lock_guard<std::mutex> guard(captures.lock);
-				captures.files.erase(token);
+				try {
+					cache.Delete(PLAN_CAPTURE_CACHE_TYPE, token);
+				} catch (...) {
+				}
 			}
-		} cleanup {captures, token};
+		} cleanup {context.GetObjectCache(), token};
 		auto rows = QueryInTransaction(context, "EXPLAIN SELECT 1 FROM __iceberg_plan_capture(" + SQLString(name) +
 		                                            ", " + SQLString(token) + scan_options + ") WHERE " + *row_filter);
 		bool empty_result = false;
@@ -2113,12 +2106,11 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		}
 		matching.emplace();
 		if (!empty_result) {
-			std::lock_guard<std::mutex> guard(captures.lock);
-			auto entry = captures.files.find(token);
-			if (entry == captures.files.end()) {
+			auto files = cleanup.cache.Get<std::vector<std::string>>(PLAN_CAPTURE_CACHE_TYPE, token);
+			if (!files) {
 				matching.reset();
 			} else {
-				matching->insert(entry->second.begin(), entry->second.end());
+				matching->insert(files->begin(), files->end());
 			}
 		}
 	}
@@ -2872,7 +2864,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.mapped_field_ids = NameMappingFieldIds(table.metadata);
 	data.name_mapping = table.metadata.properties.count("schema.name-mapping.default") > 0;
 	data.capture_token = capture_token;
-	RecordPlanCapture(data);
+	RecordPlanCapture(context, data);
 	input.template SetBindData<ScanData>(std::move(data));
 }
 

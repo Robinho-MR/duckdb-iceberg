@@ -22,6 +22,18 @@ void CheckClockSkew(CustomOption::UpdateInput &input) {
 	}
 }
 
+void CheckStructNullDefaultInterpretation(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	if (value.IsNull()) {
+		return;
+	}
+	auto interpretation = value.ToText();
+	if (interpretation != "{}") {
+		throw InvalidConfigurationException("'__iceberg_unsafe_struct_null_default_interp' must be NULL or '{}', got '" +
+		                                    interpretation + "'");
+	}
+}
+
 void CheckDefaultFormatVersion(CustomOption::UpdateInput &input) {
 	auto value = input.GetValue();
 	if (value.IsNull()) {
@@ -99,6 +111,11 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	RegisterOption(extension, factory, "iceberg_test_disable_file_pruning", "BOOLEAN", boolean(false),
 	               "DEBUG SETTING: skip the manifest and data file pruning of filter pushdown, to compare results "
 	               "with and without it");
+	RegisterOption(extension, factory, "__iceberg_unsafe_struct_null_default_interp", "VARCHAR",
+	               Value::CreateNull(factory, factory.ParseType("VARCHAR")),
+	               "DANGEROUS TESTING-ONLY SETTING: interpret a null Iceberg STRUCT default as an empty struct whose "
+	               "fields use their own defaults. The only non-null value accepted is '{}'.",
+	               true, CheckStructNullDefaultInterpretation);
 	RegisterOption(extension, factory, "iceberg_equality_delete_fast_filter", "BOOLEAN", boolean(true),
 	               "Apply byte-comparable equality deletes through a shared "
 	               "columnar flat hash filter instead of a "

@@ -789,8 +789,9 @@ std::string GetMetadataPath(Context &context, const std::string &path, const Ice
 	return GuessTableVersion(context, meta_path, options);
 }
 
-IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options) {
-	if (auto table = ResolveCatalogTable(context, path)) {
+IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &path, const IcebergOptions &options,
+                                          bool committed) {
+	if (auto table = ResolveCatalogTable(context, path, committed)) {
 		return std::move(*table);
 	}
 	IcebergResolvedTable result;

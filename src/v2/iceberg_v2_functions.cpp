@@ -284,7 +284,8 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 void SnapshotsBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto options = IcebergOptions::FromArguments(input);
-	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	// as the original, the snapshots a transaction adds are not listed before it commits
+	auto table = ResolveTableMetadata(context, PathArgument(input), options, true);
 	std::vector<std::vector<std::string>> rows;
 	for (auto &snapshot : table.metadata.snapshots) {
 		if (!snapshot.sequence_number) {
