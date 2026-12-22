@@ -100,15 +100,12 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 		return {"unknown", "\"NULL\"", 3};
 	case LogicalTypeId::GEOMETRY: {
 		// a geometry without a coordinate system is in Iceberg's default one
-		auto text = type.ToText();
-		std::string crs = "OGC:CRS84";
-		auto start = text.find('\'');
-		auto end = text.rfind('\'');
-		if (start != std::string::npos && end > start) {
-			crs = text.substr(start + 1, end - start - 1);
+		auto identifier = type.GetCrsIdentifier();
+		if (!identifier) {
+			return {"geometry(ogc:crs84)", "GEOMETRY('OGC:CRS84')", 3};
 		}
-		auto iceberg_crs = Lower(crs) == "ogc:crs84" ? std::string("ogc:crs84") : crs;
-		return {"geometry(" + iceberg_crs + ")", "GEOMETRY(" + SQLString(crs) + ")", 3};
+		// Iceberg names the coordinate system by its identifier, also for a full PROJJSON definition
+		return {"geometry(" + std::string(*identifier) + ")", type.ToText(), 3};
 	}
 	default:
 		// the type name without its parameters, e.g. ENUM
@@ -689,6 +686,47 @@ std::optional<std::string> EncodeBound(const MetricsField &field, const std::str
 	return std::nullopt;
 }
 
+//! The bound of a geometry field as Iceberg's Appendix D encodes it, from the bounding box the parquet writer reports:
+//! x and y, then z and m when present, as little-endian doubles. As the original, an XYM box pads z with infinities, as
+//! readers take three doubles for XYZ.
+std::optional<std::string> GeometryBound(const MetricsField &field, const std::map<std::string, std::string> &stats,
+                                         bool upper) {
+	if (field.mode != "full" && !StartsWith(field.mode, "truncate(")) {
+		return std::nullopt;
+	}
+	auto edge = std::string(upper ? "max" : "min");
+	auto get = [&](const char *axis) -> std::optional<double> {
+		auto entry = stats.find(std::string("bbox_") + axis + edge);
+		if (entry == stats.end()) {
+			return std::nullopt;
+		}
+		try {
+			return std::stod(entry->second);
+		} catch (std::exception &) {
+			return std::nullopt;
+		}
+	};
+	auto x = get("x");
+	auto y = get("y");
+	// a file of only NULL or empty geometries has no box: the writer reports infinite extremes
+	if (!x || !y || !std::isfinite(*x) || !std::isfinite(*y)) {
+		return std::nullopt;
+	}
+	auto z = get("z");
+	auto m = get("m");
+	auto result = LittleEndian<double>(*x) + LittleEndian<double>(*y);
+	if (z) {
+		result += LittleEndian<double>(*z);
+	} else if (m) {
+		result += LittleEndian<double>(upper ? std::numeric_limits<double>::infinity()
+		                                     : -std::numeric_limits<double>::infinity());
+	}
+	if (m) {
+		result += LittleEndian<double>(*m);
+	}
+	return result;
+}
+
 std::string BlobLiteral(const std::string &bytes) {
 	static constexpr const char *DIGITS = "0123456789ABCDEF";
 	std::string result = "'";
@@ -957,6 +995,13 @@ std::string BoundsMap(Factory &factory, const std::vector<MetricsField> &fields,
 			}
 			auto stats = file.statistics.find(field.stats_key);
 			if (stats == file.statistics.end()) {
+				continue;
+			}
+			if (StartsWith(field.type, "geometry")) {
+				auto bound = GeometryBound(field, stats->second, upper);
+				if (bound) {
+					entries += (entries.empty() ? "" : ", ") + std::to_string(field.id) + ": " + BlobLiteral(*bound);
+				}
 				continue;
 			}
 			auto text = stats->second.find(upper ? "max" : "min");

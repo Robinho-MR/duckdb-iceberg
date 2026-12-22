@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <set>
 #include <type_traits>
@@ -144,6 +145,26 @@ std::string HexBytes(const std::string &bytes, idx_t begin, idx_t end) {
 //! The text of a bound in the binary single-value serialization of an Iceberg primitive type
 std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &column, const std::string &bytes) {
 	auto &type = column.type;
+	if (StartsWith(type, "geometry")) {
+		// as the original, a corner of the bounding box as a JSON object; absent z and m axes are null
+		auto count = bytes.size() / sizeof(double);
+		if (count < 2 || count > 4 || bytes.size() % sizeof(double) != 0) {
+			return std::nullopt;
+		}
+		std::vector<double> axes;
+		for (idx_t i = 0; i < count; i++) {
+			axes.push_back(ReadLittleEndian<double>(bytes.substr(i * sizeof(double), sizeof(double))));
+		}
+		auto number = [&](idx_t axis) -> std::string {
+			if (axis >= count || std::isinf(axes[axis])) {
+				return "null";
+			}
+			return Value::Create(factory, axes[axis]).ToText();
+		};
+		// three doubles are x, y and z; four are x, y, z and m, with an infinite z for an XYM box
+		return "{\"bbox_x\":" + number(0) + ",\"bbox_y\":" + number(1) + ",\"bbox_z\":" + number(2) +
+		       ",\"bbox_m\":" + number(3) + "}";
+	}
 	if (type == "boolean") {
 		return std::string(!bytes.empty() && bytes[0] ? "true" : "false");
 	} else if (type == "int") {

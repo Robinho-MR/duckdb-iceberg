@@ -544,9 +544,15 @@ std::string IcebergPrimitiveToDuckDB(const std::string &type) {
 			return "GEOMETRY('OGC:CRS84')";
 		}
 		if (type.size() > 10 && type[8] == '(' && type.back() == ')') {
-			// DuckDB only knows the coordinate systems its extensions define: others are left out
-			auto crs = type.substr(9, type.size() - 10);
-			return Lower(crs) == "ogc:crs84" ? "GEOMETRY('OGC:CRS84')" : "GEOMETRY";
+			// DuckDB only knows its built-in coordinate systems and those its extensions define: others are left out
+			auto crs = Lower(type.substr(9, type.size() - 10));
+			if (crs == "ogc:crs84") {
+				return "GEOMETRY('OGC:CRS84')";
+			}
+			if (crs == "ogc:crs83") {
+				return "GEOMETRY('OGC:CRS83')";
+			}
+			return "GEOMETRY";
 		}
 		throw InvalidConfigurationException("Invalid geometry type format: " + type);
 	}
