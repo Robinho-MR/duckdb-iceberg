@@ -249,7 +249,7 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 		}
 		std::vector<std::string> field_types;
 		for (auto field : fields) {
-			field_types.push_back(factory.ParseType(field->duckdb_type).ToText());
+			field_types.push_back(DuckDBType(factory, *field).ToText());
 		}
 		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
 			for (auto &entry : manifest.entries) {
@@ -428,7 +428,6 @@ std::optional<IcebergColumn> PartitionBoundColumn(const IcebergPartitionField &f
 	auto &transform = field.transform;
 	if (transform != "identity" && transform != "void" && !StartsWith(transform, "truncate")) {
 		column.type = "int";
-		column.duckdb_type = "INTEGER";
 	}
 	return column;
 }
@@ -552,7 +551,7 @@ void PartitionStatsBindReplace(TableFunction::BindReplaceInput &input) {
 				rows.push_back({SQLString(manifest.manifest_path), Literal(manifest.added_snapshot_id),
 				                Literal(manifest.partition_spec_id), Literal(field.field_id), SQLString(field.name),
 				                "[" + SQLString(column->name) + "]", SQLString(field.transform),
-				                SQLString(factory.ParseType(column->duckdb_type).ToText()), bound(summary.lower_bound),
+				                SQLString(DuckDBType(factory, *column).ToText()), bound(summary.lower_bound),
 				                bound(summary.upper_bound), summary.contains_null ? "true" : "false",
 				                summary.contains_nan ? (*summary.contains_nan ? "true" : "false") : "NULL"});
 			}
@@ -669,7 +668,8 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 		metrics_type += (metrics_type.empty() ? "" : ", ") + SQLIdentifier(field.first) +
 		                " STRUCT(column_size BIGINT, value_count BIGINT, null_value_count BIGINT, nan_value_count "
 		                "BIGINT, lower_bound " +
-		                field.second->duckdb_type + ", upper_bound " + field.second->duckdb_type + ")";
+		                DuckDBTypeSQLWithoutCrs(*field.second) + ", upper_bound " +
+		                DuckDBTypeSQLWithoutCrs(*field.second) + ")";
 	}
 	std::vector<std::pair<std::string, std::string>> columns {
 	    {"content", "INTEGER"}, {"file_path", "VARCHAR"}, {"file_format", "VARCHAR"}, {"spec_id", "INTEGER"}};
@@ -760,7 +760,8 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 							return std::string("NULL");
 						}
 						auto text = DecodeIcebergBound(factory, *field.second, found->second);
-						return text ? "TRY_CAST(" + SQLString(*text) + " AS " + field.second->duckdb_type + ")"
+						return text ? "TRY_CAST(" + SQLString(*text) + " AS " + DuckDBTypeSQLWithoutCrs(*field.second) +
+						                  ")"
 						            : std::string("NULL");
 					};
 					metrics += (metrics.empty() ? "" : ", ") + SQLString(field.first) +

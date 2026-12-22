@@ -274,10 +274,6 @@ bool GetBool(yyjson_val *obj, const char *key, bool default_value) {
 	return val && yyjson_is_bool(val) ? yyjson_get_bool(val) : default_value;
 }
 
-std::string QuoteName(const std::string &name) {
-	return SQLIdentifier(name);
-}
-
 //! The initial default of a field, from its JSON single-value serialization
 std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
 	if (yyjson_is_bool(value)) {
@@ -349,32 +345,26 @@ IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, 
 	column.required = required;
 	if (yyjson_is_str(type)) {
 		column.type = std::string(yyjson_get_str(type), yyjson_get_len(type));
-		column.duckdb_type = IcebergPrimitiveToDuckDB(column.type);
+		VerifyIcebergPrimitive(column.type);
 	} else if (yyjson_is_obj(type)) {
 		column.type = GetRequiredString(type, "type", "Type");
 		if (column.type == "struct") {
-			std::string children;
 			auto fields = Get(type, "fields");
 			size_t idx, max;
 			yyjson_val *child;
 			yyjson_arr_foreach(fields, idx, max, child) {
 				column.children.push_back(ParseStructField(child));
-				auto &parsed = column.children.back();
-				children += (children.empty() ? "" : ", ") + QuoteName(parsed.name) + " " + parsed.duckdb_type;
 			}
-			column.duckdb_type = "STRUCT(" + children + ")";
 		} else if (column.type == "list") {
 			auto element_id = static_cast<int32_t>(GetRequiredInt(type, "element-id", "ListType"));
 			column.children.push_back(ParseField(Get(type, "element"), element_id, "element",
 			                                     GetBool(type, "element-required", false), nullptr));
-			column.duckdb_type = column.children[0].duckdb_type + "[]";
 		} else if (column.type == "map") {
 			auto key_id = static_cast<int32_t>(GetRequiredInt(type, "key-id", "MapType"));
 			auto value_id = static_cast<int32_t>(GetRequiredInt(type, "value-id", "MapType"));
 			column.children.push_back(ParseField(Get(type, "key"), key_id, "key", true, nullptr));
 			column.children.push_back(
 			    ParseField(Get(type, "value"), value_id, "value", GetBool(type, "value-required", false), nullptr));
-			column.duckdb_type = "MAP(" + column.children[0].duckdb_type + ", " + column.children[1].duckdb_type + ")";
 		} else {
 			throw InvalidConfigurationException("Encountered an invalid type in JSON schema: " + column.type);
 		}
@@ -497,27 +487,56 @@ IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version, int32_t 
 
 } // namespace
 
-std::string IcebergPrimitiveToDuckDB(const std::string &type) {
-	static const std::pair<const char *, const char *> TYPES[] = {{"boolean", "BOOLEAN"},
-	                                                              {"int", "INTEGER"},
-	                                                              {"long", "BIGINT"},
-	                                                              {"float", "FLOAT"},
-	                                                              {"double", "DOUBLE"},
-	                                                              {"date", "DATE"},
-	                                                              {"time", "TIME"},
-	                                                              {"timestamp", "TIMESTAMP"},
-	                                                              {"timestamptz", "TIMESTAMPTZ"},
-	                                                              {"timestamp_ns", "TIMESTAMP_NS"},
-	                                                              {"timestamptz_ns", "TIMESTAMPTZ_NS"},
-	                                                              {"string", "VARCHAR"},
-	                                                              {"uuid", "UUID"},
-	                                                              {"binary", "BLOB"},
-	                                                              {"variant", "VARIANT"},
-	                                                              {"unknown", "\"NULL\""}};
+namespace {
+
+//! A primitive Iceberg type as DuckDB reads it
+struct IcebergPrimitive {
+	//! The DuckDB type as SQL, without a coordinate system
+	std::string sql;
+	//! The kind of the type, INVALID for one reached by name
+	LogicalTypeId id = LogicalTypeId::INVALID;
+	//! DECIMAL: width and scale; ICEBERG_FIXED: the length
+	std::vector<int64_t> params;
+	//! GEOMETRY: the coordinate system, and whether DuckDB identifies it without an extension
+	std::string crs;
+	bool crs_builtin = false;
+};
+
+IcebergPrimitive ParseIcebergPrimitive(const std::string &type) {
+	struct PrimitiveName {
+		const char *iceberg;
+		LogicalTypeId id;
+		const char *sql;
+	};
+	static constexpr PrimitiveName TYPES[] = {{"boolean", LogicalTypeId::BOOLEAN, "BOOLEAN"},
+	                                          {"int", LogicalTypeId::INTEGER, "INTEGER"},
+	                                          {"long", LogicalTypeId::BIGINT, "BIGINT"},
+	                                          {"float", LogicalTypeId::FLOAT, "FLOAT"},
+	                                          {"double", LogicalTypeId::DOUBLE, "DOUBLE"},
+	                                          {"date", LogicalTypeId::DATE, "DATE"},
+	                                          {"time", LogicalTypeId::TIME, "TIME"},
+	                                          {"timestamp", LogicalTypeId::TIMESTAMP, "TIMESTAMP"},
+	                                          {"timestamptz", LogicalTypeId::TIMESTAMP_TZ, "TIMESTAMPTZ"},
+	                                          {"timestamp_ns", LogicalTypeId::TIMESTAMP_NS, "TIMESTAMP_NS"},
+	                                          {"timestamptz_ns", LogicalTypeId::TIMESTAMP_TZ_NS, "TIMESTAMPTZ_NS"},
+	                                          {"string", LogicalTypeId::VARCHAR, "VARCHAR"},
+	                                          {"uuid", LogicalTypeId::UUID, "UUID"},
+	                                          {"binary", LogicalTypeId::BLOB, "BLOB"}};
+	IcebergPrimitive result;
 	for (auto &entry : TYPES) {
-		if (type == entry.first) {
-			return entry.second;
+		if (type == entry.iceberg) {
+			result.id = entry.id;
+			result.sql = entry.sql;
+			return result;
 		}
+	}
+	if (type == "variant") {
+		result.sql = "VARIANT";
+		return result;
+	}
+	if (type == "unknown") {
+		result.sql = "\"NULL\"";
+		return result;
 	}
 	if (StartsWith(type, "fixed[") && type.size() > 7 && type.back() == ']') {
 		auto length = type.substr(6, type.size() - 7);
@@ -525,7 +544,9 @@ std::string IcebergPrimitiveToDuckDB(const std::string &type) {
 		    std::stoll(length) > std::numeric_limits<int32_t>::max()) {
 			throw InvalidConfigurationException("Invalid fixed type length: " + type);
 		}
-		return "ICEBERG_FIXED(" + length + ")";
+		result.sql = "ICEBERG_FIXED(" + length + ")";
+		result.params.push_back(std::stoll(length));
+		return result;
 	}
 	if (StartsWith(type, "fixed")) {
 		throw InvalidConfigurationException("Invalid fixed type format: " + type);
@@ -536,23 +557,39 @@ std::string IcebergPrimitiveToDuckDB(const std::string &type) {
 		if (start == std::string::npos || end == std::string::npos) {
 			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
 		}
-		return "DECIMAL(" + type.substr(start + 1, end - start - 1) + ")";
+		auto params = type.substr(start + 1, end - start - 1);
+		result.sql = "DECIMAL(" + params + ")";
+		result.id = LogicalTypeId::DECIMAL;
+		auto comma = params.find(',');
+		if (comma == std::string::npos) {
+			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+		}
+		try {
+			result.params.push_back(std::stoll(params.substr(0, comma)));
+			result.params.push_back(std::stoll(params.substr(comma + 1)));
+		} catch (std::exception &) {
+			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+		}
+		return result;
 	}
 	if (StartsWith(type, "geometry")) {
+		result.sql = "GEOMETRY";
+		result.id = LogicalTypeId::GEOMETRY;
 		// an omitted coordinate system is OGC:CRS84, not DuckDB's unspecified one
 		if (type == "geometry") {
-			return "GEOMETRY('OGC:CRS84')";
+			result.crs = "OGC:CRS84";
+			result.crs_builtin = true;
+			return result;
 		}
 		if (type.size() > 10 && type[8] == '(' && type.back() == ')') {
-			// DuckDB only knows its built-in coordinate systems and those its extensions define: others are left out
-			auto crs = Lower(type.substr(9, type.size() - 10));
-			if (crs == "ogc:crs84") {
-				return "GEOMETRY('OGC:CRS84')";
+			result.crs = type.substr(9, type.size() - 10);
+			// DuckDB itself only identifies its built-in coordinate systems; others are kept as the metadata has them
+			auto lower = Lower(result.crs);
+			if (lower == "ogc:crs84" || lower == "ogc:crs83") {
+				result.crs = lower == "ogc:crs84" ? "OGC:CRS84" : "OGC:CRS83";
+				result.crs_builtin = true;
 			}
-			if (crs == "ogc:crs83") {
-				return "GEOMETRY('OGC:CRS83')";
-			}
-			return "GEOMETRY";
+			return result;
 		}
 		throw InvalidConfigurationException("Invalid geometry type format: " + type);
 	}
@@ -560,6 +597,111 @@ std::string IcebergPrimitiveToDuckDB(const std::string &type) {
 		throw NotImplementedException("Geography support");
 	}
 	throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+}
+
+//! The SQL of a field's type; with `keep_crs`, nothing for a coordinate system SQL can't spell
+std::optional<std::string> TypeSQL(const IcebergColumn &column, bool keep_crs) {
+	if (column.type == "struct") {
+		std::string children;
+		for (auto &child : column.children) {
+			auto child_sql = TypeSQL(child, keep_crs);
+			if (!child_sql) {
+				return std::nullopt;
+			}
+			children += (children.empty() ? "" : ", ") + SQLIdentifier(child.name) + " " + *child_sql;
+		}
+		return "STRUCT(" + children + ")";
+	}
+	if (column.type == "list") {
+		auto element = TypeSQL(column.children[0], keep_crs);
+		return element ? std::optional<std::string>(*element + "[]") : std::nullopt;
+	}
+	if (column.type == "map") {
+		auto key = TypeSQL(column.children[0], keep_crs);
+		auto value = TypeSQL(column.children[1], keep_crs);
+		if (!key || !value) {
+			return std::nullopt;
+		}
+		return "MAP(" + *key + ", " + *value + ")";
+	}
+	auto primitive = ParseIcebergPrimitive(column.type);
+	if (primitive.crs.empty()) {
+		return primitive.sql;
+	}
+	if (primitive.crs_builtin) {
+		return primitive.sql + "('" + primitive.crs + "')";
+	}
+	return keep_crs ? std::nullopt : std::optional<std::string>(primitive.sql);
+}
+
+} // namespace
+
+void VerifyIcebergPrimitive(const std::string &type) {
+	ParseIcebergPrimitive(type);
+}
+
+LogicalType DuckDBType(Factory &factory, const IcebergColumn &column) {
+	if (column.type == "struct") {
+		if (column.children.empty()) {
+			// a STRUCT type needs a field to be built from parameters
+			return factory.ParseType("STRUCT()");
+		}
+		auto builder = factory.CreateType();
+		builder.SetTypeId(LogicalTypeId::STRUCT);
+		for (auto &child : column.children) {
+			builder.AddParam(child.name, DuckDBType(factory, child));
+		}
+		return builder.Build();
+	}
+	if (column.type == "list") {
+		return factory.CreateType()
+		    .SetTypeId(LogicalTypeId::LIST)
+		    .AddParam(DuckDBType(factory, column.children[0]))
+		    .Build();
+	}
+	if (column.type == "map") {
+		return factory.CreateType()
+		    .SetTypeId(LogicalTypeId::MAP)
+		    .AddParam(DuckDBType(factory, column.children[0]))
+		    .AddParam(DuckDBType(factory, column.children[1]))
+		    .Build();
+	}
+	auto primitive = ParseIcebergPrimitive(column.type);
+	if (primitive.id == LogicalTypeId::GEOMETRY) {
+		if (primitive.crs_builtin) {
+			// bound as SQL binds it, with the full definition DuckDB has for it
+			return factory.CreateType().SetTypeId(LogicalTypeId::GEOMETRY).AddParam(varchar_t(primitive.crs)).Build();
+		}
+		return factory.CreateTypeWithCrs(LogicalTypeId::GEOMETRY, primitive.crs);
+	}
+	if (primitive.id == LogicalTypeId::DECIMAL) {
+		return factory.CreateType()
+		    .SetTypeId(LogicalTypeId::DECIMAL)
+		    .AddParam(primitive.params[0])
+		    .AddParam(primitive.params[1])
+		    .Build();
+	}
+	if (column.type == "variant") {
+		return factory.CreateType().SetName("variant").Build();
+	}
+	if (column.type == "unknown") {
+		return factory.CreateType().SetName("null").Build();
+	}
+	if (!primitive.params.empty()) {
+		return factory.CreateType()
+		    .SetName("ICEBERG_FIXED")
+		    .AddParam(static_cast<int32_t>(primitive.params[0]))
+		    .Build();
+	}
+	return factory.CreateType(primitive.id);
+}
+
+std::optional<std::string> DuckDBTypeSQL(const IcebergColumn &column) {
+	return TypeSQL(column, true);
+}
+
+std::string DuckDBTypeSQLWithoutCrs(const IcebergColumn &column) {
+	return *TypeSQL(column, false);
 }
 
 IcebergTableMetadata ParseTableMetadata(const std::string &json) {

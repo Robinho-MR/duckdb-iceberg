@@ -786,10 +786,11 @@ bool StructNullDefaultAsEmpty(Context &context) {
 //! The value a field takes when a write leaves it out, as SQL of its type
 std::string WriteDefaultSql(const IcebergColumn &column, bool null_struct_as_empty) {
 	if (column.write_default) {
-		return "CAST(" + SQLString(*column.write_default) + " AS " + column.duckdb_type + ")";
+		return "CAST(" + SQLString(*column.write_default) + " AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
 	}
+	// a coordinate system SQL can't spell is left out: the value is cast to the column after
 	if (column.type != "struct" || !null_struct_as_empty) {
-		return "CAST(NULL AS " + column.duckdb_type + ")";
+		return "CAST(NULL AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
 	}
 	std::string fields;
 	for (auto &child : column.children) {
@@ -1838,7 +1839,7 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 		VirtualTableInfo info(name);
 		for (idx_t i = 0; i < schema.columns.size(); i++) {
 			auto &column = schema.columns[i];
-			info.AddColumn(column.name, factory.ParseType(column.duckdb_type));
+			info.AddColumn(column.name, DuckDBType(factory, column));
 			if (column.required) {
 				info.SetColumnNotNull(i);
 			}
@@ -1849,8 +1850,8 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 					info.SetColumnDefault(i, WriteDefaultSql(column, null_struct_as_empty));
 				}
 			} else if (column.write_default) {
-				info.SetColumnDefault(i,
-				                      "CAST(" + SQLString(*column.write_default) + " AS " + column.duckdb_type + ")");
+				info.SetColumnDefault(i, "CAST(" + SQLString(*column.write_default) + " AS " +
+				                             DuckDBTypeSQLWithoutCrs(column) + ")");
 			}
 			if (column.doc) {
 				info.SetColumnComment(i, *column.doc);
@@ -2087,7 +2088,7 @@ int32_t DefaultFormatVersion(Context &context) {
 void SetColumnDefaults(Context &context, IcebergColumn &column, const std::string &sql, int32_t format_version,
                        bool new_column) {
 	auto binary = column.type == "binary" || StartsWith(column.type, "fixed");
-	auto value_sql = "CAST((" + sql + ") AS " + column.duckdb_type + ")";
+	auto value_sql = "CAST((" + sql + ") AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
 	// the text of the value: binary as hex, timestamps with a time zone in UTC
 	auto text_sql = value_sql + "::VARCHAR";
 	if (binary) {
@@ -2127,8 +2128,8 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 		} else if (type == "struct") {
 			json = "{}";
 		} else if (type == "list" || type == "map") {
-			throw NotImplementedException("DEFAULT values for nested types (like " + column.duckdb_type +
-			                              ") not implemented");
+			throw NotImplementedException("DEFAULT values for nested types (like " +
+			                              DuckDBType(context.GetFactory(), column).ToText() + ") not implemented");
 		} else {
 			if (StartsWith(type, "timestamp")) {
 				auto space = text.find(' ');
@@ -2217,7 +2218,9 @@ void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, c
 	auto &factory = input.GetContext().GetFactory();
 	for (auto &column : schema.columns) {
 		auto name = SQLIdentifier(column.name);
-		input.AddWriteColumn(column.name, cast ? "CAST(" + name + " AS " + column.duckdb_type + ")" : name);
+		// a type SQL can't spell is the one the rows already have
+		auto type = cast ? DuckDBTypeSQL(column) : std::nullopt;
+		input.AddWriteColumn(column.name, type ? "CAST(" + name + " AS " + *type + ")" : name);
 	}
 	auto identity_only = IdentityPartitionsOnly(spec, schema);
 	for (auto &field : spec.fields) {
@@ -2292,7 +2295,8 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	} else if (cast) {
 		for (auto &column : schema.columns) {
 			auto name = SQLIdentifier(column.name);
-			input.AddWriteColumn(column.name, "CAST(" + name + " AS " + column.duckdb_type + ")");
+			auto type = DuckDBTypeSQL(column);
+			input.AddWriteColumn(column.name, type ? "CAST(" + name + " AS " + *type + ")" : name);
 		}
 	}
 }
@@ -4011,24 +4015,6 @@ Exception CatalogError(const std::string &message) {
 	return Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, message);
 }
 
-//! Rebuilds the DuckDB type of a nested field from its children
-void RefreshDuckDBType(IcebergColumn &column) {
-	for (auto &child : column.children) {
-		RefreshDuckDBType(child);
-	}
-	if (column.type == "struct") {
-		std::string children;
-		for (auto &child : column.children) {
-			children += (children.empty() ? "" : ", ") + SQLIdentifier(child.name) + " " + child.duckdb_type;
-		}
-		column.duckdb_type = "STRUCT(" + children + ")";
-	} else if (column.type == "list") {
-		column.duckdb_type = column.children[0].duckdb_type + "[]";
-	} else if (column.type == "map") {
-		column.duckdb_type = "MAP(" + column.children[0].duckdb_type + ", " + column.children[1].duckdb_type + ")";
-	}
-}
-
 std::string DottedPath(const std::vector<std::string> &path) {
 	std::string result;
 	for (auto &name : path) {
@@ -4125,8 +4111,8 @@ std::vector<std::string> SchemaChangeUpdates(const IcebergTableMetadata &metadat
 	        "{\"action\": \"set-current-schema\", \"schema-id\": -1}"};
 }
 
-void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &column, const IcebergColumn &target,
-                     const std::string &requested_type) {
+void VerifyPromotion(Factory &factory, const IcebergTableMetadata &metadata, const IcebergColumn &column,
+                     const IcebergColumn &target, const std::string &requested_type) {
 	std::string extra_info;
 	auto source = column.type;
 	auto allowed = false;
@@ -4183,8 +4169,8 @@ void VerifyPromotion(const IcebergTableMetadata &metadata, const IcebergColumn &
 		}
 	}
 	if (!allowed) {
-		// the type as DuckDB writes it in a type name, e.g. DECIMAL(7,2)
-		auto source_type = std::regex_replace(column.duckdb_type, std::regex(", "), ",");
+		// the type as DuckDB writes it, e.g. DECIMAL(7,2)
+		auto source_type = DuckDBType(factory, column).ToText();
 		throw CatalogError("Column '" + column.name + "' of type '" + source_type + "' can't be altered to type '" +
 		                   requested_type + "'" + extra_info);
 	}
@@ -4439,7 +4425,8 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			}
 			if (parent->type != "struct") {
 				throw CatalogError("Can't add field '" + new_name + "' to column '" + DottedPath(path) +
-				                   "', because the parent is not a struct (type: " + parent->duckdb_type + ")");
+				                   "', because the parent is not a struct (type: " +
+				                   DuckDBType(context.GetFactory(), *parent).ToText() + ")");
 			}
 		}
 		auto column = MakeIcebergColumn(new_name, type, metadata.format_version, last_column_id);
@@ -4547,7 +4534,7 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		// a promotion the format version does not allow is reported as such, before the type is checked against it
 		auto target = MakeIcebergColumn(column.name, input.GetColumnType(),
 		                                std::max<int32_t>(metadata.format_version, 3), unused_id);
-		VerifyPromotion(metadata, column, target, input.GetColumnType().ToText());
+		VerifyPromotion(context.GetFactory(), metadata, column, target, input.GetColumnType().ToText());
 		if (metadata.format_version < 3) {
 			target = MakeIcebergColumn(column.name, input.GetColumnType(), metadata.format_version, unused_id);
 		}
@@ -4559,7 +4546,6 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			column.children = std::move(target.children);
 		}
 		column.type = target.type;
-		column.duckdb_type = target.duckdb_type;
 		column.write_default.reset();
 		column.write_default_json.reset();
 		break;
@@ -4589,9 +4575,6 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	}
 	default:
 		throw NotImplementedException("This ALTER TABLE is not supported for Iceberg tables");
-	}
-	for (auto &column : schema.columns) {
-		RefreshDuckDBType(column);
 	}
 	rest_table.StageUpdates(transaction,
 	                        {requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id)},

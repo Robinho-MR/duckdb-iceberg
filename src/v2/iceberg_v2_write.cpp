@@ -41,7 +41,6 @@ std::string FieldIdsForList(int32_t id, int32_t element_id) {
 //===--------------------------------------------------------------------===//
 struct TypeMapping {
 	std::string iceberg_type;
-	std::string duckdb_type;
 	int32_t minimum_version = 1;
 };
 
@@ -51,7 +50,7 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 	}
 	if (type.GetName() == "ICEBERG_FIXED") {
 		auto length = std::to_string(type.GetParam(0).GetValue().Get<int32_t>());
-		return {"fixed[" + length + "]", "ICEBERG_FIXED(" + length + ")"};
+		return {"fixed[" + length + "]"};
 	}
 	switch (type.GetTypeId()) {
 	// Iceberg has no 8- or 16-bit integers: they are widened losslessly
@@ -60,52 +59,52 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 	case LogicalTypeId::UTINYINT:
 	case LogicalTypeId::USMALLINT:
 	case LogicalTypeId::INTEGER:
-		return {"int", "INTEGER"};
+		return {"int"};
 	case LogicalTypeId::BOOLEAN:
-		return {"boolean", "BOOLEAN"};
+		return {"boolean"};
 	case LogicalTypeId::VARCHAR:
-		return {"string", "VARCHAR"};
+		return {"string"};
 	case LogicalTypeId::DATE:
-		return {"date", "DATE"};
+		return {"date"};
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::BIGINT:
-		return {"long", "BIGINT"};
+		return {"long"};
 	case LogicalTypeId::HUGEINT:
-		return {"decimal(38, 0)", "DECIMAL(38, 0)"};
+		return {"decimal(38, 0)"};
 	case LogicalTypeId::FLOAT:
-		return {"float", "FLOAT"};
+		return {"float"};
 	case LogicalTypeId::DOUBLE:
-		return {"double", "DOUBLE"};
+		return {"double"};
 	case LogicalTypeId::DECIMAL: {
 		auto params = std::to_string(type.GetDecimalWidth()) + ", " + std::to_string(type.GetDecimalScale());
-		return {"decimal(" + params + ")", "DECIMAL(" + params + ")"};
+		return {"decimal(" + params + ")"};
 	}
 	case LogicalTypeId::UUID:
-		return {"uuid", "UUID"};
+		return {"uuid"};
 	case LogicalTypeId::BLOB:
-		return {"binary", "BLOB"};
+		return {"binary"};
 	case LogicalTypeId::TIME:
-		return {"time", "TIME"};
+		return {"time"};
 	case LogicalTypeId::TIMESTAMP:
-		return {"timestamp", "TIMESTAMP"};
+		return {"timestamp"};
 	case LogicalTypeId::TIMESTAMP_TZ:
-		return {"timestamptz", "TIMESTAMPTZ"};
+		return {"timestamptz"};
 	case LogicalTypeId::TIMESTAMP_NS:
-		return {"timestamp_ns", "TIMESTAMP_NS", 3};
+		return {"timestamp_ns", 3};
 	case LogicalTypeId::TIMESTAMP_TZ_NS:
-		return {"timestamptz_ns", "TIMESTAMPTZ_NS", 3};
+		return {"timestamptz_ns", 3};
 	case LogicalTypeId::VARIANT:
-		return {"variant", "VARIANT", 3};
+		return {"variant", 3};
 	case LogicalTypeId::SQLNULL:
-		return {"unknown", "\"NULL\"", 3};
+		return {"unknown", 3};
 	case LogicalTypeId::GEOMETRY: {
 		// a geometry without a coordinate system is in Iceberg's default one
 		auto identifier = type.GetCrsIdentifier();
 		if (!identifier) {
-			return {"geometry(ogc:crs84)", "GEOMETRY('OGC:CRS84')", 3};
+			return {"geometry(ogc:crs84)", 3};
 		}
 		// Iceberg names the coordinate system by its identifier, also for a full PROJJSON definition
-		return {"geometry(" + std::string(*identifier) + ")", type.ToText(), 3};
+		return {"geometry(" + std::string(*identifier) + ")", 3};
 	}
 	default:
 		// the type name without its parameters, e.g. ENUM
@@ -121,14 +120,10 @@ IcebergColumn MakeColumn(const std::string &name, const LogicalType &type, int32
 	switch (type.GetTypeId()) {
 	case LogicalTypeId::STRUCT: {
 		column.type = "struct";
-		std::string children;
 		for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
 			column.children.push_back(
 			    MakeColumn(type.GetStructChildName(i), type.GetStructChildType(i), next_id, minimum));
-			auto &child = column.children.back();
-			children += (children.empty() ? "" : ", ") + SQLIdentifier(child.name) + " " + child.duckdb_type;
 		}
-		column.duckdb_type = "STRUCT(" + children + ")";
 		break;
 	}
 	case LogicalTypeId::ARRAY:
@@ -136,7 +131,6 @@ IcebergColumn MakeColumn(const std::string &name, const LogicalType &type, int32
 	case LogicalTypeId::LIST: {
 		column.type = "list";
 		column.children.push_back(MakeColumn("element", type.GetListChildType(), next_id, minimum));
-		column.duckdb_type = column.children[0].duckdb_type + "[]";
 		break;
 	}
 	case LogicalTypeId::MAP: {
@@ -144,13 +138,11 @@ IcebergColumn MakeColumn(const std::string &name, const LogicalType &type, int32
 		column.children.push_back(MakeColumn("key", type.GetMapKeyType(), next_id, minimum));
 		column.children[0].required = true;
 		column.children.push_back(MakeColumn("value", type.GetMapValueType(), next_id, minimum));
-		column.duckdb_type = "MAP(" + column.children[0].duckdb_type + ", " + column.children[1].duckdb_type + ")";
 		break;
 	}
 	default: {
 		auto mapping = MapPrimitive(type);
 		column.type = mapping.iceberg_type;
-		column.duckdb_type = mapping.duckdb_type;
 		minimum = std::max(minimum, mapping.minimum_version);
 		break;
 	}
@@ -1348,12 +1340,48 @@ std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std:
 	return result;
 }
 
+std::optional<ColumnDataCollection> CastToTableTypes(Factory &factory, const ColumnDataCollection &rows,
+                                                     const std::vector<LogicalType> &row_types,
+                                                     const IcebergSchema &schema) {
+	std::vector<LogicalType> types;
+	std::vector<bool> cast;
+	for (idx_t i = 0; i < row_types.size(); i++) {
+		auto &column = schema.columns[i];
+		auto type = DuckDBType(factory, column);
+		cast.push_back(!DuckDBTypeSQL(column) && type != row_types[i]);
+		types.push_back(cast.back() ? std::move(type) : row_types[i].Copy());
+	}
+	if (std::find(cast.begin(), cast.end(), true) == cast.end()) {
+		return std::nullopt;
+	}
+	ColumnDataCollection result(factory, types);
+	auto append = result.CreateAppendState();
+	auto shared = rows.CreateSharedScanState();
+	auto worker = rows.CreateWorkerScanState();
+	DataChunk input(factory, row_types);
+	DataChunk output(factory, types);
+	while (rows.Scan(shared, worker, input)) {
+		output.Clear();
+		for (idx_t i = 0; i < types.size(); i++) {
+			auto target = output.GetVector(i);
+			if (cast[i]) {
+				input.GetVector(i).Cast(factory, target);
+			} else {
+				target.Reference(input.GetVector(i));
+			}
+		}
+		result.Append(append, output);
+	}
+	return result;
+}
+
 std::string CastToSchema(const IcebergSchema &schema) {
 	std::string result;
 	for (auto &column : schema.columns) {
 		auto name = SQLIdentifier(column.name);
-		result +=
-		    (result.empty() ? "" : ", ") + std::string("CAST(") + name + " AS " + column.duckdb_type + ") AS " + name;
+		// a type SQL can't spell is the one the rows already have, see CastToTableTypes
+		auto type = DuckDBTypeSQL(column);
+		result += (result.empty() ? "" : ", ") + (type ? "CAST(" + name + " AS " + *type + ") AS " + name : name);
 	}
 	return result;
 }
@@ -2017,6 +2045,8 @@ namespace {
 struct CopyBindData {
 	std::string raw_path;
 	IcebergTableWrite table;
+	//! The types of the rows the COPY writes
+	std::vector<LogicalType> types;
 };
 
 struct CopyState {
@@ -2091,6 +2121,7 @@ void CopyBind(CopyFunction::CopyToBindInput &input) {
 		types.push_back(input.GetColumnType(i));
 	}
 	table.schema = BuildIcebergSchema(names, types, table.format_version, table.last_column_id);
+	data.types = std::move(types);
 	table.location = QualifyTableLocation(context, data.raw_path);
 	table.table_uuid = GenerateUUID();
 	// fail before any data is written; the commit checks again
@@ -2167,7 +2198,8 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 			for (auto &column : table.schema.columns) {
 				column_names.push_back(column.name);
 			}
-			statement.AddCollection("__iceberg_rows", *state.rows, column_names);
+			auto cast_rows = CastToTableTypes(context.GetFactory(), *state.rows, data.types, table.schema);
+			statement.AddCollection("__iceberg_rows", cast_rows ? *cast_rows : *state.rows, column_names);
 			std::vector<IcebergDataFileWritten> written;
 			for (auto &stats : FetchAll(connection.Execute(statement))) {
 				IcebergDataFileWritten file;

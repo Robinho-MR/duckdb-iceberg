@@ -132,13 +132,11 @@ struct IcebergColumn {
 	int32_t id = 0;
 	std::string name;
 	bool required = false;
-	//! The Iceberg type of the field itself: a primitive, or struct, list or map
+	//! The Iceberg type of the field itself: a primitive, or struct, list or map. Its DuckDB type is `DuckDBType`.
 	std::string type;
-	//! The DuckDB type of the field, as SQL
-	std::string duckdb_type;
-	//! The initial default, as a SQL literal of duckdb_type
+	//! The initial default, as a SQL literal of the field's DuckDB type
 	std::optional<std::string> initial_default;
-	//! The write default, as a SQL literal of duckdb_type
+	//! The write default, as a SQL literal of the field's DuckDB type
 	std::optional<std::string> write_default;
 	//! The initial and write defaults as the metadata serializes them (JSON single values)
 	std::optional<std::string> initial_default_json;
@@ -267,8 +265,15 @@ std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const 
                                                         bool committed = false);
 //! The components of a qualified name, unquoted
 std::vector<std::string> ParseQualifiedName(const std::string &name);
-//! The DuckDB type of a primitive Iceberg type, as SQL
-std::string IcebergPrimitiveToDuckDB(const std::string &type);
+//! Checks that a primitive Iceberg type is one DuckDB reads
+void VerifyIcebergPrimitive(const std::string &type);
+//! The DuckDB type of a field, built from its Iceberg type. A coordinate system DuckDB does not identify is kept.
+LogicalType DuckDBType(Factory &factory, const IcebergColumn &column);
+//! The DuckDB type of a field as SQL, for generated queries; nothing when SQL can't spell it, which is when it holds a
+//! coordinate system DuckDB does not identify: SQL would refuse it
+std::optional<std::string> DuckDBTypeSQL(const IcebergColumn &column);
+//! `DuckDBTypeSQL`, with a coordinate system SQL can't spell left out, for a query that writes no file
+std::string DuckDBTypeSQLWithoutCrs(const IcebergColumn &column);
 
 //===--------------------------------------------------------------------===//
 // Manifests
@@ -409,8 +414,10 @@ bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &sc
 //! Plans the files of a scan of a snapshot
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
                          const IcebergOptions &options);
-//! The `schema` option of read_parquet for a schema: its columns by field id
+//! The `schema` option of read_parquet for a schema: its columns by field id, their types as TYPE values
 Value MakeReaderSchema(Factory &factory, const IcebergSchema &schema);
+//! `MakeReaderSchema` as SQL, for a generated query: the types as SQL, without a coordinate system SQL can't spell
+std::string MakeReaderSchemaSQL(Factory &factory, const IcebergSchema &schema);
 //! A positional delete file or deletion vector of a snapshot that applies to a data file
 struct IcebergAppliedDelete {
 	const IcebergManifest *manifest = nullptr;
@@ -587,8 +594,14 @@ std::string DataFilesRelation(Context &context, const IcebergTableWrite &table,
                               const std::vector<IcebergDataFileWritten> &files);
 //! The options of a parquet COPY that writes data files of a table
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties);
-//! A select list that casts the columns of a query to the types of the schema
+//! A select list that casts the columns of a query to the types of the schema. A column whose type SQL can't spell is
+//! passed through: its rows have that type already, see `CastToTableTypes`.
 std::string CastToSchema(const IcebergSchema &schema);
+//! The rows with every column whose type SQL can't spell cast to its type in the schema, where it differs from
+//! `row_types`; nothing when no column needs that
+std::optional<ColumnDataCollection> CastToTableTypes(Factory &factory, const ColumnDataCollection &rows,
+                                                     const std::vector<LogicalType> &row_types,
+                                                     const IcebergSchema &schema);
 //! Writes a manifest of added data files, or of positional delete files for
 //! `deletes`. `files` is a relation with the
 //! columns file_path, record_count, file_size and column_statistics (of a

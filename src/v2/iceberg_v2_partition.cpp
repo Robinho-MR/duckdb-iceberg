@@ -367,7 +367,8 @@ std::string PartitionResultType(const IcebergPartitionField &field, const Iceber
 	if (!source) {
 		throw InvalidInputException("The source column of partition field '" + field.name + "' is not in the schema");
 	}
-	return source->duckdb_type;
+	// Iceberg partitions no geometry, whose coordinate system SQL might not spell
+	return DuckDBTypeSQLWithoutCrs(*source);
 }
 
 std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &schema) {
@@ -423,8 +424,9 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 	}
 	// the column as the table stores it, also when a CREATE TABLE ... AS writes a query of other types
 	auto source = schema.FindColumn(field.source_id);
-	if (source && source->children.empty()) {
-		column = "CAST(" + column + " AS " + source->duckdb_type + ")";
+	auto type = source && source->children.empty() ? DuckDBTypeSQL(*source) : std::nullopt;
+	if (type) {
+		column = "CAST(" + column + " AS " + *type + ")";
 	}
 	return PartitionTransformExpression(field, schema, column);
 }

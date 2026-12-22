@@ -28,31 +28,34 @@ idx_t SchemaDepth(const std::vector<IcebergColumn> &columns) {
 	return depth;
 }
 
-//! The type of a column definition of the schema option at a nesting level:
-//! every level has one type
-std::string SchemaEntryType(idx_t level, idx_t depth) {
-	std::string result = "STRUCT(name VARCHAR, type VARCHAR, default_value VARCHAR";
+//! The type of a column definition of the schema option at a nesting level: every level has one type. The column types
+//! are TYPE values, or with `as_sql` their SQL.
+std::string SchemaEntryType(idx_t level, idx_t depth, bool as_sql) {
+	std::string result =
+	    std::string("STRUCT(name VARCHAR, type ") + (as_sql ? "VARCHAR" : "TYPE") + ", default_value VARCHAR";
 	if (level < depth) {
-		result += ", children MAP(INTEGER, " + SchemaEntryType(level + 1, depth) + ")";
+		result += ", children MAP(INTEGER, " + SchemaEntryType(level + 1, depth, as_sql) + ")";
 	}
 	return result + ")";
 }
 
-Value MakeSchemaMap(Factory &factory, const std::vector<IcebergColumn> &columns, idx_t level, idx_t depth) {
+Value MakeSchemaMap(Factory &factory, const std::vector<IcebergColumn> &columns, idx_t level, idx_t depth,
+                    bool as_sql) {
 	std::vector<std::pair<Value, Value>> entries;
 	auto varchar = factory.ParseType("VARCHAR");
 	for (auto &column : columns) {
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("name", Value::Create(factory, varchar_t(column.name)));
-		fields.emplace_back("type", Value::Create(factory, varchar_t(column.duckdb_type)));
+		fields.emplace_back("type", as_sql ? Value::Create(factory, varchar_t(DuckDBTypeSQLWithoutCrs(column)))
+		                                   : Value::Create(factory, DuckDBType(factory, column)));
 		fields.emplace_back("default_value", column.initial_default
 		                                         ? Value::Create(factory, varchar_t(*column.initial_default))
 		                                         : Value::CreateNull(factory, varchar));
 		if (level < depth) {
-			auto children_type = "MAP(INTEGER, " + SchemaEntryType(level + 1, depth) + ")";
+			auto children_type = "MAP(INTEGER, " + SchemaEntryType(level + 1, depth, as_sql) + ")";
 			fields.emplace_back("children", column.children.empty()
 			                                    ? Value::CreateNull(factory, factory.ParseType(children_type))
-			                                    : MakeSchemaMap(factory, column.children, level + 1, depth));
+			                                    : MakeSchemaMap(factory, column.children, level + 1, depth, as_sql));
 		}
 		entries.emplace_back(Value::Create(factory, column.id), Value::CreateStruct(factory, fields));
 	}
@@ -80,7 +83,11 @@ bool FieldPath(const std::vector<IcebergColumn> &columns, int32_t field_id, std:
 } // namespace
 
 Value MakeReaderSchema(Factory &factory, const IcebergSchema &schema) {
-	return MakeSchemaMap(factory, schema.columns, 0, SchemaDepth(schema.columns));
+	return MakeSchemaMap(factory, schema.columns, 0, SchemaDepth(schema.columns), false);
+}
+
+std::string MakeReaderSchemaSQL(Factory &factory, const IcebergSchema &schema) {
+	return MakeSchemaMap(factory, schema.columns, 0, SchemaDepth(schema.columns), true).ToSQLString();
 }
 
 //===--------------------------------------------------------------------===//
@@ -339,8 +346,8 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 		auto row_filter_schema = filter_schema;
 		SetFilterQueryDefaults(filter_schema.columns, constants, false);
 		SetFilterQueryDefaults(row_filter_schema.columns, constants, true);
-		auto equality_reader = MakeReaderSchema(factory, filter_schema).ToSQLString();
-		auto row_filter_reader = MakeReaderSchema(factory, row_filter_schema).ToSQLString();
+		auto equality_reader = MakeReaderSchemaSQL(factory, filter_schema);
+		auto row_filter_reader = MakeReaderSchemaSQL(factory, row_filter_schema);
 		// the rows an equality delete removes are found by their values: the filter query reads the data file to
 		// keep the rows no equality delete matches
 		std::string conditions;
@@ -369,8 +376,7 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 			}
 			conditions += " AND NOT EXISTS (SELECT 1 FROM read_parquet(" +
 			              SQLString(options.ResolvePath(table_location, delete_file.file_path)) +
-			              ", schema = " + MakeReaderSchema(factory, delete_schema).ToSQLString() + ") e WHERE " +
-			              matches + ")";
+			              ", schema = " + MakeReaderSchemaSQL(factory, delete_schema) + ") e WHERE " + matches + ")";
 		}
 		if (!positions.empty()) {
 			conditions += " AND d.file_row_number NOT IN (" + positions + ")";
@@ -860,8 +866,9 @@ struct ManifestPruner {
 			auto high = "CAST(" + SQLString(*upper) + " AS " + sql_type + ")";
 			// the transform of the constant, as the writer computes it from a value of the column
 			auto value = "(" +
-			             PartitionTransformExpression(
-			                 field, data.schema, "CAST(" + constant.ToSQLString() + " AS " + column.duckdb_type + ")") +
+			             PartitionTransformExpression(field, data.schema,
+			                                          "CAST(" + constant.ToSQLString() + " AS " +
+			                                              DuckDBTypeSQLWithoutCrs(column) + ")") +
 			             ")";
 			std::string check;
 			switch (type) {
@@ -1419,11 +1426,11 @@ struct DataFilePruner {
 			if (NaNMayMatch(constant, type, has_nan)) {
 				return std::nullopt;
 			}
-			auto transformed =
-			    "(" +
-			    PartitionTransformExpression(field, data.schema,
-			                                 "CAST(" + constant.ToSQLString() + " AS " + column.duckdb_type + ")") +
-			    ")";
+			auto transformed = "(" +
+			                   PartitionTransformExpression(field, data.schema,
+			                                                "CAST(" + constant.ToSQLString() + " AS " +
+			                                                    DuckDBTypeSQLWithoutCrs(column) + ")") +
+			                   ")";
 			result += (result.empty() ? "" : " OR ") + CompareBounds(type, identity, partition, partition, transformed);
 		}
 		return result.empty() ? std::string("false") : "(" + result + ")";
@@ -1454,8 +1461,7 @@ struct DataFilePruner {
 		}
 		// UUID bounds of older Java writers compare signed; GEOMETRY and VARIANT bounds are not single values
 		if (!column.children.empty() || type == "struct" || type == "list" || type == "map" || type == "uuid" ||
-		    type == "variant" || StartsWith(type, "geometry") || StartsWith(type, "geography") ||
-		    column.duckdb_type.empty()) {
+		    type == "variant" || StartsWith(type, "geometry") || StartsWith(type, "geography") || type.empty()) {
 			return std::nullopt;
 		}
 		if (!has_not_null) {
@@ -1478,8 +1484,9 @@ struct DataFilePruner {
 		lower_text = *low;
 		upper_text = *high;
 		auto has_nan = floating ? HasNaN(file, column.id) : std::optional<bool>(false);
-		auto low_sql = "TRY_CAST(" + SQLString(*low) + " AS " + column.duckdb_type + ")";
-		auto high_sql = "TRY_CAST(" + SQLString(*high) + " AS " + column.duckdb_type + ")";
+		auto sql_type = DuckDBTypeSQLWithoutCrs(column);
+		auto low_sql = "TRY_CAST(" + SQLString(*low) + " AS " + sql_type + ")";
+		auto high_sql = "TRY_CAST(" + SQLString(*high) + " AS " + sql_type + ")";
 		std::string result;
 		for (auto &constant : atom.constants) {
 			if (constant.IsNull()) {
@@ -1489,7 +1496,7 @@ struct DataFilePruner {
 			if (NaNMayMatch(constant, compare, has_nan)) {
 				return std::nullopt;
 			}
-			auto value = "CAST(" + constant.ToSQLString() + " AS " + column.duckdb_type + ")";
+			auto value = "CAST(" + constant.ToSQLString() + " AS " + sql_type + ")";
 			result += (result.empty() ? "" : " OR ") + CompareBounds(compare, true, low_sql, high_sql, value);
 		}
 		return result.empty() ? std::string("false") : "(" + result + ")";
@@ -1894,11 +1901,12 @@ enum TaskColumn : idx_t {
 	TASK_COLUMN_COUNT
 };
 
-//! The STRUCT type of the rows of a schema, as SQL
+//! The STRUCT type of the rows of a schema, as SQL; it carries the schema to iceberg_scan_tasks, which reads no file
+//! with it, so a coordinate system SQL can't spell is left out
 std::string SchemaStructSQL(const IcebergSchema &schema) {
 	std::string fields;
 	for (auto &column : schema.columns) {
-		fields += (fields.empty() ? "" : ", ") + SQLIdentifier(column.name) + " " + column.duckdb_type;
+		fields += (fields.empty() ? "" : ", ") + SQLIdentifier(column.name) + " " + DuckDBTypeSQLWithoutCrs(column);
 	}
 	return "STRUCT(" + fields + ")";
 }
@@ -2149,7 +2157,7 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 				}
 			}
 			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(" +
-			             OptionalLiteral(value) + " AS " + source.second->duckdb_type + ")";
+			             OptionalLiteral(value) + " AS " + DuckDBTypeSQLWithoutCrs(*source.second) + ")";
 		}
 		std::string deletes;
 		for (auto &delete_file : file.delete_files) {
@@ -2169,7 +2177,7 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		std::string constants;
 		for (auto &source : sources) {
 			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(NULL AS " +
-			             source.second->duckdb_type + ")";
+			             DuckDBTypeSQLWithoutCrs(*source.second) + ")";
 		}
 		rows.push_back("(NULL::VARCHAR, NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, "
 		               "NULL::INTEGER, {" +
@@ -2449,7 +2457,7 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 			auto id = layout.partition_ids[i];
 			auto value = partition_constants.GetChild(i);
 			auto source = PartitionSource(metadata, schema, id);
-			if (!source || factory.ParseType(source->duckdb_type) != value.GetLogicalType()) {
+			if (!source || DuckDBType(factory, *source) != value.GetLogicalType()) {
 				throw InvalidInputException("iceberg_scan_tasks partition constant " + std::to_string(id) +
 				                            " does not match the table schemas");
 			}
@@ -2505,11 +2513,14 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		data.name_mapping = shared->metadata.properties.count("schema.name-mapping.default") > 0;
 	} else {
 		// no task: the columns of the schema column, which no file is read with
-		for (idx_t i = 0; i < layout.schema_type->GetStructChildCount(); i++) {
-			IcebergColumn column;
-			column.id = static_cast<int32_t>(i + 1);
-			column.name = layout.schema_type->GetStructChildName(i);
-			column.duckdb_type = layout.schema_type->GetStructChildType(i).ToText();
+		auto count = static_cast<int32_t>(layout.schema_type->GetStructChildCount());
+		// nested fields get ids after the top-level ones
+		auto last_column_id = count;
+		for (int32_t i = 0; i < count; i++) {
+			auto column =
+			    MakeIcebergColumn(layout.schema_type->GetStructChildName(i), layout.schema_type->GetStructChildType(i),
+			                      MAX_ICEBERG_FORMAT_VERSION, last_column_id);
+			column.id = i + 1;
 			data.schema.columns.push_back(std::move(column));
 		}
 	}

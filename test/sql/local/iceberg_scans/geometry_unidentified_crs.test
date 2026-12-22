@@ -1,0 +1,23 @@
+# name: test/sql/local/iceberg_scans/geometry_unidentified_crs.test
+# description: A geometry column reads with a coordinate system DuckDB cannot identify without an extension
+# group: [iceberg_scans]
+
+include test/sql/init_requires
+
+statement ok
+COPY (
+	SELECT replace(content, '"int"', '"geometry(srid:4326)"')
+	FROM read_text('{WORKING_DIRECTORY}/data/persistent/timestamptz_ns/metadata/v1.metadata.json')
+) TO '{TEST_DIR}/geometry_srid.metadata.json' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+query TT
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM iceberg_scan('{TEST_DIR}/geometry_srid.metadata.json'))
+WHERE column_name = 'id';
+----
+id	GEOMETRY('srid:4326')
+
+query I
+SELECT count(*) FROM iceberg_scan('{TEST_DIR}/geometry_srid.metadata.json');
+----
+0
