@@ -1037,7 +1037,8 @@ std::string MetricsMap(const std::vector<MetricsField> &fields, const std::strin
 		           ", 'value': " + value + "}";
 	}
 	if (entries.empty()) {
-		return "NULL::MAP(INTEGER, BIGINT)";
+		// as the original, an empty map rather than a NULL one
+		return "CAST(MAP {} AS MAP(INTEGER, BIGINT))";
 	}
 	return "map_from_entries(list_filter([" + entries +
 	       "]::STRUCT(key INTEGER, value BIGINT)[], lambda e: e.value IS NOT "
