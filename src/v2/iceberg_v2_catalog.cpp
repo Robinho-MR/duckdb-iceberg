@@ -776,12 +776,90 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
                       const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
                       const IcebergOptions &options, const IcebergFileChanges &changes);
 
+//! Whether a STRUCT whose write default is NULL takes the write defaults of its fields, as the testing option
+//! `__iceberg_unsafe_struct_null_default_interp = '{}'` asks
+bool StructNullDefaultAsEmpty(Context &context) {
+	auto option = context.GetConfig().TryGetOption("__iceberg_unsafe_struct_null_default_interp");
+	return option && !option->value.IsNull();
+}
+
+//! The value a field takes when a write leaves it out, as SQL of its type
+std::string WriteDefaultSql(const IcebergColumn &column, bool null_struct_as_empty) {
+	if (column.write_default) {
+		return "CAST(" + SQLString(*column.write_default) + " AS " + column.duckdb_type + ")";
+	}
+	if (column.type != "struct" || !null_struct_as_empty) {
+		return "CAST(NULL AS " + column.duckdb_type + ")";
+	}
+	std::string fields;
+	for (auto &child : column.children) {
+		fields += (fields.empty() ? "" : ", ") + SQLIdentifier(child.name) + " := " + WriteDefaultSql(child, true);
+	}
+	return "struct_pack(" + fields + ")";
+}
+
+//! The STRUCT written for `input`, a value of type `source`: the fields it holds are kept, a nested STRUCT it holds
+//! recursively so, and the fields it leaves out take their write defaults. None when `input` holds a field the column
+//! does not have, which the cast to the column then refuses.
+std::optional<std::string> StructWriteSql(const IcebergColumn &column, const LogicalType &source,
+                                          const std::string &input, bool null_struct_as_empty) {
+	std::vector<bool> used(source.GetStructChildCount(), false);
+	std::string fields;
+	for (auto &child : column.children) {
+		std::optional<idx_t> found;
+		for (idx_t i = 0; i < source.GetStructChildCount(); i++) {
+			if (!used[i] && Lower(source.GetStructChildName(i)) == Lower(child.name)) {
+				found = i;
+				used[i] = true;
+				break;
+			}
+		}
+		std::string value;
+		if (!found) {
+			value = WriteDefaultSql(child, null_struct_as_empty);
+		} else {
+			auto child_input = "struct_extract(" + input + ", " + SQLString(source.GetStructChildName(*found)) + ")";
+			auto child_type = source.GetStructChildType(*found);
+			if (child.type == "struct" && child_type.GetTypeId() == LogicalTypeId::STRUCT) {
+				auto nested = StructWriteSql(child, child_type, child_input, null_struct_as_empty);
+				if (!nested) {
+					return std::nullopt;
+				}
+				value = *nested;
+			} else {
+				value = child_input;
+			}
+		}
+		fields += (fields.empty() ? "" : ", ") + SQLIdentifier(child.name) + " := " + value;
+	}
+	for (auto field_used : used) {
+		if (!field_used) {
+			return std::nullopt;
+		}
+	}
+	return "CASE WHEN " + input + " IS NULL THEN NULL ELSE struct_pack(" + fields + ") END";
+}
+
 class IcebergRestTable : public VirtualTableEntry {
 public:
 	IcebergRestTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::string name_p,
-	                 std::shared_ptr<LoadedTable> loaded_p, IcebergOptions options_p)
+	                 std::shared_ptr<LoadedTable> loaded_p, IcebergOptions options_p, std::vector<IcebergColumn> columns_p)
 	    : VirtualTableEntry(schema, info), name(std::move(name_p)), loaded(std::move(loaded_p)),
-	      options(std::move(options_p)) {
+	      options(std::move(options_p)), columns(std::move(columns_p)) {
+	}
+
+	//! A STRUCT value written keeps the fields it holds; the ones it leaves out take their write defaults
+	void BindInsertCast(InsertCastInput &input) override {
+		auto &column = columns[input.GetColumnIndex()];
+		auto source = input.GetSourceType();
+		if (column.type != "struct" || source.GetTypeId() != LogicalTypeId::STRUCT) {
+			return;
+		}
+		auto sql = StructWriteSql(column, source, std::string(InsertCastInput::INPUT),
+		                          StructNullDefaultAsEmpty(input.GetContext()));
+		if (sql) {
+			input.SetExpression(*sql);
+		}
 	}
 
 	void BindScan(ScanBindInput &input) override {
@@ -809,6 +887,8 @@ public:
 	std::string name;
 	std::shared_ptr<LoadedTable> loaded;
 	IcebergOptions options;
+	//! The columns of the schema the entry was built for
+	std::vector<IcebergColumn> columns;
 };
 
 class IcebergRestSchema : public VirtualSchemaEntry {
@@ -1711,9 +1791,12 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 	auto snapshot = loaded->table.GetSnapshot(options);
 	// a time travel to the current snapshot still reads with the snapshot's schema, which an ALTER may have changed
 	auto latest = options.snapshot_source == SnapshotSource::LATEST;
+	// the defaults of a STRUCT column depend on the testing option
+	auto null_struct_as_empty = StructNullDefaultAsEmpty(context);
 	auto key = name + "\n" + loaded->version + "\n" +
 	           std::to_string(snapshot.snapshot ? snapshot.snapshot->snapshot_id : -1) + "\n" +
-	           std::to_string(snapshot.schema_id) + (latest ? "\nlatest" : "\npinned");
+	           std::to_string(snapshot.schema_id) + (latest ? "\nlatest" : "\npinned") +
+	           (null_struct_as_empty ? "\nstruct-defaults" : "");
 	auto &counter = context.GetOrCreateState<IcebergStatementCounter>(
 	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
 	idx_t statement = counter.count;
@@ -1759,7 +1842,13 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 			if (column.required) {
 				info.SetColumnNotNull(i);
 			}
-			if (column.write_default) {
+			if (column.type == "struct") {
+				// a STRUCT value written keeps its own type, see IcebergRestTable::BindInsertCast
+				info.SetColumnInsertCast(i);
+				if (column.write_default || null_struct_as_empty) {
+					info.SetColumnDefault(i, WriteDefaultSql(column, null_struct_as_empty));
+				}
+			} else if (column.write_default) {
 				info.SetColumnDefault(i,
 				                      "CAST(" + SQLString(*column.write_default) + " AS " + column.duckdb_type + ")");
 			}
@@ -1797,7 +1886,7 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 			pinned.snapshot_source = SnapshotSource::FROM_ID;
 			pinned.snapshot_id = snapshot.snapshot->snapshot_id;
 		}
-		entry = std::make_unique<IcebergRestTable>(*this, info, name, loaded, pinned);
+		entry = std::make_unique<IcebergRestTable>(*this, info, name, loaded, pinned, schema.columns);
 		context.Log(LogLevel::LOG_DEBUG,
 		            "Iceberg catalog entries: " + std::to_string(entries.size()) + " cached in schema '" +
 		                std::string(GetName()) + "' after creating the entry of table '" + name + "'",
@@ -2057,6 +2146,14 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 		column.initial_default_json = json;
 	}
 	column.write_default_json = json;
+	if (type == "struct" && (new_column || (!rows.empty() && !rows[0][0].Get<bool>()))) {
+		// as the original, the fields of a STRUCT take the fields of a non-NULL default as their own; an ALTER
+		// sets their write defaults only
+		for (auto &child : column.children) {
+			SetColumnDefaults(context, child, "struct_extract(" + value_sql + ", " + SQLString(child.name) + ")",
+			                  format_version, new_column);
+		}
+	}
 }
 
 //! What CREATE TABLE ... WITH (...) sets: the format version, the location and
