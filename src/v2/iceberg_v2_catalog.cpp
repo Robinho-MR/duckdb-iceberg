@@ -724,6 +724,8 @@ public:
 	//! Schemas created and dropped, by name, with their levels
 	std::map<std::string, std::vector<std::string>> created_schemas;
 	std::map<std::string, std::vector<std::string>> dropped_schemas;
+	//! Schemas a table lookup of the transaction found missing: the transaction keeps not seeing them
+	std::set<std::string> missing_schemas;
 	//! Property changes of schemas by name: the levels, and each property's new value, or nullopt for a removal
 	std::map<std::string, std::pair<std::vector<std::string>, std::map<std::string, std::optional<std::string>>>>
 	    schema_properties;
@@ -1626,11 +1628,19 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 		if (transaction.created_schemas.count(name)) {
 			return &GetSchemaEntry(levels);
 		}
+		if (!input.IsDDL() && transaction.missing_schemas.count(name)) {
+			return nullptr;
+		}
 	}
 	// as the original, CREATE SCHEMA and DROP SCHEMA ask the catalog; other lookups assume the schema exists until
 	// a table lookup in it finds that it does not
 	if (input.IsDDL()) {
-		return VerifySchema(input.GetContext(), name) ? &GetSchemaEntry(levels) : nullptr;
+		if (VerifySchema(input.GetContext(), name)) {
+			return &GetSchemaEntry(levels);
+		}
+		// as the original, a DDL miss is not remembered: the next lookup assumes the schema again
+		SetSchemaState(name, SchemaState::ASSUMED);
+		return nullptr;
 	}
 	if (GetSchemaState(name) == SchemaState::MISSING) {
 		return nullptr;
@@ -1641,16 +1651,18 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	std::map<std::string, std::vector<std::string>> created, dropped;
+	std::set<std::string> missing;
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		created = transaction.created_schemas;
 		dropped = transaction.dropped_schemas;
+		missing = transaction.missing_schemas;
 	}
 	for (auto &levels : ListNamespaces(input.GetContext(), {})) {
 		auto &schema = GetSchemaEntry(levels);
 		auto name = std::string(schema.GetName());
 		SetSchemaState(name, SchemaState::EXISTS);
-		if (!dropped.count(name)) {
+		if (!dropped.count(name) && !missing.count(name)) {
 			created.erase(name);
 			input.Add(schema);
 		}
@@ -1849,6 +1861,10 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 		}
 		if (!created && database.GetSchemaState(schema_name) == IcebergRestDatabase::SchemaState::ASSUMED) {
 			database.VerifySchema(context, schema_name);
+		}
+		if (!created && database.GetSchemaState(schema_name) == IcebergRestDatabase::SchemaState::MISSING) {
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			transaction.missing_schemas.insert(schema_name);
 		}
 		return nullptr;
 	}
@@ -3247,6 +3263,7 @@ VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) 
 	SetSchemaState(name, SchemaState::ASSUMED);
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.missing_schemas.erase(name);
 		if (!transaction.dropped_schemas.erase(name)) {
 			transaction.created_schemas[name] = levels;
 		}
@@ -3757,6 +3774,9 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		if (input.GetColumnGenerated(i)) {
 			throw NotImplementedException("Generated columns are not supported for Iceberg tables");
+		}
+		if (input.GetColumnCompression(i)) {
+			throw NotImplementedException("Column compression is not supported for Iceberg tables");
 		}
 		if (HasCollation(input.GetColumnType(i))) {
 			throw NotImplementedException("Column collations are not supported for Iceberg tables");
