@@ -22,10 +22,23 @@ CREATE TABLE my_datalake.default.tbl_geo_epsg(
 	g GEOMETRY('{"type":"GeographicCRS","name":"WGS 84","id":{"authority":"EPSG","code":4326}}')
 ) WITH ('format-version'='3');
 
-# The column keeps the coordinate system Iceberg stores as geometry(EPSG:4326)
-statement ok
+# The column keeps the coordinate system Iceberg stores as geometry(EPSG:4326), which DuckDB compares by its
+# definition: a value with the PROJJSON definition is refused, as by the original extension
+statement error
 INSERT INTO my_datalake.default.tbl_geo_epsg
 SELECT 'POINT(1 2)'::GEOMETRY('{"type":"GeographicCRS","name":"WGS 84","id":{"authority":"EPSG","code":4326}}');
+----
+to GEOMETRY with different CRS 'EPSG:4326'
+
+# A value without a coordinate system takes the column's
+statement ok
+INSERT INTO my_datalake.default.tbl_geo_epsg SELECT 'POINT(1 2)'::GEOMETRY;
+
+# A value in another coordinate system is refused
+statement error
+INSERT INTO my_datalake.default.tbl_geo_epsg SELECT 'POINT(1 2)'::GEOMETRY('OGC:CRS83');
+----
+Cannot cast GEOMETRY with CRS 'OGC:CRS83' to GEOMETRY with different CRS 'EPSG:4326'
 
 query TT
 SELECT g::VARCHAR, st_crs(g) FROM my_datalake.default.tbl_geo_epsg;
