@@ -1329,7 +1329,8 @@ std::string DataFilesRelation(Context &context, const IcebergTableWrite &table,
 }
 
 std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std::string, std::string> &properties) {
-	std::string result = "FORMAT parquet, FIELD_IDS " + ParquetFieldIds(schema);
+	// geometries are written as Parquet's own GEOMETRY type alone, which holds any coordinate system
+	std::string result = "FORMAT parquet, FIELD_IDS " + ParquetFieldIds(schema) + ", GEOPARQUET_VERSION 'NONE'";
 	for (auto &option : ParquetPropertyOptions(schema, properties)) {
 		result += ", " + option.first + " " + SQLString(option.second);
 	}

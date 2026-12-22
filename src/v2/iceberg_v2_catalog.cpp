@@ -2253,6 +2253,8 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("{uuidv7}")));
 	input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
 	input.SetWriteOption("FIELD_IDS", ParquetFieldIdsValue(factory, schema));
+	// geometries are written as Parquet's own GEOMETRY type alone, which holds any coordinate system
+	input.SetWriteOption("GEOPARQUET_VERSION", Value::Create(factory, varchar_t("NONE")));
 	// files roll over at the target size, partitioned or not, by default at the 512MB of the spec
 	auto target_size = properties.find("write.target-file-size-bytes");
 	if (target_size != properties.end()) {
