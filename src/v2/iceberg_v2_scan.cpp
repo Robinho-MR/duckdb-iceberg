@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <type_traits>
 
@@ -104,14 +107,14 @@ bool SamePartition(const IcebergDataFile &a, const IcebergDataFile &b) {
 	return a.partition == b.partition;
 }
 
-bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const BoundEntry &data) {
+//! Whether a delete file applies to a data file of a spec and data sequence number
+bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const IcebergDataFile &data_file,
+                     int32_t data_spec_id, int64_t data_sequence_number) {
 	auto &delete_file = deletes.entry->data_file;
-	auto &data_file = data.entry->data_file;
 	if (delete_file.referenced_data_file && *delete_file.referenced_data_file != data_file.file_path) {
 		return false;
 	}
 	auto delete_sequence_number = deletes.entry->sequence_number;
-	auto data_sequence_number = data.entry->sequence_number;
 	if (delete_file.content == FileContent::EQUALITY_DELETES) {
 		if (delete_sequence_number <= data_sequence_number) {
 			return false;
@@ -121,7 +124,7 @@ bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &delet
 	}
 	auto &spec = metadata.GetPartitionSpec(deletes.manifest->partition_spec_id);
 	if (!spec.IsUnpartitioned()) {
-		if (deletes.manifest->partition_spec_id != data.manifest->partition_spec_id) {
+		if (deletes.manifest->partition_spec_id != data_spec_id) {
 			return false;
 		}
 		if (!SamePartition(delete_file, data_file)) {
@@ -129,6 +132,11 @@ bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &delet
 		}
 	}
 	return true;
+}
+
+bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const BoundEntry &data) {
+	return DeleteAppliesTo(metadata, deletes, data.entry->data_file, data.manifest->partition_spec_id,
+	                       data.entry->sequence_number);
 }
 
 //! The values of the identity partition columns of a data file, which the file
@@ -440,14 +448,28 @@ std::vector<std::pair<std::string, int32_t>> NameMappingFieldIds(const IcebergTa
 } // namespace
 
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
-                         const IcebergOptions &options) {
+                         const IcebergOptions &options, bool defer_deletes) {
 	IcebergScanPlan plan;
 	if (!scan.snapshot) {
 		return plan;
 	}
 	auto &metadata = table.metadata;
 	auto &schema = metadata.GetSchema(scan.schema_id);
-	auto manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
+	std::vector<IcebergManifestWithEntries> manifests;
+	if (defer_deletes) {
+		if (!scan.snapshot->sequence_number) {
+			throw InvalidConfigurationException("snapshot.sequence_number is not set");
+		}
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			if (manifest.content == ManifestContent::DELETES) {
+				plan.delete_manifests.push_back(std::move(manifest));
+			} else {
+				manifests.push_back(ReadManifestWithEntries(context, table, std::move(manifest), options));
+			}
+		}
+	} else {
+		manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
+	}
 	auto row_lineage = HasRowLineage(metadata, schema);
 	std::optional<std::set<int32_t>> mapped_ids;
 	if (metadata.properties.count("schema.name-mapping.default")) {
@@ -517,6 +539,15 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 			}
 		}
 		file.column_statistics = FileColumnStatistics(factory, schema, data_file, mapped_ids);
+		if (!plan.delete_manifests.empty()) {
+			// the scan folds the deletes in once the file survives pruning
+			file.deletes_deferred = true;
+			file.identity_constants = IdentityConstants(metadata, schema, data);
+			plan.exact_count = false;
+			plan.cardinality += static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
+			plan.files.push_back(std::move(file));
+			continue;
+		}
 		std::vector<const IcebergDataFile *> positional;
 		std::vector<const IcebergDataFile *> equality;
 		for (auto &deletes : delete_entries) {
@@ -536,7 +567,13 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 		plan.cardinality += static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
 		plan.files.push_back(std::move(file));
 	}
-	// live delete files remove their rows from the estimate; they can overlap, so it stops at zero
+	// live delete files remove their rows from the estimate; they can overlap, so it stops at zero. Deferred delete
+	// manifests count by the row counts of the manifest list, as the original estimates them.
+	for (auto &manifest : plan.delete_manifests) {
+		for (auto rows : {manifest.added_rows_count, manifest.existing_rows_count}) {
+			plan.cardinality -= std::min(plan.cardinality, static_cast<idx_t>(std::max<int64_t>(rows.value_or(0), 0)));
+		}
+	}
 	for (auto &deletes : delete_entries) {
 		auto removed = static_cast<idx_t>(std::max<int64_t>(deletes.entry->data_file.record_count, 0));
 		plan.cardinality -= std::min(plan.cardinality, removed);
@@ -549,6 +586,69 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 //===--------------------------------------------------------------------===//
 namespace {
 
+//! The deletes of a scan that the scan folds into the files pruning kept, as the original loads the delete manifests
+//! that a remaining data file needs once it reads the file
+struct DeferredDeletes {
+	IcebergResolvedTable table;
+	IcebergOptions options;
+	IcebergSchema schema;
+	std::vector<IcebergManifest> manifests;
+	//! The entries of each delete manifest, once loaded
+	std::vector<std::unique_ptr<IcebergManifestWithEntries>> loaded;
+	//! The number of filters pushed into the scan
+	idx_t filter_count = 0;
+	//! The files whose deletes are deferred, by path
+	std::map<std::string, IcebergScanFile> files;
+	std::mutex lock;
+};
+
+//! The object cache entry type under which a running scan leaves its deferred deletes for the filter queries of its
+//! files, keyed by the token of the scan
+constexpr const char *DEFERRED_DELETES_CACHE_TYPE = "iceberg_deferred_deletes";
+
+//! Deletes the deferred deletes a query left in the object cache once the query ends; a query of the connection run
+//! on behalf of another ends within it
+class DeferredDeletesTokens : public ContextState {
+public:
+	void OnQueryBegin(Context &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		depth++;
+	}
+	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
+		std::set<std::string> ended;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (--depth > 0) {
+				return;
+			}
+			depth = 0;
+			ended.swap(tokens);
+		}
+		for (auto &token : ended) {
+			try {
+				context.GetObjectCache().Delete(DEFERRED_DELETES_CACHE_TYPE, token);
+			} catch (...) {
+			}
+		}
+	}
+	void Add(const std::string &token) {
+		std::lock_guard<std::mutex> guard(lock);
+		tokens.insert(token);
+	}
+
+private:
+	std::mutex lock;
+	//! Created within a query, which then ends
+	int64_t depth = 1;
+	std::set<std::string> tokens;
+};
+
+//! The filter query and row count of a file whose deletes were folded in
+struct FoldedFile {
+	std::optional<int64_t> row_count;
+	std::optional<std::string> filter_query;
+};
+
 struct ScanData {
 	std::vector<IcebergScanFile> files;
 	std::vector<IcebergManifest> manifests;
@@ -560,6 +660,12 @@ struct ScanData {
 	bool name_mapping = false;
 	//! For the planning of iceberg_scan_plan: where the files filter pushdown leaves are recorded
 	std::string capture_token;
+	//! The deletes of the files, when they are folded in as the reader opens each file
+	std::shared_ptr<DeferredDeletes> deferred;
+	//! The key of `deferred` in the object cache while a query runs the scan
+	std::string deferred_token;
+	//! Set once the scan asks for its files
+	std::shared_ptr<std::atomic<bool>> started;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -912,6 +1018,9 @@ struct FilterAtom {
 	bool variant = false;
 	std::vector<Value> variant_path;
 	std::string variant_name;
+	//! A function of one GEOMETRY column, checked against the bounding box of a file as the original does
+	std::shared_ptr<Expression> geometry;
+	std::shared_ptr<LogicalType> geometry_type;
 };
 
 ExpressionType FlipComparison(ExpressionType type) {
@@ -1013,9 +1122,56 @@ bool ResolveVariantReference(const ScanData &data, const TableFunction::FilterPu
 	return true;
 }
 
+//! Whether the column references of an expression are all one top-level GEOMETRY column
+bool SingleGeometryColumn(const ScanData &data, const TableFunction::FilterPushdownInput &input,
+                          const Expression &expression, FilterColumn &column, std::shared_ptr<LogicalType> &type) {
+	if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+		FilterColumn reference;
+		if (!ResolveFilterColumn(data, input, expression, reference) ||
+		    !StartsWith(reference.column->type, "geometry") || (column.column && column.column != reference.column)) {
+			return false;
+		}
+		column = reference;
+		type = std::make_shared<LogicalType>(expression.GetReturnType());
+		return true;
+	}
+	for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+		if (!SingleGeometryColumn(data, input, expression.GetChild(i), column, type)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! A filter as the original logs it, with the column references named
+std::string FilterText(const Expression &expression, const std::string &column) {
+	switch (expression.GetType()) {
+	case ExpressionType::BOUND_COLUMN_REF:
+		return column;
+	case ExpressionType::VALUE_CONSTANT:
+		return expression.GetConstantValue().ToSQLString();
+	case ExpressionType::OPERATOR_CAST:
+		return FilterText(expression.GetChild(0), column);
+	case ExpressionType::BOUND_FUNCTION: {
+		auto name = expression.GetFunctionName();
+		if (expression.GetChildCount() == 2 && !name.empty() && !std::isalpha(static_cast<unsigned char>(name[0]))) {
+			return "(" + FilterText(expression.GetChild(0), column) + " " + name + " " +
+			       FilterText(expression.GetChild(1), column) + ")";
+		}
+		std::string arguments;
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			arguments += (i ? ", " : "") + FilterText(expression.GetChild(i), column);
+		}
+		return name + "(" + arguments + ")";
+	}
+	default:
+		return "?";
+	}
+}
+
 //! The conjuncts of a filter the pruner understands. An OR rules nothing out, as in the original.
-void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdownInput &input,
-                        const Expression &expression, std::vector<FilterAtom> &result) {
+void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdownInput &input, Expression expression,
+                        std::vector<FilterAtom> &result) {
 	auto type = expression.GetType();
 	switch (type) {
 	case ExpressionType::CONJUNCTION_AND:
@@ -1100,6 +1256,16 @@ void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdow
 			return;
 		}
 		atom.text = atom.column.name + (type == ExpressionType::OPERATOR_IS_NULL ? " IS NULL" : " IS NOT NULL");
+		result.push_back(std::move(atom));
+		return;
+	}
+	case ExpressionType::BOUND_FUNCTION: {
+		FilterAtom atom {type, {}, {}, {}};
+		if (!SingleGeometryColumn(data, input, expression, atom.column, atom.geometry_type) || !atom.column.column) {
+			return;
+		}
+		atom.text = FilterText(expression, atom.column.name);
+		atom.geometry = std::make_shared<Expression>(std::move(expression));
 		result.push_back(std::move(atom));
 		return;
 	}
@@ -1436,6 +1602,45 @@ struct DataFilePruner {
 		return result.empty() ? std::string("false") : "(" + result + ")";
 	}
 
+	//! Whether the bounding box and counts of the file rule out a GEOMETRY function: the bounds hold the x, y and
+	//! optionally z and m of the corners as little-endian doubles
+	std::optional<std::string> GeometryCheck(const FilterAtom &atom, const IcebergDataFile &file) const {
+		bool has_null, has_not_null;
+		FieldNullCounts(file, atom.column, has_null, has_not_null);
+		auto &factory = context.GetFactory();
+		try {
+			auto stats = Stats::Create(factory, *atom.geometry_type);
+			auto id = atom.column.column->id;
+			auto lower = file.lower_bounds.find(id);
+			auto upper = file.upper_bounds.find(id);
+			if (lower != file.lower_bounds.end() && upper != file.upper_bounds.end()) {
+				auto dimensions = std::min(lower->second.size(), upper->second.size()) / sizeof(double);
+				static const char *const AXES[] = {"x", "y", "z", "m"};
+				std::vector<std::pair<std::string, Value>> extent;
+				for (idx_t axis = 0; dimensions >= 2 && axis < std::min<idx_t>(dimensions, 4); axis++) {
+					double low, high;
+					std::memcpy(&low, lower->second.data() + axis * sizeof(double), sizeof(double));
+					std::memcpy(&high, upper->second.data() + axis * sizeof(double), sizeof(double));
+					extent.emplace_back(std::string(AXES[axis]) + "_min", Value::Create(factory, low));
+					extent.emplace_back(std::string(AXES[axis]) + "_max", Value::Create(factory, high));
+				}
+				if (!extent.empty()) {
+					std::vector<std::pair<std::string, Value>> fields;
+					fields.emplace_back("extent", Value::CreateStruct(factory, extent));
+					stats.SetValue(Value::CreateStruct(factory, fields));
+				}
+			}
+			stats.SetCanHaveNull(has_null);
+			stats.SetCanHaveValid(has_not_null);
+			if (atom.geometry->CheckStatistics(context, stats) == FilterPropagateResult::ALWAYS_FALSE) {
+				return std::string("false");
+			}
+		} catch (std::exception &) {
+			// a filter the statistics cannot decide keeps the file
+		}
+		return std::nullopt;
+	}
+
 	//! Whether the metrics of the file rule it out for `atom`, as PartitionCheck
 	std::optional<std::string> BoundsCheck(const FilterAtom &atom, const IcebergDataFile &file, std::string &lower_text,
 	                                       std::string &upper_text) const {
@@ -1446,6 +1651,9 @@ struct DataFilePruner {
 		}
 		if (atom.variant) {
 			return VariantCheck(atom, file, lower_text, upper_text);
+		}
+		if (atom.geometry) {
+			return GeometryCheck(atom, file);
 		}
 		// as the original, a VARIANT without both bounds is kept whatever its counts
 		if (type == "variant" && (!file.lower_bounds.count(column.id) || !file.upper_bounds.count(column.id))) {
@@ -1520,7 +1728,7 @@ struct DataFilePruner {
 					continue;
 				}
 				for (auto &atom : atoms) {
-					if (atom.column.column->id != field.source_id) {
+					if (atom.column.column->id != field.source_id || atom.geometry) {
 						continue;
 					}
 					auto check = PartitionCheck(atom, field, value->second, file);
@@ -1755,6 +1963,9 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	if (disabled && !disabled->value.IsNull() && disabled->value.Get<bool>()) {
 		return;
 	}
+	if (data.deferred) {
+		data.deferred->filter_count = input.GetFilterCount();
+	}
 	PruneManifests(input, data);
 	PruneDataFiles(input, data);
 	RecordPlanCapture(input.GetContext(), data);
@@ -1770,7 +1981,177 @@ constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGI
                                        "field_ids MAP(VARCHAR, INTEGER))";
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
+	auto &data = input.GetBindData<ScanData>();
+	if (data.started) {
+		*data.started = true;
+	}
+	if (data.deferred) {
+		// the filter queries of the files find the deferred deletes until the query ends
+		auto &context = input.GetContext();
+		context.GetObjectCache().Put(DEFERRED_DELETES_CACHE_TYPE, data.deferred_token, data.deferred);
+		context
+		    .GetOrCreateState<DeferredDeletesTokens>(
+		        "iceberg_deferred_deletes", [](Context &) { return std::make_unique<DeferredDeletesTokens>(); })
+		    .Add(data.deferred_token);
+	}
 	input.SetGlobalState<ScanState>();
+}
+
+//! SQL that is false only when the partition summaries of a delete manifest rule out every delete of the partition of a
+//! data file of the same spec; empty when they tell nothing
+std::string DeleteManifestMayMatch(Factory &factory, const IcebergSchema &schema, const IcebergPartitionSpec &spec,
+                                   const IcebergManifest &manifest, const IcebergDataFile &data_file) {
+	std::string result;
+	for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
+		auto &field = spec.fields[i];
+		if (field.transform == "void") {
+			continue;
+		}
+		auto value = std::find_if(
+		    data_file.partition.begin(), data_file.partition.end(),
+		    [&](const std::pair<std::string, std::optional<std::string>> &entry) { return entry.first == field.name; });
+		if (value == data_file.partition.end()) {
+			continue;
+		}
+		auto &summary = manifest.partitions[i];
+		if (!value->second) {
+			if (!summary.contains_null) {
+				return "false";
+			}
+			continue;
+		}
+		if (!schema.FindColumn(field.source_id) || !summary.lower_bound || !summary.upper_bound) {
+			continue;
+		}
+		auto result_type = PartitionResultIcebergType(field, schema);
+		if (result_type == "uuid" || result_type == "float" || result_type == "double") {
+			continue;
+		}
+		IcebergColumn bound_column;
+		bound_column.type = result_type;
+		auto lower = DecodeIcebergPruningBound(factory, bound_column, *summary.lower_bound, false);
+		auto upper = DecodeIcebergPruningBound(factory, bound_column, *summary.upper_bound, true);
+		if (!lower || !upper) {
+			continue;
+		}
+		auto sql_type = PartitionResultType(field, schema);
+		auto cast = [&](const std::string &text) {
+			return "TRY_CAST(" + SQLString(text) + " AS " + sql_type + ")";
+		};
+		result += (result.empty() ? "" : " AND ") + std::string("coalesce(") + cast(*lower) +
+		          " <= " + cast(*value->second) + " AND " + cast(*value->second) + " <= " + cast(*upper) + ", true)";
+	}
+	return result;
+}
+
+//! Folds the deletes into the files of a batch the scan hands out. Loads the delete manifests a file of the batch needs
+//! and has not been loaded, as the original does, by sequence number, spec and partition summaries.
+std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &deferred,
+                                            const std::vector<const IcebergScanFile *> &files) {
+	std::lock_guard<std::mutex> guard(deferred.lock);
+	auto &factory = context.GetFactory();
+	auto &metadata = deferred.table.metadata;
+	std::vector<std::vector<idx_t>> candidates(files.size());
+	std::vector<std::pair<idx_t, idx_t>> checks;
+	std::string select;
+	for (idx_t f = 0; f < files.size(); f++) {
+		auto &file = *files[f];
+		for (idx_t m = 0; m < deferred.manifests.size(); m++) {
+			auto &manifest = deferred.manifests[m];
+			if (manifest.sequence_number < file.sequence_number) {
+				continue;
+			}
+			auto &spec = metadata.GetPartitionSpec(manifest.partition_spec_id);
+			if (!spec.IsUnpartitioned()) {
+				if (manifest.partition_spec_id != file.spec_id) {
+					continue;
+				}
+				auto condition = DeleteManifestMayMatch(factory, deferred.schema, spec, manifest, *file.data_file);
+				if (condition == "false") {
+					continue;
+				}
+				if (!condition.empty()) {
+					checks.emplace_back(f, m);
+					select += (select.empty() ? "" : ", ") + condition;
+					continue;
+				}
+			}
+			candidates[f].push_back(m);
+		}
+	}
+	if (!checks.empty()) {
+		std::vector<std::vector<Value>> rows;
+		try {
+			rows = QueryInTransaction(context, "SELECT " + select);
+		} catch (std::exception &) {
+			rows.clear();
+		}
+		for (idx_t i = 0; i < checks.size(); i++) {
+			auto keep = rows.empty() || rows[0][i].IsNull() || rows[0][i].Get<bool>();
+			if (keep) {
+				candidates[checks[i].first].push_back(checks[i].second);
+			}
+		}
+		for (auto &list : candidates) {
+			std::sort(list.begin(), list.end());
+		}
+	}
+	std::set<idx_t> load;
+	for (auto &list : candidates) {
+		for (auto m : list) {
+			if (!deferred.loaded[m]) {
+				load.insert(m);
+			}
+		}
+	}
+	if (!load.empty()) {
+		context.Log(LogLevel::LOG_INFO,
+		            "Iceberg metadata phase=delete_manifest_scan_started selected_delete_manifests=" +
+		                std::to_string(load.size()) + " total_delete_manifests=" +
+		                std::to_string(deferred.manifests.size()) + " filters=" + std::to_string(deferred.filter_count),
+		            "Iceberg");
+		for (auto m : load) {
+			deferred.loaded[m] = std::make_unique<IcebergManifestWithEntries>(
+			    ReadManifestWithEntries(context, deferred.table, deferred.manifests[m], deferred.options));
+		}
+	}
+	std::vector<FoldedFile> result(files.size());
+	for (idx_t f = 0; f < files.size(); f++) {
+		auto &file = *files[f];
+		auto &data_file = *file.data_file;
+		std::vector<const IcebergDataFile *> positional;
+		std::vector<const IcebergDataFile *> equality;
+		for (auto m : candidates[f]) {
+			auto &manifest = *deferred.loaded[m];
+			for (auto &entry : manifest.entries) {
+				if (entry.status == EntryStatus::DELETED || entry.data_file.content == FileContent::DATA) {
+					continue;
+				}
+				BoundEntry deletes {&manifest.manifest, &entry};
+				if (!DeleteAppliesTo(metadata, deletes, data_file, file.spec_id, file.sequence_number)) {
+					continue;
+				}
+				auto &delete_file = entry.data_file;
+				if (delete_file.content == FileContent::EQUALITY_DELETES) {
+					equality.push_back(&delete_file);
+					continue;
+				}
+				positional.push_back(&delete_file);
+				context.Log(LogLevel::LOG_INFO,
+				            "Iceberg Delete Scan, read 'positional_delete_file': '" + delete_file.file_path +
+				                "', referencing 'data_file': '" + data_file.file_path + "'",
+				            "Iceberg");
+			}
+		}
+		IcebergScanFile folded;
+		folded.path = file.path;
+		bool exact_count = true;
+		FoldDeletes(factory, deferred.options, deferred.table.table_location, metadata, deferred.schema, data_file,
+		            positional, equality, std::string(), file.identity_constants, folded, exact_count);
+		result[f].row_count = folded.row_count;
+		result[f].filter_query = folded.filter_query;
+	}
+	return result;
 }
 
 void ScanExec(TableFunction::ExecInput &input) {
@@ -1784,12 +2165,20 @@ void ScanExec(TableFunction::ExecInput &input) {
 	auto varchar = factory.ParseType("VARCHAR");
 	for (idx_t row = 0; row < count; row++) {
 		auto &file = data.files[state.next++];
+		auto row_count = file.row_count;
+		auto filter_query = file.filter_query;
+		if (file.deletes_deferred && data.deferred) {
+			// the deletes are folded in once the reader opens the file, as the original loads them
+			row_count.reset();
+			filter_query = "SELECT * FROM __iceberg_deferred_deletes(" + SQLString(data.deferred_token) + ", " +
+			               SQLString(file.path) + ")";
+		}
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("filename", Value::Create(factory, varchar_t(file.path)));
-		fields.emplace_back("row_count", file.row_count ? Value::Create(factory, static_cast<uint64_t>(*file.row_count))
-		                                                : Value::CreateNull(factory, factory.ParseType("UBIGINT")));
-		fields.emplace_back("filter_query", file.filter_query ? Value::Create(factory, varchar_t(*file.filter_query))
-		                                                      : Value::CreateNull(factory, varchar));
+		fields.emplace_back("row_count", row_count ? Value::Create(factory, static_cast<uint64_t>(*row_count))
+		                                           : Value::CreateNull(factory, factory.ParseType("UBIGINT")));
+		fields.emplace_back("filter_query", filter_query ? Value::Create(factory, varchar_t(*filter_query))
+		                                                 : Value::CreateNull(factory, varchar));
 		if (file.column_values.empty()) {
 			fields.emplace_back("column_values",
 			                    Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, VARCHAR)")));
@@ -2530,6 +2919,37 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 	input.SetBindData<ScanData>(std::move(data));
 }
 
+//! The filter query of a file of a running scan whose deletes are deferred: folds them in as the reader opens the file
+void DeferredDeletesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto token = input.GetConstantArgument(0);
+	auto path = input.GetConstantArgument(1);
+	if (token.IsNull() || path.IsNull()) {
+		throw InvalidInputException("__iceberg_deferred_deletes is internal to Iceberg scans: it needs the token of a "
+		                            "running scan and a file path");
+	}
+	auto deferred = context.GetObjectCache().Get<DeferredDeletes>(DEFERRED_DELETES_CACHE_TYPE, token.ToText());
+	if (!deferred) {
+		throw InvalidInputException("__iceberg_deferred_deletes is internal to Iceberg scans: no running scan has the "
+		                            "token '" +
+		                            token.ToText() + "'");
+	}
+	auto file = deferred->files.find(path.ToText());
+	if (file == deferred->files.end()) {
+		throw InvalidInputException("__iceberg_deferred_deletes: the scan with token '" + token.ToText() +
+		                            "' defers the deletes of no file '" + path.ToText() + "'");
+	}
+	auto folded = FoldDeferredDeletes(context, *deferred, {&file->second});
+	// without deletes, one range from the first row to the end of the file
+	input.ReplaceWithQuery(folded[0].filter_query ? *folded[0].filter_query
+	                                              : std::string("SELECT 0::BIGINT AS row_start, NULL::BIGINT AS "
+	                                                            "row_end, NULL::BIT AS bits"));
+}
+
+void DeferredDeletesUnreachableBind(TableFunction::BindInput &) {
+	throw InvalidInputException("__iceberg_deferred_deletes is replaced by a query before it is bound");
+}
+
 void ScanPlanUnreachableBind(TableFunction::BindInput &) {
 	throw InvalidInputException("iceberg_scan_plan is replaced by a query before it is bound");
 }
@@ -2832,11 +3252,12 @@ bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &sc
 
 template <class INPUT>
 static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, const IcebergOptions &options,
-                             const std::string &capture_token = std::string()) {
+                             const std::string &capture_token = std::string(),
+                             std::shared_ptr<std::atomic<bool>> started = nullptr) {
 	auto &context = input.GetContext();
 	auto scan = table.GetSnapshot(options);
 	auto &schema = table.metadata.GetSchema(scan.schema_id);
-	auto plan = PlanScan(context, table, scan, options);
+	auto plan = PlanScan(context, table, scan, options, true);
 	input.SetCardinality(plan.cardinality, plan.exact_count);
 	input.SetReaderOption("schema", MakeReaderSchema(context.GetFactory(), schema));
 	// manifest pruning may leave no file
@@ -2875,6 +3296,24 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.mapped_field_ids = NameMappingFieldIds(table.metadata);
 	data.name_mapping = table.metadata.properties.count("schema.name-mapping.default") > 0;
 	data.capture_token = capture_token;
+	data.started = std::move(started);
+	if (!plan.delete_manifests.empty()) {
+		auto deferred = std::make_shared<DeferredDeletes>();
+		deferred->table = table;
+		deferred->options = options;
+		deferred->schema = schema;
+		deferred->loaded.resize(plan.delete_manifests.size());
+		deferred->manifests = std::move(plan.delete_manifests);
+		for (auto &file : data.files) {
+			if (file.deletes_deferred) {
+				deferred->files.emplace(file.path, file);
+			}
+		}
+		static std::atomic<uint64_t> next_token {0};
+		data.deferred_token =
+		    std::to_string(reinterpret_cast<uintptr_t>(deferred.get())) + "-" + std::to_string(++next_token);
+		data.deferred = std::move(deferred);
+	}
 	RecordPlanCapture(context, data);
 	input.template SetBindData<ScanData>(std::move(data));
 }
@@ -2883,9 +3322,9 @@ void BindScan(TableFunction::BindInput &input, const IcebergResolvedTable &table
 	BindScanInternal(input, table, options);
 }
 
-void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table,
-              const IcebergOptions &options) {
-	BindScanInternal(input, table, options);
+void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options,
+              std::shared_ptr<std::atomic<bool>> started) {
+	BindScanInternal(input, table, options, std::string(), std::move(started));
 }
 
 //! The scan iceberg_scan_plan plans a row filter with: it records the files the pushdown of the filter leaves
@@ -2932,6 +3371,17 @@ void RegisterScanFunctions(Extension &extension, Factory &factory) {
 	scan_plan.SetBindCallback(ScanPlanUnreachableBind);
 	scan_plan.SetExecCallback(ScanPlanUnreachableExec);
 	extension.Register(scan_plan);
+
+	auto deferred_deletes = TableFunction::Create(factory);
+	deferred_deletes.SetName("__iceberg_deferred_deletes");
+	deferred_deletes.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+	});
+	deferred_deletes.SetBindReplaceCallback(DeferredDeletesBindReplace);
+	deferred_deletes.SetBindCallback(DeferredDeletesUnreachableBind);
+	deferred_deletes.SetExecCallback(ScanPlanUnreachableExec);
+	extension.Register(deferred_deletes);
 
 	auto deletion_vector = TableFunction::Create(factory);
 	deletion_vector.SetName("__iceberg_deletion_vector");

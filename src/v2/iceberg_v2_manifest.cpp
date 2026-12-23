@@ -131,6 +131,8 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		manifest.added_files_count = count("added_files_count", "added_data_files_count");
 		manifest.existing_files_count = count("existing_files_count", "existing_data_files_count");
 		manifest.deleted_files_count = count("deleted_files_count", "deleted_data_files_count");
+		manifest.added_rows_count = RowInt(rows, r, "added_rows_count");
+		manifest.existing_rows_count = RowInt(rows, r, "existing_rows_count");
 		manifest.first_row_id = RowInt(rows, r, "first_row_id");
 		auto partitions_column = rows.Find("partitions");
 		if (partitions_column) {
@@ -273,6 +275,14 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
                                                       const IcebergSnapshot &snapshot, const IcebergOptions &options) {
 	return ReadManifestList(context, table, snapshot, options);
+}
+
+IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
+                                                   IcebergManifest manifest, const IcebergOptions &options) {
+	IcebergManifestWithEntries result;
+	result.entries = ReadManifest(context, table, manifest, options, &result.data_file_fields);
+	result.manifest = std::move(manifest);
+	return result;
 }
 
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,

@@ -13,6 +13,7 @@
 
 #include "duckdb_cpp_extension.hpp"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -303,6 +304,9 @@ struct IcebergManifest {
 	std::optional<int64_t> added_files_count;
 	std::optional<int64_t> existing_files_count;
 	std::optional<int64_t> deleted_files_count;
+	//! The row counts of the manifest list, optional in v1
+	std::optional<int64_t> added_rows_count;
+	std::optional<int64_t> existing_rows_count;
 	//! One per field of the partition spec
 	std::vector<IcebergPartitionSummary> partitions;
 	//! v3 row lineage: the first row id of the first data file without one
@@ -357,6 +361,9 @@ std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const Ic
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,
                                                               const IcebergOptions &options);
+//! Reads the entries of a manifest of the manifest list of a snapshot
+IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
+                                                   IcebergManifest manifest, const IcebergOptions &options);
 std::string ManifestContentToString(ManifestContent content);
 std::string EntryStatusToString(EntryStatus status);
 std::string FileContentToString(FileContent content);
@@ -397,6 +404,10 @@ struct IcebergScanFile {
 	std::vector<std::shared_ptr<const IcebergDataFile>> delete_files;
 	//! v3 row lineage: the first row id of the file, none while its snapshot is not committed
 	std::optional<int64_t> first_row_id;
+	//! Whether the deletes of the file are left to the scan, which folds them in once the file survives pruning
+	bool deletes_deferred = false;
+	//! The identity partition values of the file by source field id, for the equality deletes of deferred deletes
+	std::map<int32_t, std::string> identity_constants;
 };
 
 struct IcebergScanPlan {
@@ -406,14 +417,17 @@ struct IcebergScanPlan {
 	//! Whether every file knows its row count
 	bool exact_count = true;
 	idx_t cardinality = 0;
+	//! The delete manifests of the snapshot, without their entries, when the deletes are deferred
+	std::vector<IcebergManifest> delete_manifests;
 };
 
 //! Whether a scan of the table with this schema has the row lineage columns: from format version 3 on, unless the
 //! schema has columns of their names
 bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &schema);
-//! Plans the files of a scan of a snapshot
+//! Plans the files of a scan of a snapshot. With `defer_deletes`, the delete manifests are not read, and each file is
+//! left for the scan to fold its deletes into once pruning kept it, as the original loads delete manifests lazily.
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
-                         const IcebergOptions &options);
+                         const IcebergOptions &options, bool defer_deletes = false);
 //! The `schema` option of read_parquet for a schema: its columns by field id, their types as TYPE values
 Value MakeReaderSchema(Factory &factory, const IcebergSchema &schema);
 //! `MakeReaderSchema` as SQL, for a generated query: the types as SQL, without a coordinate system SQL can't spell
@@ -439,8 +453,9 @@ TableFunction MakeScanFunction(Factory &factory, const std::string &name);
 //! Binds a scan of a resolved table: sets the bind data, cardinality and reader
 //! options
 void BindScan(TableFunction::BindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options);
-void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table,
-              const IcebergOptions &options);
+//! `started` is set once the scan asks for its files, which an optimizer that removed the scan never does
+void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options,
+              std::shared_ptr<std::atomic<bool>> started);
 
 //===--------------------------------------------------------------------===//
 // Writes
@@ -519,7 +534,7 @@ struct IcebergWrittenManifest {
 	std::optional<int64_t> first_row_id;
 	//! One per field of the partition spec
 	std::vector<IcebergPartitionSummary> partitions;
-	//! A manifest of an earlier snapshot written again: it keeps its minimum sequence number and gets no first row id
+	//! A manifest of an earlier snapshot written again: it keeps its minimum sequence number and the row id it replaces
 	bool rewritten = false;
 	//! The manifest a rewritten one replaces; it takes that one's place in the manifest list
 	std::string replaces;
@@ -627,17 +642,21 @@ std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection 
                                                                      const std::set<std::string> &replaced,
                                                                      int64_t &next_row_id);
 //! Writes a manifest again for a snapshot that removes files: the entries of the `removed` paths become DELETED by
-//! `snapshot_id`, the other live entries EXISTING with their sequence numbers and row ids. `table` has the spec of the
-//! manifest. Its earlier DELETED entries are dropped.
+//! `snapshot_id`, the other live entries EXISTING with their sequence numbers and row ids, and its earlier DELETED
+//! entries stay. `table` has the spec of the manifest. `first_row_id` is the row id of the manifest in this commit,
+//! which data files without one inherit.
 IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                        const IcebergManifestWithEntries &manifest, const std::string &path,
-                                       const std::set<std::string> &removed, int64_t snapshot_id);
-//! Writes the live entries of `manifests`, which share the content, schema and spec of `table`, as one EXISTING
-//! manifest of `snapshot_id`; nullopt when they have none. It takes the place of the first in the manifest list.
+                                       const std::set<std::string> &removed, int64_t snapshot_id,
+                                       std::optional<int64_t> first_row_id);
+//! Writes the entries of `manifests`, which share the content, schema and spec of `table`, as one manifest of
+//! `snapshot_id`; nullopt when they have none. It takes the place of the first in the manifest list. `first_row_ids`
+//! are the row ids of the manifests in this commit.
 std::optional<IcebergWrittenManifest> MergeManifests(Context &context, Connection &connection,
                                                      const IcebergTableWrite &table,
                                                      const std::vector<const IcebergManifestWithEntries *> &manifests,
-                                                     const std::vector<std::string> &paths, int64_t snapshot_id);
+                                                     const std::vector<std::string> &paths, int64_t snapshot_id,
+                                                     const std::vector<std::optional<int64_t>> &first_row_ids);
 std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_version);
 //! The metadata JSON of a new table
 std::string TableMetadataJSON(const IcebergTableWrite &table, const std::vector<IcebergNewSnapshot> &snapshots,

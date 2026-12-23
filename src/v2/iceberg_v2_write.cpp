@@ -1241,6 +1241,7 @@ ParquetPropertyOptions(const IcebergSchema &schema, const std::map<std::string, 
 	    {"write.parquet.compression-codec", "compression"},
 	    {"write.parquet.compression-level", "compression_level"},
 	    {"write.parquet.dict-size-bytes", "string_dictionary_page_size_limit"},
+	    {"write.parquet.page-size-bytes", "data_page_size_limit"},
 	    {"write.parquet.row-group-size-bytes", "row_group_size_bytes"},
 	    {"write.parquet.row-group-size", "row_group_size"},
 	    {"write.parquet.row-groups-per-file", "row_groups_per_file"}};
@@ -1822,21 +1823,29 @@ std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection 
 	return result;
 }
 
-//! The live entries of `manifest` as a query of manifest entries: those of the `removed` paths DELETED by
-//! `snapshot_id`, the others EXISTING with their sequence numbers and row ids. Adds them to the counts of `result`.
+//! The entries of `manifest` as a query of manifest entries, as the original rewrites them: the live entries of the
+//! `removed` paths DELETED by `snapshot_id`, the other live ones EXISTING with their sequence numbers and row ids, and
+//! the earlier DELETED ones as they were. A data file without a row id inherits it from `first_row_id`, the row id of
+//! the manifest, if given. Adds them to the counts of `result`.
 static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const IcebergManifestWithEntries &manifest,
                                          const std::string &path, const std::set<std::string> &removed,
-                                         int64_t snapshot_id, IcebergWrittenManifest &result) {
+                                         int64_t snapshot_id, std::optional<int64_t> first_row_id,
+                                         IcebergWrittenManifest &result) {
 	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
+	auto next_row_id = deletes || table.format_version < 3 ? std::nullopt : first_row_id;
 	std::string entries;
 	std::optional<int64_t> min_sequence_number;
 	for (auto &entry : manifest.entries) {
-		if (entry.status == EntryStatus::DELETED) {
-			continue;
-		}
 		auto &file = entry.data_file;
-		auto is_removed = removed.count(file.file_path) > 0;
-		if (is_removed) {
+		auto was_deleted = entry.status == EntryStatus::DELETED;
+		auto row_id = file.first_row_id;
+		// old v2 tombstones never received row ids; only live files inherit a range
+		if (!was_deleted && !row_id && next_row_id) {
+			row_id = next_row_id;
+			*next_row_id += file.record_count;
+		}
+		auto is_removed = !was_deleted && removed.count(file.file_path) > 0;
+		if (was_deleted || is_removed) {
 			result.deleted_files++;
 			result.deleted_rows += file.record_count;
 		} else {
@@ -1844,11 +1853,12 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 			result.existing_rows += file.record_count;
 			min_sequence_number = std::min(min_sequence_number.value_or(entry.sequence_number), entry.sequence_number);
 		}
+		auto entry_snapshot = is_removed ? snapshot_id : entry.snapshot_id;
 		entries += (entries.empty() ? "" : ", ") + std::string("(") + SQLString(file.file_path) + ", " +
-		           std::to_string(is_removed ? 2 : 0) + ", " +
-		           std::to_string(is_removed ? snapshot_id : entry.snapshot_id) + ", " +
-		           std::to_string(entry.sequence_number) + ", " + std::to_string(entry.file_sequence_number) + ", " +
-		           (file.first_row_id ? std::to_string(*file.first_row_id) : std::string("NULL")) + ")";
+		           (was_deleted ? "true" : "false") + ", " + std::to_string(was_deleted || is_removed ? 2 : 0) + ", " +
+		           std::to_string(entry_snapshot) + ", " + std::to_string(entry.sequence_number) + ", " +
+		           std::to_string(entry.file_sequence_number) + ", " +
+		           (row_id ? std::to_string(*row_id) : std::string("NULL")) + ")";
 	}
 	auto min_sequence = min_sequence_number.value_or(manifest.manifest.min_sequence_number);
 	result.min_sequence_number =
@@ -1921,13 +1931,14 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 	return "SELECT m.status::INTEGER AS status, m.snapshot_id::BIGINT AS snapshot_id, m.sequence_number::BIGINT "
 	       "AS sequence_number, m.file_sequence_number::BIGINT AS file_sequence_number, {" +
 	       data_file + "} AS data_file FROM read_avro(" + SQLString(path) + ") a JOIN (VALUES " + entries +
-	       ") m(file_path, status, snapshot_id, sequence_number, file_sequence_number, first_row_id) ON "
-	       "a.data_file.file_path = m.file_path WHERE a.status <> 2";
+	       ") m(file_path, was_deleted, status, snapshot_id, sequence_number, file_sequence_number, first_row_id) ON "
+	       "a.data_file.file_path = m.file_path AND (a.status = 2) = m.was_deleted";
 }
 
 IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                        const IcebergManifestWithEntries &manifest, const std::string &path,
-                                       const std::set<std::string> &removed, int64_t snapshot_id) {
+                                       const std::set<std::string> &removed, int64_t snapshot_id,
+                                       std::optional<int64_t> first_row_id) {
 	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
 	IcebergWrittenManifest result;
 	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
@@ -1937,7 +1948,11 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
 	result.partitions = manifest.manifest.partitions;
 	result.rewritten = true;
 	result.replaces = manifest.manifest.manifest_path;
-	auto query = RewrittenEntriesQuery(table, manifest, path, removed, snapshot_id, result);
+	// as the original, the replacement keeps the row id of the manifest it replaces
+	if (!deletes && table.format_version >= 3) {
+		result.first_row_id = first_row_id;
+	}
+	auto query = RewrittenEntriesQuery(table, manifest, path, removed, snapshot_id, first_row_id, result);
 	if (query.empty()) {
 		throw InternalException("The manifest " + manifest.manifest.manifest_path + " has no live entries to rewrite");
 	}
@@ -1950,7 +1965,8 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
 std::optional<IcebergWrittenManifest> MergeManifests(Context &context, Connection &connection,
                                                      const IcebergTableWrite &table,
                                                      const std::vector<const IcebergManifestWithEntries *> &manifests,
-                                                     const std::vector<std::string> &paths, int64_t snapshot_id) {
+                                                     const std::vector<std::string> &paths, int64_t snapshot_id,
+                                                     const std::vector<std::optional<int64_t>> &first_row_ids) {
 	auto deletes = manifests[0]->manifest.content == ManifestContent::DELETES;
 	IcebergWrittenManifest result;
 	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
@@ -1962,11 +1978,11 @@ std::optional<IcebergWrittenManifest> MergeManifests(Context &context, Connectio
 	std::string query;
 	for (idx_t i = 0; i < manifests.size(); i++) {
 		auto &manifest = *manifests[i];
-		if (!deletes && table.format_version >= 3 && manifest.manifest.first_row_id) {
-			result.first_row_id = std::min(result.first_row_id.value_or(*manifest.manifest.first_row_id),
-			                               *manifest.manifest.first_row_id);
+		auto &first_row_id = first_row_ids[i];
+		if (!deletes && table.format_version >= 3 && first_row_id) {
+			result.first_row_id = std::min(result.first_row_id.value_or(*first_row_id), *first_row_id);
 		}
-		auto part = RewrittenEntriesQuery(table, manifest, paths[i], {}, snapshot_id, result);
+		auto part = RewrittenEntriesQuery(table, manifest, paths[i], {}, snapshot_id, first_row_id, result);
 		if (!part.empty()) {
 			query += (query.empty() ? "" : " UNION ALL ") + part;
 		}

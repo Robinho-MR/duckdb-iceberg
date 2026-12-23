@@ -665,6 +665,14 @@ public:
 	std::atomic<idx_t> count {0};
 };
 
+//! The query of the connection running now, as `IcebergStatementCounter` counts them
+idx_t CurrentStatement(Context &context) {
+	return context
+	    .GetOrCreateState<IcebergStatementCounter>(
+	        "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); })
+	    .count.load();
+}
+
 class IcebergRestTransaction : public VirtualCatalogTransaction {
 public:
 	explicit IcebergRestTransaction(IcebergRestDatabase &database) : database(database) {
@@ -731,6 +739,23 @@ public:
 	    schema_properties;
 	//! The changes of the statement running, by table
 	std::map<TableKey, IcebergStatementChanges> statement_changes;
+	//! The scans of a table the statement running bound, by table: the statement, and whether one asked for its files
+	std::map<TableKey, std::pair<idx_t, std::shared_ptr<std::atomic<bool>>>> scans;
+	//! The flag a scan of the table bound in `statement` sets once it asks for its files
+	std::shared_ptr<std::atomic<bool>> BindTableScan(const TableKey &key, idx_t statement) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto &scan = scans[key];
+		if (scan.first != statement || !scan.second) {
+			scan = {statement, std::make_shared<std::atomic<bool>>(false)};
+		}
+		return scan.second;
+	}
+	//! Whether a scan of the table bound in `statement` asked for its files
+	bool TableScanStarted(const TableKey &key, idx_t statement) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto scan = scans.find(key);
+		return scan != scans.end() && scan->second.first == statement && scan->second.second && *scan->second.second;
+	}
 
 	//! A table entry the transaction uses: by schema and entry key, the table and its state, and the statement of the
 	//! connection that last used it
@@ -863,9 +888,7 @@ public:
 		}
 	}
 
-	void BindScan(ScanBindInput &input) override {
-		iceberg_v2::BindScan(input, loaded->table, options);
-	}
+	void BindScan(ScanBindInput &input) override;
 	void PlanModification(ModifyPlanInput &input) override;
 	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
 
@@ -2212,15 +2235,51 @@ CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<s
 	return result;
 }
 
+bool HasFixed(const IcebergColumn &column) {
+	if (StartsWith(column.type, "fixed")) {
+		return true;
+	}
+	for (auto &child : column.children) {
+		if (HasFixed(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The column with its fixed types as binary
+IcebergColumn FixedAsBinary(IcebergColumn column) {
+	if (StartsWith(column.type, "fixed")) {
+		column.type = "binary";
+	}
+	for (auto &child : column.children) {
+		child = FixedAsBinary(std::move(child));
+	}
+	return column;
+}
+
+//! The expression of a write column: the column, cast to the type of the table when `cast` is set
+std::string WriteColumnSQL(const IcebergColumn &column, bool cast) {
+	auto name = SQLIdentifier(column.name);
+	// a type SQL can't spell is the one the rows already have
+	auto type = DuckDBTypeSQL(column);
+	if (type && HasFixed(column)) {
+		// as the original, a fixed value is cast to BLOB and back, which checks its length: a conversion of a nested
+		// value, e.g. from JSON, builds the fixed values of its children without that cast
+		auto binary = DuckDBTypeSQL(FixedAsBinary(column));
+		if (binary) {
+			return "CAST(CAST(" + name + " AS " + *binary + ") AS " + *type + ")";
+		}
+	}
+	return cast && type ? "CAST(" + name + " AS " + *type + ")" : name;
+}
+
 //! Adds the columns that partition the files of an insert to its write stage
 void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, const IcebergPartitionSpec &spec,
                           bool cast) {
 	auto &factory = input.GetContext().GetFactory();
 	for (auto &column : schema.columns) {
-		auto name = SQLIdentifier(column.name);
-		// a type SQL can't spell is the one the rows already have
-		auto type = cast ? DuckDBTypeSQL(column) : std::nullopt;
-		input.AddWriteColumn(column.name, type ? "CAST(" + name + " AS " + *type + ")" : name);
+		input.AddWriteColumn(column.name, WriteColumnSQL(column, cast));
 	}
 	auto identity_only = IdentityPartitionsOnly(spec, schema);
 	for (auto &field : spec.fields) {
@@ -2239,6 +2298,97 @@ void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, c
 
 //! The write.target-file-size-bytes of the spec
 constexpr int64_t DEFAULT_TARGET_FILE_SIZE_BYTES = 512LL * 1024 * 1024;
+//! The write.parquet.row-group-size-bytes of the spec
+constexpr int64_t DEFAULT_ROW_GROUP_SIZE_BYTES = 128LL * 1024 * 1024;
+
+//! A byte count, or a number with a unit such as `1MB` or `1 MiB`, as the original reads the size properties
+std::optional<int64_t> PropertyBytes(const std::string &text) {
+	idx_t pos = 0;
+	auto is_space = [&](idx_t i) {
+		return i < text.size() && std::isspace(static_cast<unsigned char>(text[i]));
+	};
+	while (is_space(pos)) {
+		pos++;
+	}
+	auto start = pos;
+	while (pos < text.size() && (std::isdigit(static_cast<unsigned char>(text[pos])) || text[pos] == '.' ||
+	                             text[pos] == 'e' || text[pos] == 'E' || text[pos] == '-')) {
+		pos++;
+	}
+	double number;
+	try {
+		size_t used = 0;
+		number = std::stod(text.substr(start, pos - start), &used);
+		if (used != pos - start || number < 0) {
+			return std::nullopt;
+		}
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+	while (is_space(pos)) {
+		pos++;
+	}
+	auto unit_start = pos;
+	while (pos < text.size() && !is_space(pos)) {
+		pos++;
+	}
+	auto unit = Lower(text.substr(unit_start, pos - unit_start));
+	static const std::pair<const char *, double> UNITS[] = {{"", 1},
+	                                                        {"byte", 1},
+	                                                        {"bytes", 1},
+	                                                        {"b", 1},
+	                                                        {"kilobyte", 1e3},
+	                                                        {"kilobytes", 1e3},
+	                                                        {"kb", 1e3},
+	                                                        {"k", 1e3},
+	                                                        {"megabyte", 1e6},
+	                                                        {"megabytes", 1e6},
+	                                                        {"mb", 1e6},
+	                                                        {"m", 1e6},
+	                                                        {"gigabyte", 1e9},
+	                                                        {"gigabytes", 1e9},
+	                                                        {"gb", 1e9},
+	                                                        {"g", 1e9},
+	                                                        {"terabyte", 1e12},
+	                                                        {"terabytes", 1e12},
+	                                                        {"tb", 1e12},
+	                                                        {"t", 1e12},
+	                                                        {"kib", 1024.0},
+	                                                        {"mib", 1048576.0},
+	                                                        {"gib", 1073741824.0},
+	                                                        {"tib", 1099511627776.0}};
+	for (auto &candidate : UNITS) {
+		if (unit == candidate.first) {
+			auto bytes = number * candidate.second;
+			if (bytes >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+				return std::nullopt;
+			}
+			return static_cast<int64_t>(bytes);
+		}
+	}
+	return std::nullopt;
+}
+
+//! The ROW_GROUP_SIZE_BYTES of a write, sized as the original sizes its row groups: write.parquet.row-group-size-bytes
+//! or 128MB, at most the target file size. A property that is no size is passed on for the writer to refuse.
+Value RowGroupSizeOption(Factory &factory, const std::map<std::string, std::string> &properties) {
+	auto result = DEFAULT_ROW_GROUP_SIZE_BYTES;
+	auto row_group = properties.find("write.parquet.row-group-size-bytes");
+	if (row_group != properties.end()) {
+		auto bytes = PropertyBytes(row_group->second);
+		if (!bytes) {
+			return Value::Create(factory, varchar_t(row_group->second));
+		}
+		result = *bytes;
+	}
+	auto target = properties.find("write.target-file-size-bytes");
+	auto target_bytes = target == properties.end() ? std::optional<int64_t>(DEFAULT_TARGET_FILE_SIZE_BYTES)
+	                                               : PropertyBytes(target->second);
+	if (target_bytes && *target_bytes < result) {
+		result = *target_bytes;
+	}
+	return Value::Create(factory, result);
+}
 
 //! Declares the write stage of an insert: parquet files with the field ids of
 //! the schema in a directory
@@ -2247,8 +2397,10 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	auto &factory = input.GetContext().GetFactory();
 	auto partitioned = !spec.fields.empty();
 	input.WriteFiles("parquet", directory);
+	// as the original: one writer for all threads, and no empty file when nothing is inserted
+	input.SetWriteOption("PER_THREAD_OUTPUT", Value::Create(factory, false));
 	if (!partitioned) {
-		input.SetWriteOption("PER_THREAD_OUTPUT", Value::Create(factory, true));
+		input.SetWriteOption("WRITE_EMPTY_FILE", Value::Create(factory, false));
 	}
 	input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("{uuidv7}")));
 	input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
@@ -2266,6 +2418,8 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	} else {
 		input.SetWriteOption("FILE_SIZE_BYTES", Value::Create(factory, DEFAULT_TARGET_FILE_SIZE_BYTES));
 	}
+	// files rotate at row group boundaries, so a row group is never larger than the target size
+	input.SetWriteOption("ROW_GROUP_SIZE_BYTES", RowGroupSizeOption(factory, properties));
 	auto partitioned_paths = properties.find("write.object-storage.partitioned-paths");
 	if (partitioned && partitioned_paths != properties.end()) {
 		// without partitioned paths the files of every partition are written flat into the data directory
@@ -2274,6 +2428,9 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 		    Value::Create(factory, varchar_t(partitioned_paths->second)).Cast(factory, factory.ParseType("BOOLEAN")));
 	}
 	for (auto &option : ParquetPropertyOptions(schema, properties)) {
+		if (option.first == "row_group_size_bytes") {
+			continue;
+		}
 		input.SetWriteOption(option.first, Value::Create(factory, varchar_t(option.second)));
 	}
 	// as the original, the property is cast to BOOLEAN, which refuses values that are not one
@@ -2292,13 +2449,13 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 		}
 		input.SetWriteOption("SHREDDING", Value::CreateStruct(factory, unshredded));
 	}
+	auto has_fixed = std::any_of(schema.columns.begin(), schema.columns.end(),
+	                             [](const IcebergColumn &column) { return HasFixed(column); });
 	if (partitioned) {
 		PlanPartitionedWrite(input, schema, spec, cast);
-	} else if (cast) {
+	} else if (cast || has_fixed) {
 		for (auto &column : schema.columns) {
-			auto name = SQLIdentifier(column.name);
-			auto type = DuckDBTypeSQL(column);
-			input.AddWriteColumn(column.name, type ? "CAST(" + name + " AS " + *type + ")" : name);
+			input.AddWriteColumn(column.name, WriteColumnSQL(column, cast));
 		}
 	}
 }
@@ -2497,6 +2654,9 @@ class IcebergRestRowChange : public VirtualTableModification {
 public:
 	IcebergRestRowChange(IcebergRestTable &table, VirtualTableEntry::ModifyBeginInput &input)
 	    : table(table), update(input.GetKind() == VirtualTableEntry::Modification::UPDATE_ROWS) {
+		if (input.GetStatementType() == StatementType::DELETE) {
+			delete_statement = true;
+		}
 		auto &factory = input.GetContext().GetFactory();
 		auto column_count = input.GetColumnCount();
 		auto identity_count = input.GetIdentityCount();
@@ -2526,17 +2686,25 @@ public:
 	}
 
 	void Finalize(FinalizeInput &input) override {
+		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		if (delete_statement && !transaction.TableScanStarted(TableKey(table.GetRestSchema().encoded, table.name),
+		                                                      CurrentStatement(input.GetContext()))) {
+			// as the original, which logs it when it plans a DELETE whose scan of the table the optimizer removed
+			input.GetContext().Log(LogLevel::LOG_DEBUG,
+			                       "Could not find IcebergDelete source. Iceberg Multi File list is empty", "Iceberg");
+		}
 		IcebergRowChangePart part;
 		part.update = update;
 		part.names = std::move(names);
 		part.rows = std::move(rows);
-		table.EndStatementChange(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>(),
-		                         std::move(part), {});
+		table.EndStatementChange(input.GetContext(), transaction, std::move(part), {});
 	}
 
 private:
 	IcebergRestTable &table;
 	bool update;
+	//! A DELETE logs when the scan of the table that feeds it never ran
+	bool delete_statement = false;
 	std::vector<std::string> names;
 	std::vector<LogicalType> types;
 	std::mutex lock;
@@ -2545,6 +2713,13 @@ private:
 
 IcebergRestSchema &IcebergRestTable::GetRestSchema() {
 	return GetSchema().Cast<IcebergRestSchema>();
+}
+
+void IcebergRestTable::BindScan(ScanBindInput &input) {
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	auto started =
+	    transaction.BindTableScan(TableKey(GetRestSchema().encoded, name), CurrentStatement(input.GetContext()));
+	iceberg_v2::BindScan(input, loaded->table, options, std::move(started));
 }
 
 void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
@@ -2640,8 +2815,8 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	// after an upgrade to v3, the data manifests carried over get their row ids first, then the new ones
 	std::optional<std::map<std::string, int64_t>> previous_row_ids;
 	if (write.format_version >= 3 && current) {
-		previous_row_ids =
-		    PreviousManifestRowIds(connection, current->manifest_list, staged.replaced_manifests, next_row_id);
+		// every data manifest gets its range, also those this snapshot rewrote, whose files keep their row ids
+		previous_row_ids = PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id);
 		if (previous_row_ids) {
 			for (auto &entry : *previous_row_ids) {
 				staged.row_id_manifests.insert(entry.first);
@@ -2830,10 +3005,36 @@ std::vector<std::vector<idx_t>> PackManifests(const std::vector<int64_t> &weight
 	return packed;
 }
 
+//! The row ids a commit to a v3 table gives the data manifests of the current snapshot after an upgrade, in list order,
+//! as the original assigns them before it rewrites any; nullopt when the manifest list has its own
+std::optional<std::map<std::string, int64_t>>
+UpgradeRowIds(Connection &connection, const IcebergTableMetadata &metadata, const IcebergTableWrite &write) {
+	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	if (write.format_version < 3 || !current || current->manifest_list.empty()) {
+		return std::nullopt;
+	}
+	auto next_row_id = metadata.next_row_id.value_or(0);
+	return PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id);
+}
+
+//! The row id of a data manifest in this commit: its own, or the one the commit gives it after an upgrade
+std::optional<int64_t> CommitRowId(const IcebergManifest &manifest,
+                                   const std::optional<std::map<std::string, int64_t>> &upgrade_row_ids) {
+	if (manifest.content != ManifestContent::DATA) {
+		return std::nullopt;
+	}
+	if (manifest.first_row_id || !upgrade_row_ids) {
+		return manifest.first_row_id;
+	}
+	auto found = upgrade_row_ids->find(manifest.manifest_path);
+	return found == upgrade_row_ids->end() ? std::nullopt : std::optional<int64_t>(found->second);
+}
+
 //! Merges the manifests of the snapshot before that the commit leaves as they are, by content, schema and spec, in
 //! bins of at least commit.manifest.min-count-to-merge manifests
 void MergeBaseManifests(Context &context, Connection &connection, const IcebergResolvedTable &table,
-                        const IcebergTableWrite &write, const IcebergOptions &options, StagedSnapshot &staged) {
+                        const IcebergTableWrite &write, const IcebergOptions &options, StagedSnapshot &staged,
+                        const std::optional<std::map<std::string, int64_t>> &upgrade_row_ids) {
 	auto &metadata = table.metadata;
 	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
 	if (!current || current->manifest_list.empty() || !current->sequence_number) {
@@ -2850,8 +3051,9 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 		if (staged.replaced_manifests.count(manifest.manifest_path)) {
 			continue;
 		}
-		// the data manifests carried over by an upgrade to v3 get their row ids in this commit
-		if (write.format_version >= 3 && manifest.content == ManifestContent::DATA && !manifest.first_row_id) {
+		// a data manifest carried over by an upgrade to v3 is merged with the row ids this commit gives it
+		if (write.format_version >= 3 && !CommitRowId(manifest, upgrade_row_ids) &&
+		    manifest.content == ManifestContent::DATA) {
 			return;
 		}
 		candidates.push_back(i);
@@ -2907,16 +3109,19 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 			}
 			std::vector<const IcebergManifestWithEntries *> sources;
 			std::vector<std::string> paths;
+			std::vector<std::optional<int64_t>> row_ids;
 			for (auto local : bin) {
-				auto &path = list[group.second[local]].manifest_path;
+				auto &listed = list[group.second[local]];
+				auto &path = listed.manifest_path;
 				auto source = entries.find(path);
 				if (source == entries.end()) {
 					throw InternalException("The manifest " + path + " to merge was not read");
 				}
 				sources.push_back(source->second);
 				paths.push_back(options.ResolvePath(table.table_location, path));
+				row_ids.push_back(CommitRowId(listed, upgrade_row_ids));
 			}
-			auto merged = MergeManifests(context, connection, bin_write, sources, paths, staged.snapshot_id);
+			auto merged = MergeManifests(context, connection, bin_write, sources, paths, staged.snapshot_id, row_ids);
 			for (auto source : sources) {
 				staged.replaced_manifests.insert(source->manifest.manifest_path);
 			}
@@ -2966,6 +3171,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	}
 	auto connection = context.ConnectInTransaction();
 	auto sequence_number = metadata.last_sequence_number + 1;
+	auto upgrade_row_ids = UpgradeRowIds(connection, metadata, write);
 	// the manifests listing removed files are written again, with those files DELETED
 	for (auto &removed : changes.removed_files) {
 		const IcebergManifestWithEntries *source = nullptr;
@@ -3003,8 +3209,8 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 			}
 		}
 		auto path = options.ResolvePath(state->table.table_location, source->manifest.manifest_path);
-		staged.manifests.push_back(
-		    RewriteManifest(context, connection, rewrite, *source, path, removed.second, staged.snapshot_id));
+		staged.manifests.push_back(RewriteManifest(context, connection, rewrite, *source, path, removed.second,
+		                                           staged.snapshot_id, CommitRowId(source->manifest, upgrade_row_ids)));
 		staged.replaced_manifests.insert(source->manifest.manifest_path);
 	}
 	staged.changed_partitions = static_cast<int64_t>(partitions.size());
@@ -3016,7 +3222,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		first_snapshot = pending == transaction.pending.end() || pending->second.appends.empty();
 	}
 	if (first_snapshot) {
-		MergeBaseManifests(context, connection, state->table, write, options, staged);
+		MergeBaseManifests(context, connection, state->table, write, options, staged, upgrade_row_ids);
 	}
 	if (!files.empty()) {
 		auto manifest = WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
