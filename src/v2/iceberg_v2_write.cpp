@@ -1377,13 +1377,53 @@ std::optional<ColumnDataCollection> CastToTableTypes(Factory &factory, const Col
 	return result;
 }
 
+//! Whether the column or one of its children has a fixed type
+bool HasFixed(const IcebergColumn &column) {
+	if (StartsWith(column.type, "fixed")) {
+		return true;
+	}
+	for (auto &child : column.children) {
+		if (HasFixed(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The column with its fixed types as binary
+IcebergColumn FixedAsBinary(IcebergColumn column) {
+	if (StartsWith(column.type, "fixed")) {
+		column.type = "binary";
+	}
+	for (auto &child : column.children) {
+		child = FixedAsBinary(std::move(child));
+	}
+	return column;
+}
+
+//! The expression of a write column: the column, cast to the type of the table when `cast` is set
+std::string WriteColumnSQL(const IcebergColumn &column, bool cast) {
+	auto name = SQLIdentifier(column.name);
+	// a type SQL can't spell is the one the rows already have
+	auto type = DuckDBTypeSQL(column);
+	if (type && HasFixed(column)) {
+		// as the original, a fixed value is cast to BLOB and back, which checks its length: a conversion of a nested
+		// value, e.g. from JSON, builds the fixed values of its children without that cast
+		auto binary = DuckDBTypeSQL(FixedAsBinary(column));
+		if (binary) {
+			return "CAST(CAST(" + name + " AS " + *binary + ") AS " + *type + ")";
+		}
+	}
+	return cast && type ? "CAST(" + name + " AS " + *type + ")" : name;
+}
+
 std::string CastToSchema(const IcebergSchema &schema) {
 	std::string result;
 	for (auto &column : schema.columns) {
-		auto name = SQLIdentifier(column.name);
 		// a type SQL can't spell is the one the rows already have, see CastToTableTypes
-		auto type = DuckDBTypeSQL(column);
-		result += (result.empty() ? "" : ", ") + (type ? "CAST(" + name + " AS " + *type + ") AS " + name : name);
+		auto expression = WriteColumnSQL(column, true);
+		auto name = SQLIdentifier(column.name);
+		result += (result.empty() ? "" : ", ") + (expression == name ? name : expression + " AS " + name);
 	}
 	return result;
 }

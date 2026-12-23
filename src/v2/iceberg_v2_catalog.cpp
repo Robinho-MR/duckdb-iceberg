@@ -2235,45 +2235,6 @@ CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<s
 	return result;
 }
 
-bool HasFixed(const IcebergColumn &column) {
-	if (StartsWith(column.type, "fixed")) {
-		return true;
-	}
-	for (auto &child : column.children) {
-		if (HasFixed(child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-//! The column with its fixed types as binary
-IcebergColumn FixedAsBinary(IcebergColumn column) {
-	if (StartsWith(column.type, "fixed")) {
-		column.type = "binary";
-	}
-	for (auto &child : column.children) {
-		child = FixedAsBinary(std::move(child));
-	}
-	return column;
-}
-
-//! The expression of a write column: the column, cast to the type of the table when `cast` is set
-std::string WriteColumnSQL(const IcebergColumn &column, bool cast) {
-	auto name = SQLIdentifier(column.name);
-	// a type SQL can't spell is the one the rows already have
-	auto type = DuckDBTypeSQL(column);
-	if (type && HasFixed(column)) {
-		// as the original, a fixed value is cast to BLOB and back, which checks its length: a conversion of a nested
-		// value, e.g. from JSON, builds the fixed values of its children without that cast
-		auto binary = DuckDBTypeSQL(FixedAsBinary(column));
-		if (binary) {
-			return "CAST(CAST(" + name + " AS " + *binary + ") AS " + *type + ")";
-		}
-	}
-	return cast && type ? "CAST(" + name + " AS " + *type + ")" : name;
-}
-
 //! Adds the columns that partition the files of an insert to its write stage
 void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, const IcebergPartitionSpec &spec,
                           bool cast) {
@@ -2290,7 +2251,7 @@ void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, c
 			}
 			continue;
 		}
-		input.AddWriteColumn(field.name, PartitionExpression(field, schema));
+		input.AddWriteColumn(field.name, PartitionDirectoryExpression(field, schema));
 		input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(field.name)));
 	}
 	input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, identity_only));
@@ -2479,7 +2440,7 @@ PartitionValues(const IcebergPartitionSpec &spec, const IcebergSchema &schema,
 		if (field.transform == "void" || all_null || value == partition_keys.end()) {
 			result.emplace_back(std::nullopt);
 		} else {
-			result.emplace_back(value->second);
+			result.emplace_back(PartitionValueOfDirectory(field, value->second));
 		}
 	}
 	return result;
@@ -2575,7 +2536,7 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 				continue;
 			}
 			if (!identity_only) {
-				select += ", " + PartitionExpression(field, write.schema) + " AS " + SQLIdentifier(field.name);
+				select += ", " + PartitionDirectoryExpression(field, write.schema) + " AS " + SQLIdentifier(field.name);
 			}
 			auto name = SQLIdentifier(PartitionColumnName(field, write.schema, identity_only));
 			partition_by += (partition_by.empty() ? "" : ", ") + name;

@@ -479,6 +479,11 @@ std::string PartitionResultIcebergType(const IcebergPartitionField &field, const
 std::string PartitionResultType(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! SQL computing the value of a partition field from the columns of a row
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema);
+//! SQL computing the value a partitioned write names the directory of a field by: the partition value, with a day
+//! as the days since the epoch
+std::string PartitionDirectoryExpression(const IcebergPartitionField &field, const IcebergSchema &schema);
+//! The partition value of a field from the value its directory is named by
+std::string PartitionValueOfDirectory(const IcebergPartitionField &field, const std::string &directory_value);
 //! Whether every field of the spec is void or the identity of a top-level column: files are then partitioned on
 //! the columns themselves, which stay in the files, as the original writes them
 bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchema &schema);
@@ -612,6 +617,13 @@ std::string ParquetWriteOptions(const IcebergSchema &schema, const std::map<std:
 //! A select list that casts the columns of a query to the types of the schema. A column whose type SQL can't spell is
 //! passed through: its rows have that type already, see `CastToTableTypes`.
 std::string CastToSchema(const IcebergSchema &schema);
+//! Whether the column or one of its children has a fixed type
+bool HasFixed(const IcebergColumn &column);
+//! The column with its fixed types as binary
+IcebergColumn FixedAsBinary(IcebergColumn column);
+//! The expression of a write column: the column, cast to the type of the table when `cast` is set. A fixed value is
+//! cast through BLOB, which checks its length.
+std::string WriteColumnSQL(const IcebergColumn &column, bool cast);
 //! The rows with every column whose type SQL can't spell cast to its type in the schema, where it differs from
 //! `row_types`; nothing when no column needs that
 std::optional<ColumnDataCollection> CastToTableTypes(Factory &factory, const ColumnDataCollection &rows,

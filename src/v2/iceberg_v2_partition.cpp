@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 
 namespace iceberg_v2 {
@@ -429,6 +430,38 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 		column = "CAST(" + column + " AS " + *type + ")";
 	}
 	return PartitionTransformExpression(field, schema, column);
+}
+
+std::string PartitionDirectoryExpression(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	auto expression = PartitionExpression(field, schema);
+	if (field.transform == "day") {
+		return "CAST(date_diff('day', DATE '1970-01-01', " + expression + ") AS INTEGER)";
+	}
+	return expression;
+}
+
+std::string PartitionValueOfDirectory(const IcebergPartitionField &field, const std::string &directory_value) {
+	if (field.transform != "day" || directory_value.empty() ||
+	    directory_value.find_first_not_of("-0123456789") != std::string::npos) {
+		return directory_value;
+	}
+	// the civil date of a day count, after Howard Hinnant's days_from_civil inverse
+	auto floor_div = [](int64_t a, int64_t b) {
+		return a / b - ((a % b != 0) && ((a < 0) != (b < 0)));
+	};
+	auto z = static_cast<int64_t>(std::stoll(directory_value)) + 719468;
+	auto era = floor_div(z, 146097);
+	auto doe = z - era * 146097;
+	auto yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	auto doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	auto mp = (5 * doy + 2) / 153;
+	auto day = doy - (153 * mp + 2) / 5 + 1;
+	auto month = mp < 10 ? mp + 3 : mp - 9;
+	auto year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+	char buffer[64];
+	snprintf(buffer, sizeof(buffer), "%04lld-%02lld-%02lld", static_cast<long long>(year),
+	         static_cast<long long>(month), static_cast<long long>(day));
+	return buffer;
 }
 
 std::string PartitionTransformExpression(const IcebergPartitionField &field, const IcebergSchema &schema,
