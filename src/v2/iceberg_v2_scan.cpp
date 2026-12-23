@@ -664,8 +664,6 @@ struct ScanData {
 	std::shared_ptr<DeferredDeletes> deferred;
 	//! The key of `deferred` in the object cache while a query runs the scan
 	std::string deferred_token;
-	//! Set once the scan asks for its files
-	std::shared_ptr<std::atomic<bool>> started;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -1982,9 +1980,6 @@ constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGI
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &data = input.GetBindData<ScanData>();
-	if (data.started) {
-		*data.started = true;
-	}
 	if (data.deferred) {
 		// the filter queries of the files find the deferred deletes until the query ends
 		auto &context = input.GetContext();
@@ -3252,8 +3247,7 @@ bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &sc
 
 template <class INPUT>
 static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, const IcebergOptions &options,
-                             const std::string &capture_token = std::string(),
-                             std::shared_ptr<std::atomic<bool>> started = nullptr) {
+                             const std::string &capture_token = std::string()) {
 	auto &context = input.GetContext();
 	auto scan = table.GetSnapshot(options);
 	auto &schema = table.metadata.GetSchema(scan.schema_id);
@@ -3296,7 +3290,6 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.mapped_field_ids = NameMappingFieldIds(table.metadata);
 	data.name_mapping = table.metadata.properties.count("schema.name-mapping.default") > 0;
 	data.capture_token = capture_token;
-	data.started = std::move(started);
 	if (!plan.delete_manifests.empty()) {
 		auto deferred = std::make_shared<DeferredDeletes>();
 		deferred->table = table;
@@ -3322,9 +3315,9 @@ void BindScan(TableFunction::BindInput &input, const IcebergResolvedTable &table
 	BindScanInternal(input, table, options);
 }
 
-void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options,
-              std::shared_ptr<std::atomic<bool>> started) {
-	BindScanInternal(input, table, options, std::string(), std::move(started));
+void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table,
+              const IcebergOptions &options) {
+	BindScanInternal(input, table, options);
 }
 
 //! The scan iceberg_scan_plan plans a row filter with: it records the files the pushdown of the filter leaves

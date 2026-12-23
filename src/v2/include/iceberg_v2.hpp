@@ -453,9 +453,8 @@ TableFunction MakeScanFunction(Factory &factory, const std::string &name);
 //! Binds a scan of a resolved table: sets the bind data, cardinality and reader
 //! options
 void BindScan(TableFunction::BindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options);
-//! `started` is set once the scan asks for its files, which an optimizer that removed the scan never does
-void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table, const IcebergOptions &options,
-              std::shared_ptr<std::atomic<bool>> started);
+void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTable &table,
+              const IcebergOptions &options);
 
 //===--------------------------------------------------------------------===//
 // Writes

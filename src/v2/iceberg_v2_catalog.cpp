@@ -665,14 +665,6 @@ public:
 	std::atomic<idx_t> count {0};
 };
 
-//! The query of the connection running now, as `IcebergStatementCounter` counts them
-idx_t CurrentStatement(Context &context) {
-	return context
-	    .GetOrCreateState<IcebergStatementCounter>(
-	        "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); })
-	    .count.load();
-}
-
 class IcebergRestTransaction : public VirtualCatalogTransaction {
 public:
 	explicit IcebergRestTransaction(IcebergRestDatabase &database) : database(database) {
@@ -739,23 +731,6 @@ public:
 	    schema_properties;
 	//! The changes of the statement running, by table
 	std::map<TableKey, IcebergStatementChanges> statement_changes;
-	//! The scans of a table the statement running bound, by table: the statement, and whether one asked for its files
-	std::map<TableKey, std::pair<idx_t, std::shared_ptr<std::atomic<bool>>>> scans;
-	//! The flag a scan of the table bound in `statement` sets once it asks for its files
-	std::shared_ptr<std::atomic<bool>> BindTableScan(const TableKey &key, idx_t statement) {
-		std::lock_guard<std::mutex> guard(lock);
-		auto &scan = scans[key];
-		if (scan.first != statement || !scan.second) {
-			scan = {statement, std::make_shared<std::atomic<bool>>(false)};
-		}
-		return scan.second;
-	}
-	//! Whether a scan of the table bound in `statement` asked for its files
-	bool TableScanStarted(const TableKey &key, idx_t statement) {
-		std::lock_guard<std::mutex> guard(lock);
-		auto scan = scans.find(key);
-		return scan != scans.end() && scan->second.first == statement && scan->second.second && *scan->second.second;
-	}
 
 	//! A table entry the transaction uses: by schema and entry key, the table and its state, and the statement of the
 	//! connection that last used it
@@ -2615,8 +2590,11 @@ class IcebergRestRowChange : public VirtualTableModification {
 public:
 	IcebergRestRowChange(IcebergRestTable &table, VirtualTableEntry::ModifyBeginInput &input)
 	    : table(table), update(input.GetKind() == VirtualTableEntry::Modification::UPDATE_ROWS) {
-		if (input.GetStatementType() == StatementType::DELETE) {
-			delete_statement = true;
+		// as the original's PlanDelete, which plans every delete and update this way, and logs when the optimizer
+		// removed the scan of the table
+		if (!input.SourceScansTarget()) {
+			input.GetContext().Log(LogLevel::LOG_DEBUG,
+			                       "Could not find IcebergDelete source. Iceberg Multi File list is empty", "Iceberg");
 		}
 		auto &factory = input.GetContext().GetFactory();
 		auto column_count = input.GetColumnCount();
@@ -2648,12 +2626,6 @@ public:
 
 	void Finalize(FinalizeInput &input) override {
 		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-		if (delete_statement && !transaction.TableScanStarted(TableKey(table.GetRestSchema().encoded, table.name),
-		                                                      CurrentStatement(input.GetContext()))) {
-			// as the original, which logs it when it plans a DELETE whose scan of the table the optimizer removed
-			input.GetContext().Log(LogLevel::LOG_DEBUG,
-			                       "Could not find IcebergDelete source. Iceberg Multi File list is empty", "Iceberg");
-		}
 		IcebergRowChangePart part;
 		part.update = update;
 		part.names = std::move(names);
@@ -2664,8 +2636,6 @@ public:
 private:
 	IcebergRestTable &table;
 	bool update;
-	//! A DELETE logs when the scan of the table that feeds it never ran
-	bool delete_statement = false;
 	std::vector<std::string> names;
 	std::vector<LogicalType> types;
 	std::mutex lock;
@@ -2677,10 +2647,7 @@ IcebergRestSchema &IcebergRestTable::GetRestSchema() {
 }
 
 void IcebergRestTable::BindScan(ScanBindInput &input) {
-	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-	auto started =
-	    transaction.BindTableScan(TableKey(GetRestSchema().encoded, name), CurrentStatement(input.GetContext()));
-	iceberg_v2::BindScan(input, loaded->table, options, std::move(started));
+	iceberg_v2::BindScan(input, loaded->table, options);
 }
 
 void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
@@ -4578,6 +4545,9 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		// the catalog validates alterations itself, with the original's messages
 		if (kind == Alteration::ADD_COLUMN) {
 			if (TryFindField(schema, {new_name})) {
+				if (input.GetIfExists()) {
+					return;
+				}
 				throw CatalogError("Column with name \"" + new_name + "\" already exists!");
 			}
 		} else {
@@ -4589,6 +4559,9 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 				                   table_name + "', ADD COLUMN failed to add a new field");
 			}
 			if (TryFindField(schema, field_path)) {
+				if (input.GetIfExists()) {
+					return;
+				}
 				throw CatalogError("The column ('" + DottedPath(field_path) + "') already exists on the table '" +
 				                   table_name + "', ADD COLUMN failed to add a new field");
 			}
@@ -4613,6 +4586,9 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	case Alteration::DROP_FIELD: {
 		if (kind == Alteration::DROP_COLUMN) {
 			if (!TryFindField(schema, path)) {
+				if (input.GetIfExists()) {
+					return;
+				}
 				throw CatalogError("Attempted to drop column '" + DottedPath(path) + "' from table '" + table_name +
 				                   "', but no column by this name exists in the current schema (id: " +
 				                   std::to_string(metadata.current_schema_id) + ")");
@@ -4622,6 +4598,9 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			parent_path.pop_back();
 			auto *parent = TryFindField(schema, parent_path);
 			if (!parent || !TryFindField(schema, path)) {
+				if (input.GetIfExists()) {
+					return;
+				}
 				throw CatalogError("The column ('" + DottedPath(path) + "') doesnt exist on the table '" + table_name +
 				                   "', DROP COLUMN failed to remove the field");
 			}
