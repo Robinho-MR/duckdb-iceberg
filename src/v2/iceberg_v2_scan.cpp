@@ -191,10 +191,27 @@ IdentityValues(const IcebergTableMetadata &metadata, const IcebergSchema &schema
 }
 
 //! Whether DuckDB keeps min/max statistics for the Iceberg primitive type
+//! As the original: writers compare UUIDs as two signed longs (Iceberg Java) or as unsigned bytes (DuckDB). Bounds
+//! whose high words are out of unsigned order are unusable; otherwise unequal high words widen the low words.
+bool UsableUUIDBounds(std::string &lower, std::string &upper) {
+	if (lower.size() != 16 || upper.size() != 16) {
+		return false;
+	}
+	auto high_order = lower.compare(0, 8, upper, 0, 8);
+	if (high_order > 0) {
+		return false;
+	}
+	if (high_order != 0 || lower.compare(8, 8, upper, 8, 8) > 0) {
+		lower.replace(8, 8, std::string(8, '\x00'));
+		upper.replace(8, 8, std::string(8, '\xff'));
+	}
+	return true;
+}
+
 bool HasMinMaxStatistics(const std::string &type) {
-	static constexpr const char *TYPES[] = {"int",          "long",   "float",          "double",
-	                                        "date",         "time",   "timestamp",      "timestamptz",
-	                                        "timestamp_ns", "string", "timestamptz_ns", "uuid"};
+	static constexpr const char *TYPES[] = {"int",          "long",   "float",         "double",
+	                                        "date",         "time",   "timestamp",     "timestamptz",
+	                                        "timestamp_ns", "string", "timestamptz_ns"};
 	for (auto candidate : TYPES) {
 		if (type == candidate) {
 			return true;
@@ -2117,9 +2134,9 @@ struct DataFilePruner {
 		if (atom.type == ExpressionType::OPERATOR_IS_NOT_NULL) {
 			return has_not_null ? std::nullopt : std::optional<std::string>("false");
 		}
-		// UUID bounds of older Java writers compare signed; GEOMETRY and VARIANT bounds are not single values
-		if (!column.children.empty() || type == "struct" || type == "list" || type == "map" || type == "uuid" ||
-		    type == "variant" || StartsWith(type, "geometry") || StartsWith(type, "geography") || type.empty()) {
+		// GEOMETRY and VARIANT bounds are not single values
+		if (!column.children.empty() || type == "struct" || type == "list" || type == "map" || type == "variant" ||
+		    StartsWith(type, "geometry") || StartsWith(type, "geography") || type.empty()) {
 			return std::nullopt;
 		}
 		if (!has_not_null) {
@@ -2134,8 +2151,13 @@ struct DataFilePruner {
 			return std::nullopt;
 		}
 		auto &factory = context.GetFactory();
-		auto low = DecodeIcebergPruningBound(factory, column, lower->second, false);
-		auto high = DecodeIcebergPruningBound(factory, column, upper->second, true);
+		auto lower_bytes = lower->second;
+		auto upper_bytes = upper->second;
+		if (type == "uuid" && !UsableUUIDBounds(lower_bytes, upper_bytes)) {
+			return std::nullopt;
+		}
+		auto low = DecodeIcebergPruningBound(factory, column, lower_bytes, false);
+		auto high = DecodeIcebergPruningBound(factory, column, upper_bytes, true);
 		if (!low || !high) {
 			return std::nullopt;
 		}
