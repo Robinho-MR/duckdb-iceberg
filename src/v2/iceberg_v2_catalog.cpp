@@ -221,6 +221,12 @@ std::string ApplyTableUpdates(const std::string &metadata_json, const std::vecto
 				yyjson_mut_arr_append(MutContainer(doc, root, "snapshot-log", true), entry);
 				MutPut(doc, root, "current-snapshot-id", yyjson_mut_sint(doc, snapshot_id));
 			}
+		} else if (action == "remove-snapshot-ref") {
+			auto ref_name = JsonString(update, "ref-name");
+			yyjson_mut_obj_remove_key(MutContainer(doc, root, "refs", false), ref_name.c_str());
+			if (ref_name == "main") {
+				MutPut(doc, root, "current-snapshot-id", yyjson_mut_sint(doc, -1));
+			}
 		} else {
 			throw InternalException("Unknown Iceberg table update '" + action + "'");
 		}
@@ -629,6 +635,10 @@ struct PendingTable {
 	//! state of the table and commit again
 	bool append_only = true;
 	std::vector<StagedSnapshot> appends;
+	//! Replaced by CREATE OR REPLACE TABLE: `main` is removed, and set again only by a snapshot of the transaction
+	bool replaces = false;
+	//! The snapshot of `main` the replaced table had
+	std::optional<int64_t> replaced_snapshot_id;
 };
 
 //! A transaction stages its changes and commits them to the catalog at once, as one request
@@ -721,6 +731,8 @@ public:
 	std::string new_name;
 	//! Tables the transaction dropped or renamed: they cannot be created again in it
 	std::set<TableKey> removed;
+	//! Tables whose drop began a CREATE OR REPLACE TABLE, with their state: the create that follows replaces them
+	std::map<TableKey, std::shared_ptr<LoadedTable>> replacing;
 	//! Schemas created and dropped, by name, with their levels
 	std::map<std::string, std::vector<std::string>> created_schemas;
 	std::map<std::string, std::vector<std::string>> dropped_schemas;
@@ -912,6 +924,10 @@ public:
 	//! A transaction no longer uses the entry: it is dropped unless another one uses it, or it is the entry of the
 	//! table used last
 	void ReleaseTableEntry(const std::string &key);
+	//! CREATE OR REPLACE TABLE of a table that exists: a new definition of it, without its rows
+	VirtualTableEntry &ReplaceTable(TableCreateInput &input, IcebergRestTransaction &transaction,
+	                                const std::shared_ptr<LoadedTable> &replaced, const std::vector<std::string> &names,
+	                                const std::vector<LogicalType> &types);
 
 	std::vector<std::string> levels;
 	std::string encoded;
@@ -980,6 +996,8 @@ public:
 	bool multi_table_commit = true;
 	//! Whether a transaction that rolls back deletes the files it wrote; AWS catalogs reject deletes
 	bool remove_files_on_delete = true;
+	//! Whether /config says the catalog is Nessie, which ignores the removal of `main`
+	bool nessie = false;
 
 private:
 	std::mutex lock;
@@ -1359,6 +1377,12 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	MergeOptions(resolved, ConfigOptionLayer(yyjson_obj_get(doc.Root(), "defaults")));
 	MergeOptions(resolved, client);
 	MergeOptions(resolved, ConfigOptionLayer(yyjson_obj_get(doc.Root(), "overrides")));
+	for (auto section : {"defaults", "overrides"}) {
+		auto value = yyjson_obj_get(yyjson_obj_get(doc.Root(), section), "nessie.is-nessie-catalog");
+		if (yyjson_is_str(value)) {
+			nessie = Lower(yyjson_get_str(value)) == "true";
+		}
+	}
 	if (auto uri = LayerValue(resolved, "uri")) {
 		if (*uri != bootstrap["uri"]) {
 			options.endpoint = WithScheme(*uri);
@@ -2542,7 +2566,7 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 
 class IcebergRestInsert : public VirtualTableModification {
 public:
-	explicit IcebergRestInsert(IcebergRestTable &table) : table(table) {
+	IcebergRestInsert(IcebergRestTable &table, bool publish_empty) : table(table), publish_empty(publish_empty) {
 	}
 
 	void Sink(SinkInput &input) override {
@@ -2582,12 +2606,26 @@ public:
 	}
 
 	void Finalize(FinalizeInput &input) override {
-		table.EndStatementChange(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>(),
-		                         std::nullopt, std::move(files));
+		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		table.EndStatementChange(input.GetContext(), transaction, std::nullopt, std::move(files));
+		if (!publish_empty) {
+			return;
+		}
+		bool staged;
+		{
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			auto pending = transaction.pending.find(TableKey(table.GetRestSchema().encoded, table.name));
+			staged = pending != transaction.pending.end() && pending->second.main_snapshot_id.has_value();
+		}
+		if (!staged) {
+			table.StageChanges(input.GetContext(), transaction, IcebergFileChanges());
+		}
 	}
 
 private:
 	IcebergRestTable &table;
+	//! A CREATE TABLE ... AS that replaces a table adds a snapshot also without rows, as the original does
+	bool publish_empty;
 	std::vector<IcebergDataFileWritten> files;
 };
 
@@ -2699,8 +2737,15 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	auto &factory = input.GetContext().GetFactory();
 	input.SetWritePath(DataDirectory(metadata));
 	input.SetWriteOption("field_ids", ParquetFieldIdsValue(factory, metadata.GetSchema(metadata.current_schema_id)));
-	BeginStatementChange(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>());
-	return std::make_unique<IcebergRestInsert>(*this);
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	BeginStatementChange(input.GetContext(), transaction);
+	bool publish_empty = false;
+	if (input.GetStatementType() == StatementType::CREATE) {
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto pending = transaction.pending.find(TableKey(GetRestSchema().encoded, name));
+		publish_empty = pending != transaction.pending.end() && pending->second.replaces;
+	}
+	return std::make_unique<IcebergRestInsert>(*this, publish_empty);
 }
 
 int64_t SummaryValue(const IcebergSnapshot *snapshot, const std::string &key) {
@@ -3757,6 +3802,17 @@ void VerifyDeletesReapply(const std::string &name, const IcebergTableMetadata &b
 				reapply = false;
 			}
 		}
+		// a replacement can add a newer append without a parent: the tip must descend from the scanned snapshot
+		std::set<int64_t> visited;
+		auto ancestor = tip_snapshot;
+		while (reapply && ancestor->snapshot_id != *scanned) {
+			if (!ancestor->parent_snapshot_id || !visited.insert(ancestor->snapshot_id).second) {
+				reapply = false;
+				break;
+			}
+			ancestor = now.FindSnapshot(*ancestor->parent_snapshot_id);
+			reapply = ancestor != nullptr;
+		}
 	}
 	if (!reapply) {
 		throw TransactionError("DELETE on \"" + name + "\" conflicts with a concurrent commit (scanned snapshot " +
@@ -3862,6 +3918,14 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				}
 				if (updates.empty() && !table.assert_create) {
 					continue;
+				}
+				// Nessie ignores the removal of main: without a new snapshot the old rows would stay, under the new
+				// schema
+				if (nessie && table.replaces && table.replaced_snapshot_id && !table.main_snapshot_id) {
+					throw NotImplementedException(
+					    "Nessie cannot commit CREATE OR REPLACE TABLE without a new snapshot because it does not "
+					    "support removing the current snapshot. Use CREATE OR REPLACE TABLE AS SELECT (with WHERE "
+					    "false for an empty replacement) or insert into the replacement in the same transaction.");
 				}
 				creates = creates || table.assert_create;
 				if (attempt == 0) {
@@ -4024,6 +4088,103 @@ static bool HasCollation(const LogicalType &type) {
 	}
 }
 
+std::vector<std::string> SchemaChangeUpdates(const IcebergTableMetadata &metadata, IcebergSchema schema,
+                                             int32_t last_column_id);
+int32_t AssignReplacementFieldIds(IcebergSchema &schema, const IcebergTableMetadata &metadata);
+std::vector<std::string> PartitionSpecUpdates(const IcebergTableMetadata &metadata,
+                                              const std::vector<std::string> &keys, const IcebergSchema &schema);
+std::vector<std::string> SortOrderUpdates(Context &context, const IcebergTableMetadata &metadata,
+                                          const std::vector<std::string> &keys, const IcebergSchema &schema);
+
+//! The options of a CREATE OR REPLACE TABLE of a table that exists: its format version can only be upgraded, its
+//! location cannot change, and its properties are set on top of those it has
+struct ReplaceOptions {
+	int32_t format_version = 2;
+	std::map<std::string, std::string> properties;
+};
+
+ReplaceOptions ParseReplaceOptions(Context &context, const IcebergTableMetadata &metadata, const std::string &name,
+                                   const std::vector<std::pair<std::string, Value>> &options) {
+	static constexpr const char *RESERVED[] = {"uuid",
+	                                           "snapshot-count",
+	                                           "current-snapshot-id",
+	                                           "current-snapshot-summary",
+	                                           "current-snapshot-timestamp-ms",
+	                                           "current-schema",
+	                                           "default-partition-spec",
+	                                           "default-sort-order"};
+	auto &factory = context.GetFactory();
+	ReplaceOptions result;
+	result.format_version = metadata.format_version;
+	for (auto &option : options) {
+		if (option.second.IsNull()) {
+			throw InvalidInputException("NULL is not supported as a valid option for '" + option.first + "'");
+		}
+	}
+	for (auto &option : options) {
+		if (Lower(option.first) != "format-version") {
+			continue;
+		}
+		auto version = option.second.Cast(factory, factory.ParseType("INTEGER")).Get<int32_t>();
+		if (version < 1) {
+			throw InvalidInputException("The lowest supported iceberg version is 1!");
+		}
+		if (version > MAX_ICEBERG_FORMAT_VERSION) {
+			throw InvalidInputException("The highest supported iceberg version is " +
+			                            std::to_string(MAX_ICEBERG_FORMAT_VERSION) + "!");
+		}
+		if (version < metadata.format_version) {
+			throw InvalidInputException("Cannot replace table '" + name + "' with format-version " +
+			                            std::to_string(version) + ": the table uses format-version " +
+			                            std::to_string(metadata.format_version) + ", which cannot be downgraded");
+		}
+		result.format_version = version;
+	}
+	auto trim = [](std::string location) {
+		while (!location.empty() && location.back() == '/') {
+			location.pop_back();
+		}
+		return location;
+	};
+	for (auto &option : options) {
+		if (Lower(option.first) == "location" && trim(option.second.ToText()) != trim(metadata.location)) {
+			throw NotImplementedException("CREATE OR REPLACE TABLE cannot change the location of table '" + name + "'");
+		}
+	}
+	for (auto &option : options) {
+		auto lower = Lower(option.first);
+		if (lower == "format-version" || lower == "location") {
+			continue;
+		}
+		for (auto reserved : RESERVED) {
+			if (lower == reserved) {
+				throw InvalidInputException("'" + option.first +
+				                            "' is a reserved Iceberg table property and can't be changed with "
+				                            "CREATE OR REPLACE TABLE ... WITH");
+			}
+		}
+		result.properties[option.first] = option.second.ToText();
+	}
+	return result;
+}
+
+//! The table a CREATE TABLE ... AS creates in place of one that exists, as a CREATE OR REPLACE does: the format
+//! version and properties of the table it replaces, and the ids of its fields
+IcebergSchema ReplacementWriteSchema(Context &context, const IcebergTableMetadata &metadata, const std::string &name,
+                                     ModifyPlanInput &input, const std::vector<std::string> &names,
+                                     const std::vector<LogicalType> &types,
+                                     std::map<std::string, std::string> &properties) {
+	auto options = ParseReplaceOptions(context, metadata, name, input.GetOptions());
+	properties = metadata.properties;
+	for (auto &property : options.properties) {
+		properties[property.first] = property.second;
+	}
+	int32_t last_column_id = 0;
+	auto schema = BuildIcebergSchema(names, types, options.format_version, last_column_id);
+	AssignReplacementFieldIds(schema, metadata);
+	return schema;
+}
+
 VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
@@ -4057,6 +4218,29 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 			throw InvalidInputException("Schema with name \"" + schema_name + "\" does not exist");
 		}
 	}
+	auto &database = GetRestDatabase();
+	TableKey key(encoded, name);
+	if (input.IsReplace()) {
+		std::shared_ptr<LoadedTable> replaced;
+		{
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			auto renamed = transaction.change == IcebergRestTransaction::Change::RENAME &&
+			               key == TableKey(transaction.changed_table.first, transaction.new_name);
+			if (transaction.removed.count(key) || renamed) {
+				throw NotImplementedException("Cannot replace Iceberg table '" + name +
+				                              "' that was dropped or renamed in the same transaction");
+			}
+			// the drop of the table this replaces came first, unless there is none and the table is created
+			auto entry = transaction.replacing.find(key);
+			if (entry != transaction.replacing.end()) {
+				replaced = entry->second;
+				transaction.replacing.erase(entry);
+			}
+		}
+		if (replaced) {
+			return ReplaceTable(input, transaction, replaced, names, types);
+		}
+	}
 	auto options = ParseCreateOptions(context, input.GetOptions());
 	int32_t last_column_id = 0;
 	auto iceberg_schema = BuildIcebergSchema(names, types, options.format_version, last_column_id);
@@ -4078,14 +4262,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	            ClientSortOrderJSON(context, sort_keys, iceberg_schema, sort_keys.empty() ? 0 : 1) +
 	            ", \"properties\": {" + properties + "}" +
 	            (options.location.empty() ? std::string() : ", \"location\": " + JsonQuote(options.location)) + "}";
-	// the clauses are validated first, as the original does before CREATE OR REPLACE is refused
-	if (input.IsReplace()) {
-		throw NotImplementedException(
-		    "CREATE OR REPLACE not supported in DuckDB-Iceberg. Please use separate Drop and Create Statements");
-	}
-	auto &database = GetRestDatabase();
 	auto stage = database.options.stage_create_tables;
-	TableKey key(encoded, name);
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		if (transaction.removed.count(key)) {
@@ -4114,6 +4291,94 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	return GetTableEntry(context, transaction, name, loaded, IcebergOptions());
 }
 
+VirtualTableEntry &IcebergRestSchema::ReplaceTable(TableCreateInput &input, IcebergRestTransaction &transaction,
+                                                   const std::shared_ptr<LoadedTable> &replaced,
+                                                   const std::vector<std::string> &names,
+                                                   const std::vector<LogicalType> &types) {
+	auto &context = input.GetContext();
+	auto &database = GetRestDatabase();
+	auto name = std::string(input.GetName());
+	auto &metadata = replaced->table.metadata;
+	TableKey key(encoded, name);
+	{
+		// the updates staged before would be committed with the replacement, or replay the rows it replaces
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto pending = transaction.pending.find(key);
+		if (pending != transaction.pending.end() &&
+		    (pending->second.assert_create || !pending->second.updates.empty() || pending->second.main_snapshot_id ||
+		     !pending->second.appends.empty())) {
+			throw NotImplementedException("Cannot replace Iceberg table '" + name +
+			                              "' that has pending updates in the same transaction. Commit or rollback the "
+			                              "transaction before replacing the table.");
+		}
+	}
+	auto options = ParseReplaceOptions(context, metadata, name, input.GetOptions());
+	// the new definition is laid out as for a table of the format version it ends up with
+	auto layout = metadata;
+	layout.format_version = options.format_version;
+	int32_t last_column_id = 0;
+	auto schema = BuildIcebergSchema(names, types, options.format_version, last_column_id);
+	for (idx_t i = 0; i < schema.columns.size(); i++) {
+		auto &column = schema.columns[i];
+		column.required = input.IsColumnNotNull(i);
+		if (auto default_sql = input.GetColumnDefault(i)) {
+			SetColumnDefaults(context, column, std::string(*default_sql), options.format_version, true);
+		}
+	}
+	last_column_id = AssignReplacementFieldIds(schema, metadata);
+	std::vector<std::string> updates;
+	if (options.format_version > metadata.format_version) {
+		updates.push_back("{\"action\": \"upgrade-format-version\", \"format-version\": " +
+		                  std::to_string(options.format_version) + "}");
+	}
+	for (auto &update : SchemaChangeUpdates(layout, schema, last_column_id)) {
+		updates.push_back(std::move(update));
+	}
+	// the partitioning and sort order are those of the statement, not carried over from the table
+	auto adds_spec = false;
+	for (auto &update : PartitionSpecUpdates(layout, input.GetKeys(TableClause::PARTITIONED_BY), schema)) {
+		adds_spec = adds_spec || StartsWith(update, "{\"action\": \"add-spec\"");
+		updates.push_back(std::move(update));
+	}
+	for (auto &update : SortOrderUpdates(context, layout, input.GetKeys(TableClause::SORTED_BY), schema)) {
+		updates.push_back(std::move(update));
+	}
+	if (!options.properties.empty()) {
+		std::string properties;
+		for (auto &property : options.properties) {
+			properties +=
+			    (properties.empty() ? "" : ", ") + JsonQuote(property.first) + ": " + JsonQuote(property.second);
+		}
+		updates.push_back("{\"action\": \"set-properties\", \"updates\": {" + properties + "}}");
+	}
+	// the rows of the table are gone: only a snapshot the transaction adds sets main again
+	updates.push_back("{\"action\": \"remove-snapshot-ref\", \"ref-name\": \"main\"}");
+	auto requirement = [](const char *type, const char *field, int64_t value) {
+		return "{\"type\": \"" + std::string(type) + "\", \"" + field + "\": " + std::to_string(value) + "}";
+	};
+	// the files of the replacement are laid out for the table as it is now
+	std::vector<std::string> requirements {
+	    "{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": " +
+	        (metadata.current_snapshot_id ? std::to_string(*metadata.current_snapshot_id) : std::string("null")) + "}",
+	    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id),
+	    requirement("assert-last-assigned-field-id", "last-assigned-field-id", metadata.last_column_id),
+	    requirement("assert-default-spec-id", "default-spec-id", metadata.default_spec_id),
+	    requirement("assert-default-sort-order-id", "default-sort-order-id", metadata.default_sort_order_id)};
+	if (adds_spec) {
+		requirements.push_back(
+		    requirement("assert-last-assigned-partition-id", "last-assigned-partition-id", metadata.last_partition_id));
+	}
+	transaction.StageUpdates(*this, name, replaced, requirements, updates);
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto &pending = transaction.pending[key];
+		pending.replaces = true;
+		pending.replaced_snapshot_id = metadata.current_snapshot_id;
+	}
+	auto visible = database.LoadTable(context, transaction, *this, name);
+	return GetTableEntry(context, transaction, name, visible ? visible : replaced, IcebergOptions());
+}
+
 void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	auto &context = input.GetContext();
 	std::vector<std::string> names;
@@ -4125,10 +4390,19 @@ void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	int32_t last_column_id = 0;
 	auto options = ParseCreateOptions(context, input.GetOptions());
 	auto schema = BuildIcebergSchema(names, types, options.format_version, last_column_id);
+	auto properties = options.properties;
+	// the plan cannot tell an OR REPLACE: a table of the name that exists is the one the statement replaces, or the
+	// statement fails or does nothing once it runs
+	auto table_name = std::string(input.GetTableName());
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	auto existing = GetRestDatabase().LoadTable(context, transaction, *this, table_name);
+	if (existing) {
+		schema = ReplacementWriteSchema(context, existing->table.metadata, table_name, input, names, types, properties);
+	}
 	auto spec = BuildPartitionSpec(input.GetKeys(TableClause::PARTITIONED_BY), schema, 0, 1000);
 	// the table has no location yet: the begin of the modification sets the path
 	// once the catalog created it
-	PlanWrite(input, schema, spec, options.properties, "iceberg-table-location-of-create-table-as", true);
+	PlanWrite(input, schema, spec, properties, "iceberg-table-location-of-create-table-as", true);
 	std::vector<std::string> sort_keys;
 	for (auto &key : input.GetKeys(TableClause::SORTED_BY)) {
 		sort_keys.emplace_back(key);
@@ -4156,9 +4430,15 @@ void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &inpu
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto &rest_table = table.Cast<IcebergRestTable>();
 	auto &database = GetRestDatabase();
-	(void)context;
-	// the transaction drops the table when it commits
 	TableKey key(encoded, rest_table.name);
+	if (input.IsReplace()) {
+		// the create that follows replaces the table in place, keeping its UUID, location and history
+		auto loaded = database.LoadTable(context, transaction, *this, rest_table.name);
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.replacing[key] = loaded ? loaded : rest_table.loaded;
+		return;
+	}
+	// the transaction drops the table when it commits
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.CheckChange(key, true);
 	transaction.change = IcebergRestTransaction::Change::DROP;
@@ -4270,6 +4550,198 @@ std::vector<std::string> SchemaChangeUpdates(const IcebergTableMetadata &metadat
 	return {"{\"action\": \"add-schema\", \"schema\": " + SchemaToJSON(schema) +
 	            ", \"last-column-id\": " + std::to_string(last_column_id) + "}",
 	        "{\"action\": \"set-current-schema\", \"schema-id\": -1}"};
+}
+
+//! The fields of a schema by dotted full name, in the order Iceberg indexes them
+void IndexFullNames(const std::vector<IcebergColumn> &fields, const std::string &parent,
+                    std::vector<std::pair<std::string, int32_t>> &result) {
+	for (auto &field : fields) {
+		auto name = parent.empty() ? field.name : parent + "." + field.name;
+		result.emplace_back(name, field.id);
+		IndexFullNames(field.children, name, result);
+	}
+}
+
+//! Gives the fields ids: the one of the field of the same full name in `ids`, or a new one. Siblings get theirs
+//! before the fields nested in them, as Iceberg assigns them.
+void AssignFieldIds(std::vector<IcebergColumn> &fields, const std::string &parent, std::map<std::string, int32_t> &ids,
+                    int32_t &last_id) {
+	for (auto &field : fields) {
+		auto name = parent.empty() ? field.name : parent + "." + field.name;
+		auto existing = ids.find(name);
+		if (existing != ids.end()) {
+			field.id = existing->second;
+		} else {
+			field.id = ++last_id;
+			ids.emplace(name, last_id);
+		}
+	}
+	for (auto &field : fields) {
+		AssignFieldIds(field.children, parent.empty() ? field.name : parent + "." + field.name, ids, last_id);
+	}
+}
+
+//! The schema of a replacement keeps the ids of the fields of the current schema with the same full name, so that
+//! the history of the table still reads; returns the last column id
+int32_t AssignReplacementFieldIds(IcebergSchema &schema, const IcebergTableMetadata &metadata) {
+	std::map<std::string, int32_t> ids;
+	std::vector<std::pair<std::string, int32_t>> names;
+	IndexFullNames(metadata.GetSchema(metadata.current_schema_id).columns, std::string(), names);
+	for (auto &name : names) {
+		if (!ids.emplace(name.first, name.second).second) {
+			throw InvalidConfigurationException("Invalid schema: multiple fields for name " + name.first);
+		}
+	}
+	names.clear();
+	IndexFullNames(schema.columns, std::string(), names);
+	std::set<std::string> replacement_names;
+	for (auto &name : names) {
+		if (!replacement_names.insert(name.first).second) {
+			throw InvalidConfigurationException("Invalid schema: multiple fields for name " + name.first);
+		}
+	}
+	auto last_id = metadata.last_column_id;
+	AssignFieldIds(schema.columns, std::string(), ids, last_id);
+	return last_id;
+}
+
+bool SamePartitionField(const IcebergPartitionField &left, const IcebergPartitionField &right) {
+	return left.source_id == right.source_id && left.transform == right.transform;
+}
+
+//! A V1 spec keeps the fields of the one before at their positions: readers of V1 tell fields by position, so a
+//! field no longer partitioned by becomes a void field
+void PreserveV1PartitionFields(IcebergPartitionSpec &spec, const IcebergPartitionSpec &previous,
+                               const IcebergSchema &schema, int32_t next_field_id) {
+	auto requested = std::move(spec.fields);
+	spec.fields.clear();
+	// a void field cannot share its name with a column of the schema
+	std::set<std::string> names;
+	std::vector<std::pair<std::string, int32_t>> full_names;
+	IndexFullNames(schema.columns, std::string(), full_names);
+	for (auto &name : full_names) {
+		names.insert(Lower(name.first));
+	}
+	for (auto &field : requested) {
+		names.insert(Lower(field.name));
+	}
+	for (auto &field : previous.fields) {
+		auto match = std::find_if(requested.begin(), requested.end(), [&](const IcebergPartitionField &candidate) {
+			return SamePartitionField(field, candidate);
+		});
+		if (match != requested.end()) {
+			match->field_id = field.field_id;
+			spec.fields.push_back(std::move(*match));
+			requested.erase(match);
+			continue;
+		}
+		auto retired = field;
+		retired.transform = "void";
+		while (!names.insert(Lower(retired.name)).second) {
+			retired.name += "_" + std::to_string(field.field_id);
+		}
+		spec.fields.push_back(std::move(retired));
+	}
+	// an older default spec can be shorter than the ids the table assigned
+	if (!requested.empty() && next_field_id != 1000 + static_cast<int32_t>(spec.fields.size())) {
+		throw InvalidInputException("Cannot extend this Iceberg V1 partition spec with sequential field IDs without "
+		                            "reusing a previously assigned ID. Upgrade to format-version 2 or higher.");
+	}
+	for (auto &field : requested) {
+		field.field_id = next_field_id++;
+		spec.fields.push_back(std::move(field));
+	}
+}
+
+//! The updates that make the spec of `keys` over `schema` the default, as Iceberg's spec update does: a V2 field of
+//! an earlier spec with the same source and transform keeps its id and name, and a spec equal to an earlier one
+//! becomes the default again, under its id
+std::vector<std::string> PartitionSpecUpdates(const IcebergTableMetadata &metadata,
+                                              const std::vector<std::string> &keys, const IcebergSchema &schema) {
+	int32_t spec_id = 0;
+	for (auto &entry : metadata.partition_specs) {
+		spec_id = std::max(spec_id, entry.first + 1);
+	}
+	auto first_field_id = metadata.last_partition_id + 1;
+	auto spec = BuildPartitionSpec(keys, schema, spec_id, first_field_id);
+	auto default_spec = metadata.partition_specs.find(metadata.default_spec_id);
+	if (metadata.format_version >= 2) {
+		auto next_field_id = first_field_id;
+		for (auto &field : spec.fields) {
+			std::optional<IcebergPartitionField> earlier;
+			for (auto &entry : metadata.partition_specs) {
+				for (auto &candidate : entry.second.fields) {
+					if (SamePartitionField(candidate, field) && (!earlier || candidate.field_id < earlier->field_id)) {
+						earlier = candidate;
+					}
+				}
+			}
+			// a field of the default spec is kept, also when older writers assigned the same one several ids
+			if (default_spec != metadata.partition_specs.end()) {
+				for (auto &candidate : default_spec->second.fields) {
+					if (SamePartitionField(candidate, field)) {
+						earlier = candidate;
+						break;
+					}
+				}
+			}
+			if (earlier) {
+				field.field_id = earlier->field_id;
+				field.name = earlier->name;
+			} else {
+				field.field_id = next_field_id++;
+			}
+		}
+	} else if (default_spec != metadata.partition_specs.end()) {
+		PreserveV1PartitionFields(spec, default_spec->second, schema, first_field_id);
+	}
+	for (auto &entry : metadata.partition_specs) {
+		auto &fields = entry.second.fields;
+		auto same = fields.size() == spec.fields.size();
+		for (idx_t i = 0; same && i < fields.size(); i++) {
+			same = SamePartitionField(fields[i], spec.fields[i]) && fields[i].field_id == spec.fields[i].field_id &&
+			       fields[i].name == spec.fields[i].name;
+		}
+		if (same) {
+			return {"{\"action\": \"set-default-spec\", \"spec-id\": " + std::to_string(entry.first) + "}"};
+		}
+	}
+	return {"{\"action\": \"add-spec\", \"spec\": " + PartitionSpecJSON(spec) + "}",
+	        "{\"action\": \"set-default-spec\", \"spec-id\": -1}"};
+}
+
+//! The updates that make the sort order of `keys` over `schema` the default: the unsorted order has id 0, and an
+//! order equal to an earlier one becomes the default again, under its id
+std::vector<std::string> SortOrderUpdates(Context &context, const IcebergTableMetadata &metadata,
+                                          const std::vector<std::string> &keys, const IcebergSchema &schema) {
+	const int32_t first_order_id = keys.empty() ? 0 : 1;
+	auto order_id = first_order_id;
+	auto order_json = ClientSortOrderJSON(context, keys, schema, order_id);
+	JsonDocument doc(order_json, "sort order");
+	IcebergSortOrder order;
+	size_t index, max;
+	yyjson_val *field;
+	yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "fields"), index, max, field) {
+		order.source_ids.push_back(static_cast<int32_t>(JsonInt(field, "source-id", -1)));
+		order.transforms.push_back(JsonString(field, "transform"));
+		order.directions.push_back(JsonString(field, "direction"));
+		order.null_orders.push_back(JsonString(field, "null-order"));
+	}
+	for (auto &existing : metadata.sort_orders) {
+		if (existing.source_ids == order.source_ids && existing.transforms == order.transforms &&
+		    existing.directions == order.directions && existing.null_orders == order.null_orders) {
+			return {"{\"action\": \"set-default-sort-order\", \"sort-order-id\": " + std::to_string(existing.order_id) +
+			        "}"};
+		}
+		if (!keys.empty()) {
+			order_id = std::max(order_id, existing.order_id + 1);
+		}
+	}
+	if (order_id != first_order_id) {
+		order_json = ClientSortOrderJSON(context, keys, schema, order_id);
+	}
+	return {"{\"action\": \"add-sort-order\", \"sort-order\": " + order_json + "}",
+	        "{\"action\": \"set-default-sort-order\", \"sort-order-id\": -1}"};
 }
 
 void VerifyPromotion(Factory &factory, const IcebergTableMetadata &metadata, const IcebergColumn &column,
@@ -4468,89 +4940,15 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			throw NotImplementedException("Partition evolution on Iceberg V" + std::to_string(metadata.format_version) +
 			                              " tables");
 		}
-		int32_t spec_id = 0;
-		for (auto &spec : metadata.partition_specs) {
-			spec_id = std::max(spec_id, spec.first + 1);
-		}
-		auto spec = BuildPartitionSpec(key_sql, schema, spec_id, metadata.last_partition_id + 1);
-		// as Iceberg's spec builder: a field of an earlier spec with the same source and transform keeps its id and
-		// name, and only new fields get ids above the last assigned one
-		auto next_field_id = metadata.last_partition_id + 1;
-		for (auto &field : spec.fields) {
-			std::optional<IcebergPartitionField> earlier;
-			for (auto &entry : metadata.partition_specs) {
-				for (auto &candidate : entry.second.fields) {
-					if (candidate.source_id == field.source_id && candidate.transform == field.transform &&
-					    (!earlier || candidate.field_id > earlier->field_id)) {
-						earlier = candidate;
-					}
-				}
-			}
-			if (earlier) {
-				field.field_id = earlier->field_id;
-				field.name = earlier->name;
-			} else {
-				field.field_id = next_field_id++;
-			}
-		}
 		std::vector<std::string> requirements {
 		    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id),
 		    requirement("assert-last-assigned-partition-id", "last-assigned-partition-id", metadata.last_partition_id)};
-		// a spec equal to an earlier one becomes the default again, under its id
-		for (auto &entry : metadata.partition_specs) {
-			auto &fields = entry.second.fields;
-			auto same = fields.size() == spec.fields.size();
-			for (idx_t i = 0; same && i < fields.size(); i++) {
-				same = fields[i].source_id == spec.fields[i].source_id &&
-				       fields[i].field_id == spec.fields[i].field_id &&
-				       fields[i].transform == spec.fields[i].transform && fields[i].name == spec.fields[i].name;
-			}
-			if (same) {
-				rest_table.StageUpdates(
-				    transaction, requirements,
-				    {"{\"action\": \"set-default-spec\", \"spec-id\": " + std::to_string(entry.first) + "}"});
-				return;
-			}
-		}
-		rest_table.StageUpdates(transaction, requirements,
-		                        {"{\"action\": \"add-spec\", \"spec\": " + PartitionSpecJSON(spec) + "}",
-		                         "{\"action\": \"set-default-spec\", \"spec-id\": -1}"});
+		rest_table.StageUpdates(transaction, requirements, PartitionSpecUpdates(metadata, key_sql, schema));
 		return;
 	}
 	if (kind == Alteration::SET_SORTED_BY) {
 		auto requirements = requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id);
-		// the unsorted order has id 0; an order equal to an earlier one becomes the default again, under its id
-		const int32_t first_order_id = key_sql.empty() ? 0 : 1;
-		auto order_id = first_order_id;
-		auto order_json = ClientSortOrderJSON(context, key_sql, schema, order_id);
-		JsonDocument doc(order_json, "sort order");
-		IcebergSortOrder order;
-		size_t index, max;
-		yyjson_val *field;
-		yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "fields"), index, max, field) {
-			order.source_ids.push_back(static_cast<int32_t>(JsonInt(field, "source-id", -1)));
-			order.transforms.push_back(JsonString(field, "transform"));
-			order.directions.push_back(JsonString(field, "direction"));
-			order.null_orders.push_back(JsonString(field, "null-order"));
-		}
-		for (auto &existing : metadata.sort_orders) {
-			if (existing.source_ids == order.source_ids && existing.transforms == order.transforms &&
-			    existing.directions == order.directions && existing.null_orders == order.null_orders) {
-				rest_table.StageUpdates(transaction, {requirements},
-				                        {"{\"action\": \"set-default-sort-order\", \"sort-order-id\": " +
-				                         std::to_string(existing.order_id) + "}"});
-				return;
-			}
-			if (!key_sql.empty()) {
-				order_id = std::max(order_id, existing.order_id + 1);
-			}
-		}
-		if (order_id != first_order_id) {
-			order_json = ClientSortOrderJSON(context, key_sql, schema, order_id);
-		}
-		rest_table.StageUpdates(transaction, {requirements},
-		                        {"{\"action\": \"add-sort-order\", \"sort-order\": " + order_json + "}",
-		                         "{\"action\": \"set-default-sort-order\", \"sort-order-id\": -1}"});
+		rest_table.StageUpdates(transaction, {requirements}, SortOrderUpdates(context, metadata, key_sql, schema));
 		return;
 	}
 	auto last_column_id = metadata.last_column_id;
