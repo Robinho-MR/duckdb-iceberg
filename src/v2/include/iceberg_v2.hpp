@@ -78,6 +78,10 @@ std::string JoinPath(const std::string &a, const std::string &b);
 //! Formats a printf pattern with %s placeholders only
 std::string FormatPattern(const std::string &pattern, const std::vector<std::string> &values);
 idx_t CountOccurrences(const std::string &text, const std::string &needle);
+//! The precision limit of an Iceberg decimal: "Precision must be 38 or less"
+constexpr idx_t ICEBERG_DECIMAL_MAX_PRECISION = 38;
+//! Throws for a DECIMAL that is too wide for Iceberg
+void VerifyIcebergDecimal(const LogicalType &type);
 
 //! Reads a whole file through the file system of the context
 std::string ReadFile(Context &context, const std::string &path);

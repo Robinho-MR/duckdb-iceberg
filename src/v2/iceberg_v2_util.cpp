@@ -44,6 +44,14 @@ bool StartsWith(const std::string &text, const std::string &prefix) {
 	return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
 }
 
+void VerifyIcebergDecimal(const LogicalType &type) {
+	if (type.GetDecimalWidth() > ICEBERG_DECIMAL_MAX_PRECISION) {
+		throw InvalidInputException("Iceberg decimals support at most " +
+		                            std::to_string(ICEBERG_DECIMAL_MAX_PRECISION) + " digits of precision, got " +
+		                            type.ToText());
+	}
+}
+
 std::vector<std::string> Split(const std::string &text, char delimiter) {
 	std::vector<std::string> result;
 	size_t start = 0;

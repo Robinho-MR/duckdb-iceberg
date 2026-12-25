@@ -181,6 +181,10 @@ struct DecimalData {
 
 void DecimalCheck(FunctionBindInput &input, const char *name) {
 	auto type = input.GetArgType(1);
+	if (type.GetTypeId() == LogicalTypeId::DECIMAL) {
+		// a decimal wider than Iceberg's is not stored as an integer
+		VerifyIcebergDecimal(type);
+	}
 	if (type.GetTypeId() != LogicalTypeId::DECIMAL || type.GetDecimalInternalTypeId() == LogicalTypeId::BIGNUM) {
 		throw BinderException(std::string("No function matches the given name and argument types '") + name + "(" +
 		                      input.GetArgType(0).ToText() + ", " + type.ToText() + ")'");

@@ -77,6 +77,8 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 	case LogicalTypeId::DOUBLE:
 		return {"double"};
 	case LogicalTypeId::DECIMAL: {
+		// DuckDB decimals can be wider than what Iceberg can store
+		VerifyIcebergDecimal(type);
 		auto params = std::to_string(type.GetDecimalWidth()) + ", " + std::to_string(type.GetDecimalScale());
 		return {"decimal(" + params + ")"};
 	}
