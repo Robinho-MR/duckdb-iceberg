@@ -106,10 +106,15 @@ idx_t CountOccurrences(const std::string &text, const std::string &needle) {
 	return count;
 }
 
-std::string ReadFile(Context &context, const std::string &path) {
-	// Metadata is small, so the file is read without asking for its size first:
-	// that costs a request on object stores
-	auto handle = context.GetFileSystem().OpenFile(path, {FileFlags::READ});
+std::string ReadFile(Context &context, const std::string &path, bool immutable) {
+	// The file is read whole: a full download lets httpfs skip the HEAD that would ask for its size and fetch it
+	// with one GET. File systems that do not know the hints ignore them.
+	auto metadata = FileMetadata::Create();
+	metadata.SetValue("force_full_download", Value::Create(context.GetFactory(), true));
+	if (immutable) {
+		metadata.SetValue("validate_external_file_cache", Value::Create(context.GetFactory(), false));
+	}
+	auto handle = context.GetFileSystem().OpenFile(path, {FileFlags::READ}, metadata.AsView());
 	std::string result;
 	idx_t size = 0;
 	result.resize(32768);

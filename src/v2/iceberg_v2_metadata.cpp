@@ -1043,7 +1043,7 @@ IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &p
 	if (options.metadata_compression_codec == "gzip" || EndsWith(metadata_path, "gz.metadata.json")) {
 		json = ReadGzipFile(context, metadata_path);
 	} else {
-		json = ReadFile(context, metadata_path);
+		json = ReadFile(context, metadata_path, true);
 	}
 	result.metadata = ParseTableMetadata(json);
 	return result;

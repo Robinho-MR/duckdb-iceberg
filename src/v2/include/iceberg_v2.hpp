@@ -87,8 +87,9 @@ constexpr idx_t ICEBERG_DECIMAL_MAX_PRECISION = 38;
 //! Throws for a DECIMAL that is too wide for Iceberg
 void VerifyIcebergDecimal(const LogicalType &type);
 
-//! Reads a whole file through the file system of the context
-std::string ReadFile(Context &context, const std::string &path);
+//! Reads a whole file through the file system of the context. An immutable file (a metadata file, unlike
+//! version-hint.text) may be served from the external file cache without revalidation.
+std::string ReadFile(Context &context, const std::string &path, bool immutable = false);
 //! Reads a gzip-compressed file
 std::string ReadGzipFile(Context &context, const std::string &path);
 

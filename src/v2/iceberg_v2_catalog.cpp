@@ -1793,7 +1793,7 @@ void PinToTransactionStart(Context &context, int64_t start_ms, LoadedTable &tabl
 	}
 	table.metadata_json = EndsWith(path, ".gz.metadata.json") || EndsWith(path, ".metadata.json.gz")
 	                          ? ReadGzipFile(context, path)
-	                          : ReadFile(context, path);
+	                          : ReadFile(context, path, true);
 	table.metadata_location = path;
 	table.version = path;
 	table.table.metadata = ParseTableMetadata(table.metadata_json);
