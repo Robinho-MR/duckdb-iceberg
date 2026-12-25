@@ -654,7 +654,43 @@ IcebergPrimitive ParseIcebergPrimitive(const std::string &type) {
 		throw InvalidConfigurationException("Invalid geometry type format: " + type);
 	}
 	if (StartsWith(type, "geography")) {
-		throw NotImplementedException("Geography support");
+		// `geography`, `geography(<crs>)` or `geography(<crs>, <algorithm>)`: an omitted CRS is OGC:CRS84 and an
+		// omitted algorithm spherical, the only edges DuckDB's GEOGRAPHY has
+		std::string crs = "OGC:CRS84";
+		std::string algorithm = "spherical";
+		if (type != "geography") {
+			if (!StartsWith(type, "geography(") || type.back() != ')') {
+				throw InvalidConfigurationException("Invalid geography type format: " + type);
+			}
+			auto params = type.substr(10, type.size() - 11);
+			auto comma = params.find(',');
+			crs = Trim(params.substr(0, comma));
+			if (comma != std::string::npos) {
+				algorithm = Trim(params.substr(comma + 1));
+			}
+			if (crs.empty() || algorithm.empty() || algorithm.find(',') != std::string::npos) {
+				throw InvalidConfigurationException("Invalid geography type format: " + type);
+			}
+		}
+		auto lower_algorithm = Lower(algorithm);
+		if (lower_algorithm != "spherical") {
+			if (lower_algorithm != "vincenty" && lower_algorithm != "thomas" && lower_algorithm != "andoyer" &&
+			    lower_algorithm != "karney") {
+				throw InvalidConfigurationException("Unknown Iceberg geography edge-interpolation algorithm: " +
+				                                    algorithm);
+			}
+			throw NotImplementedException("Geography type " + type +
+			                              " is not supported: DuckDB only supports geography with spherical edges");
+		}
+		result.sql = "GEOGRAPHY";
+		result.id = LogicalTypeId::GEOGRAPHY;
+		result.crs = crs;
+		auto lower = Lower(crs);
+		if (lower == "ogc:crs84" || lower == "ogc:crs83") {
+			result.crs = lower == "ogc:crs84" ? "OGC:CRS84" : "OGC:CRS83";
+			result.crs_builtin = true;
+		}
+		return result;
 	}
 	throw InvalidConfigurationException("Unrecognized primitive type: " + type);
 }
@@ -727,12 +763,12 @@ LogicalType DuckDBType(Factory &factory, const IcebergColumn &column) {
 		    .Build();
 	}
 	auto primitive = ParseIcebergPrimitive(column.type);
-	if (primitive.id == LogicalTypeId::GEOMETRY) {
+	if (primitive.id == LogicalTypeId::GEOMETRY || primitive.id == LogicalTypeId::GEOGRAPHY) {
 		if (primitive.crs_builtin) {
 			// bound as SQL binds it, with the full definition DuckDB has for it
-			return factory.CreateType().SetTypeId(LogicalTypeId::GEOMETRY).AddParam(varchar_t(primitive.crs)).Build();
+			return factory.CreateType().SetTypeId(primitive.id).AddParam(varchar_t(primitive.crs)).Build();
 		}
-		return factory.CreateTypeWithCrs(LogicalTypeId::GEOMETRY, primitive.crs);
+		return factory.CreateTypeWithCrs(primitive.id, primitive.crs);
 	}
 	if (primitive.id == LogicalTypeId::DECIMAL) {
 		return factory.CreateType()

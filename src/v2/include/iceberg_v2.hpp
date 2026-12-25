@@ -75,6 +75,8 @@ std::string SQLIdentifier(const std::string &text);
 //! A JSON string literal
 std::string JsonQuote(const std::string &text);
 std::string Lower(std::string text);
+//! The text without leading and trailing spaces and tabs
+std::string Trim(const std::string &text);
 bool EndsWith(const std::string &text, const std::string &suffix);
 bool StartsWith(const std::string &text, const std::string &prefix);
 std::vector<std::string> Split(const std::string &text, char delimiter);
@@ -321,6 +323,7 @@ struct IcebergManifest {
 	//! The row counts of the manifest list, optional in v1
 	std::optional<int64_t> added_rows_count;
 	std::optional<int64_t> existing_rows_count;
+	std::optional<int64_t> deleted_rows_count;
 	//! One per field of the partition spec
 	std::vector<IcebergPartitionSummary> partitions;
 	//! v3 row lineage: the first row id of the first data file without one

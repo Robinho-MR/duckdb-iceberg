@@ -218,7 +218,7 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		if (rows.Find("sequence_number")) {
 			auto sequence_number = RowInt(rows, r, "sequence_number");
 			if (!sequence_number) {
-				throw InvalidConfigurationException("Manifest file required property 'sequence_number' is missing");
+				throw InvalidConfigurationException("required field 'sequence_number' is NULL!");
 			}
 			manifest.sequence_number = *sequence_number;
 			manifest.min_sequence_number = RowInt(rows, r, "min_sequence_number").value_or(*sequence_number);
@@ -233,6 +233,7 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		manifest.deleted_files_count = count("deleted_files_count", "deleted_data_files_count");
 		manifest.added_rows_count = RowInt(rows, r, "added_rows_count");
 		manifest.existing_rows_count = RowInt(rows, r, "existing_rows_count");
+		manifest.deleted_rows_count = RowInt(rows, r, "deleted_rows_count");
 		manifest.first_row_id = RowInt(rows, r, "first_row_id");
 		auto partitions_column = rows.Find("partitions");
 		if (partitions_column) {

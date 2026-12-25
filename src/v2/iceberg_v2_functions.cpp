@@ -536,28 +536,54 @@ void ManifestsBindReplace(TableFunction::BindReplaceInput &input) {
 			auto count = [&](const std::optional<int64_t> &value, bool matches) {
 				return matches ? Literal(value) : std::string("0");
 			};
-			rows.push_back({Literal(static_cast<int64_t>(manifest.content)), SQLString(manifest.manifest_path),
-			                Literal(manifest.manifest_length), Literal(manifest.partition_spec_id),
-			                Literal(manifest.added_snapshot_id), count(manifest.added_files_count, is_data),
-			                count(manifest.existing_files_count, is_data), count(manifest.deleted_files_count, is_data),
-			                count(manifest.added_files_count, !is_data), count(manifest.existing_files_count, !is_data),
-			                count(manifest.deleted_files_count, !is_data), "[" + summaries + "]"});
+			rows.push_back({Literal(static_cast<int64_t>(manifest.content)),
+			                SQLString(manifest.manifest_path),
+			                Literal(manifest.manifest_length),
+			                Literal(manifest.partition_spec_id),
+			                Literal(manifest.added_snapshot_id),
+			                count(manifest.added_files_count, is_data),
+			                count(manifest.existing_files_count, is_data),
+			                count(manifest.deleted_files_count, is_data),
+			                count(manifest.added_files_count, !is_data),
+			                count(manifest.existing_files_count, !is_data),
+			                count(manifest.deleted_files_count, !is_data),
+			                "[" + summaries + "]",
+			                SQLString(is_data ? "DATA" : "DELETE"),
+			                SQLString("AVRO"),
+			                "NULL",
+			                "NULL",
+			                Literal(manifest.added_rows_count),
+			                Literal(manifest.existing_rows_count),
+			                Literal(manifest.deleted_rows_count),
+			                "NULL",
+			                "NULL"});
 		}
 	}
-	input.ReplaceWithQuery(ValuesQuery({{"content", "INTEGER"},
-	                                    {"path", "VARCHAR"},
-	                                    {"length", "BIGINT"},
-	                                    {"partition_spec_id", "INTEGER"},
-	                                    {"added_snapshot_id", "BIGINT"},
-	                                    {"added_data_files_count", "INTEGER"},
-	                                    {"existing_data_files_count", "INTEGER"},
-	                                    {"deleted_data_files_count", "INTEGER"},
-	                                    {"added_delete_files_count", "INTEGER"},
-	                                    {"existing_delete_files_count", "INTEGER"},
-	                                    {"deleted_delete_files_count", "INTEGER"},
-	                                    {"partition_summaries", "STRUCT(contains_null BOOLEAN, contains_nan BOOLEAN, "
-	                                                            "lower_bound VARCHAR, upper_bound VARCHAR)[]"}},
-	                                   rows));
+	input.ReplaceWithQuery(
+	    ValuesQuery({{"content", "INTEGER"},
+	                 {"path", "VARCHAR"},
+	                 {"length", "BIGINT"},
+	                 {"partition_spec_id", "INTEGER"},
+	                 {"added_snapshot_id", "BIGINT"},
+	                 {"added_data_files_count", "INTEGER"},
+	                 {"existing_data_files_count", "INTEGER"},
+	                 {"deleted_data_files_count", "INTEGER"},
+	                 {"added_delete_files_count", "INTEGER"},
+	                 {"existing_delete_files_count", "INTEGER"},
+	                 {"deleted_delete_files_count", "INTEGER"},
+	                 {"partition_summaries", "STRUCT(contains_null BOOLEAN, contains_nan BOOLEAN, "
+	                                         "lower_bound VARCHAR, upper_bound VARCHAR)[]"},
+	                 // modified and replaced counts only come from v4 root manifests, which the port does not read
+	                 {"manifest_kind", "VARCHAR"},
+	                 {"file_format", "VARCHAR"},
+	                 {"modified_files_count", "INTEGER"},
+	                 {"replaced_files_count", "INTEGER"},
+	                 {"added_rows_count", "BIGINT"},
+	                 {"existing_rows_count", "BIGINT"},
+	                 {"deleted_rows_count", "BIGINT"},
+	                 {"modified_rows_count", "BIGINT"},
+	                 {"replaced_rows_count", "BIGINT"}},
+	                rows));
 }
 
 void PartitionStatsBindReplace(TableFunction::BindReplaceInput &input) {

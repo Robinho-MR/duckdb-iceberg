@@ -36,6 +36,14 @@ std::string Lower(std::string text) {
 	return text;
 }
 
+std::string Trim(const std::string &text) {
+	auto start = text.find_first_not_of(" \t");
+	if (start == std::string::npos) {
+		return std::string();
+	}
+	return text.substr(start, text.find_last_not_of(" \t") - start + 1);
+}
+
 bool EndsWith(const std::string &text, const std::string &suffix) {
 	return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
