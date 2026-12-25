@@ -936,8 +936,8 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	}
 	metadata.current_schema_id = static_cast<int32_t>(*current_schema_id);
 	if (!metadata.schemas.count(metadata.current_schema_id)) {
-		throw InvalidConfigurationException("'current-schema-id' " + std::to_string(metadata.current_schema_id) +
-		                                    " is not among the schemas of the metadata.json file");
+		throw InvalidConfigurationException("Schema id " + std::to_string(metadata.current_schema_id) +
+		                                    " not found in Iceberg metadata");
 	}
 
 	if (auto specs = Get(root, "partition-specs")) {
