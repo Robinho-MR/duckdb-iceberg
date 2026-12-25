@@ -297,6 +297,13 @@ std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
 			throw InvalidConfigurationException(std::string("Invalid JSON default value for ") + kind[1]);
 		}
 	}
+	// the other primitives are serialized as JSON strings
+	bool textual = iceberg_type == "string" || iceberg_type == "uuid" || iceberg_type == "date" ||
+	               iceberg_type == "time" || iceberg_type == "binary" || StartsWith(iceberg_type, "timestamp") ||
+	               StartsWith(iceberg_type, "decimal") || StartsWith(iceberg_type, "fixed");
+	if (textual && !yyjson_is_str(value)) {
+		throw InvalidConfigurationException("Invalid JSON default value for " + iceberg_type);
+	}
 	if (yyjson_is_bool(value)) {
 		return yyjson_get_bool(value) ? "true" : "false";
 	}

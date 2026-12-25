@@ -230,16 +230,17 @@ std::string StatisticsKey(const std::string &prefix, const std::string &name) {
 //! Adds the statistics of a primitive column or struct field, and those of the fields of a struct, under `prefix`.
 //! The fields of a list or map have none: their bounds hold for the elements, not for a value per row.
 void AddFileColumnStatistics(
-    Factory &factory, const IcebergColumn &column, const IcebergDataFile &file,
+    Context &context, const IcebergColumn &column, const IcebergDataFile &file,
     const std::optional<std::set<int32_t>> &mapped_ids, const std::string &prefix,
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> &result) {
+	auto &factory = context.GetFactory();
 	if (column.type == "list" || column.type == "map") {
 		return;
 	}
 	auto key = StatisticsKey(prefix, column.name);
 	if (column.type == "struct") {
 		for (auto &child : column.children) {
-			AddFileColumnStatistics(factory, child, file, mapped_ids, key, result);
+			AddFileColumnStatistics(context, child, file, mapped_ids, key, result);
 		}
 		return;
 	}
@@ -269,6 +270,15 @@ void AddFileColumnStatistics(
 		    !(floating && IsNaNBound(lower->second))) {
 			auto min = DecodeIcebergPruningBound(factory, column, lower->second, false);
 			auto max = DecodeIcebergPruningBound(factory, column, upper->second, true);
+			// bounds are optional: one that can't be read is left out, as the original logs it
+			for (auto bound : {std::make_pair("lower", &min), std::make_pair("upper", &max)}) {
+				if (!*bound.second) {
+					context.Log(LogLevel::LOG_INFO,
+					            std::string("Omitting invalid ") + bound.first + " bound for column '" + column.name +
+					                "' of type " + DuckDBType(factory, column).ToText(),
+					            "Iceberg");
+				}
+			}
 			if (min && max) {
 				stats.emplace_back("min", *min);
 				stats.emplace_back("max", *max);
@@ -285,11 +295,11 @@ void AddFileColumnStatistics(
 //! With a name mapping, only the columns it maps have statistics: a file without field ids has none of the others,
 //! whatever its manifest entry recorded when it was mapped differently.
 std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>>
-FileColumnStatistics(Factory &factory, const IcebergSchema &schema, const IcebergDataFile &file,
+FileColumnStatistics(Context &context, const IcebergSchema &schema, const IcebergDataFile &file,
                      const std::optional<std::set<int32_t>> &mapped_ids) {
 	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> result;
 	for (auto &column : schema.columns) {
-		AddFileColumnStatistics(factory, column, file, mapped_ids, std::string(), result);
+		AddFileColumnStatistics(context, column, file, mapped_ids, std::string(), result);
 	}
 	return result;
 }
@@ -680,7 +690,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 				                                std::to_string(data.entry->sequence_number));
 			}
 		}
-		file.column_statistics = FileColumnStatistics(factory, schema, data_file, mapped_ids);
+		file.column_statistics = FileColumnStatistics(context, schema, data_file, mapped_ids);
 		if (!plan.delete_manifests.empty()) {
 			// the scan folds the deletes in once the file survives pruning
 			file.deletes_deferred = true;
