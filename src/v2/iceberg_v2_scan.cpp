@@ -1959,7 +1959,8 @@ struct DataFilePruner {
 		bool has_null, has_not_null;
 		FieldNullCounts(file, atom.column, has_null, has_not_null);
 		if (atom.type == ExpressionType::OPERATOR_IS_NULL) {
-			return has_null ? std::nullopt : std::optional<std::string>("false");
+			// the null count of a VARIANT leaves out its variant nulls, which read as NULL
+			return has_null || type == "variant" ? std::nullopt : std::optional<std::string>("false");
 		}
 		if (atom.type == ExpressionType::OPERATOR_IS_NOT_NULL) {
 			return has_not_null ? std::nullopt : std::optional<std::string>("false");
