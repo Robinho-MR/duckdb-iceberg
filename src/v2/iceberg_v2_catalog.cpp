@@ -1704,6 +1704,10 @@ void CreateVendedSecret(Context &context, const RestOptions &options, const std:
 		set("endpoint", endpoint);
 		set("url_style", "path");
 	}
+	// the vended secret is scoped to the table, so it hides the user's S3 secret: it keeps the user's KMS key
+	if (auto user_secret = context.LookupSecret(location, "s3")) {
+		set("kms_key_id", SecretText(*user_secret, "kms_key_id").value_or(""));
+	}
 	context.CreateSecret(secret, SecretOnConflict::REPLACE);
 }
 
