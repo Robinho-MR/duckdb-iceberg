@@ -242,8 +242,40 @@ std::string TransformParameter(const std::string &transform) {
 	return transform.substr(open + 1, transform.size() - open - 2);
 }
 
-bool IsTemporal(const std::string &type) {
-	return type == "date" || StartsWith(type, "timestamp");
+bool IsTemporalTimestamp(const std::string &type) {
+	return type == "timestamp" || type == "timestamptz" || type == "timestamp_ns" || type == "timestamptz_ns";
+}
+
+//! Whether a transform accepts a source of the type, as the spec's table of partition transforms lists them
+bool CanTransform(const std::string &transform, const IcebergColumn &source) {
+	auto &type = source.type;
+	if (transform == "identity") {
+		return type != "struct" && type != "list" && type != "map" && type != "variant" &&
+		       !StartsWith(type, "geometry") && !StartsWith(type, "geography");
+	}
+	if (StartsWith(transform, "bucket")) {
+		return type == "int" || type == "long" || StartsWith(type, "decimal") || type == "date" || type == "time" ||
+		       IsTemporalTimestamp(type) || type == "string" || type == "uuid" || StartsWith(type, "fixed") ||
+		       type == "binary";
+	}
+	if (StartsWith(transform, "truncate")) {
+		return type == "int" || type == "long" || StartsWith(type, "decimal") || type == "string" || type == "binary";
+	}
+	if (transform == "year" || transform == "month" || transform == "day") {
+		return type == "date" || IsTemporalTimestamp(type);
+	}
+	if (transform == "hour") {
+		return IsTemporalTimestamp(type);
+	}
+	return transform == "void";
+}
+
+void VerifyTransformSource(const std::string &key_sql, const std::string &transform, const IcebergColumn &source,
+                           const char *operation) {
+	if (!CanTransform(transform, source)) {
+		throw InvalidInputException(std::string("Cannot ") + operation + " by '" + key_sql + "': the " + transform +
+		                            " transform doesn't accept " + DuckDBTypeSQLWithoutCrs(source) + " columns");
+	}
 }
 
 } // namespace
@@ -256,13 +288,7 @@ IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, co
 		auto key = KeyParser(key_sql).Parse();
 		auto transform = TransformOf(key);
 		auto &source = FindPath(schema, key.column);
-		if (!source.children.empty()) {
-			throw InvalidInputException("Cannot partition by the nested column '" + source.name + "'");
-		}
-		if (transform != "identity" && transform.find('[') == std::string::npos && !IsTemporal(source.type)) {
-			throw InvalidInputException("Cannot partition by " + transform + "(" + source.name + "): column '" +
-			                            source.name + "' is of type " + source.type);
-		}
+		VerifyTransformSource(key_sql, transform, source, "partition");
 		IcebergPartitionField field;
 		field.source_id = source.id;
 		field.field_id = first_field_id + static_cast<int32_t>(spec.fields.size());
@@ -338,6 +364,7 @@ std::string SortOrderJSON(const std::vector<std::string> &keys, const IcebergSch
 		auto key = KeyParser(key_sql).Parse();
 		auto transform = TransformOf(key);
 		auto &source = FindPath(schema, key.column);
+		VerifyTransformSource(key_sql, transform, source, "sort");
 		fields += (fields.empty() ? "" : ", ") + std::string("{\"transform\": ") + JsonQuote(transform) +
 		          ", \"source-id\": " + std::to_string(source.id) + ", \"direction\": " + JsonQuote(direction) +
 		          ", \"null-order\": " + JsonQuote(null_order) + "}";
