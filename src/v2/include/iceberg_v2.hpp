@@ -267,6 +267,8 @@ struct IcebergResolvedTable {
 
 //! Parses table metadata JSON
 IcebergTableMetadata ParseTableMetadata(const std::string &json);
+//! Fails on a malformed `schema.name-mapping.default`, which a scan checks even when it reads no file
+void ValidateNameMapping(const IcebergTableMetadata &metadata);
 //! The fields of a partition spec from the JSON array a v1 manifest stores as its 'partition-spec'; nullopt when it is
 //! not one. The spec id is 0.
 std::optional<IcebergPartitionSpec> ParsePartitionSpecFields(const std::string &json);

@@ -3955,7 +3955,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.manifests = std::move(plan.manifests);
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
-	// as the original, the name mapping is only parsed to read files: a table without any binds with an invalid one
+	ValidateNameMapping(table.metadata);
 	if (!data.files.empty()) {
 		data.mapped_field_ids = NameMappingFieldIds(table.metadata);
 	}

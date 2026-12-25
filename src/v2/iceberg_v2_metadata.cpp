@@ -866,6 +866,8 @@ std::string DuckDBTypeSQLWithoutCrs(const IcebergColumn &column) {
 	return *TypeSQL(column, false);
 }
 
+namespace {
+
 //! Collects the field ids of a column and its nested fields, failing on a negative or repeated one
 void CollectFieldIds(const IcebergColumn &column, int32_t schema_id, std::set<int32_t> &ids) {
 	if (column.id < 0 || !ids.insert(column.id).second) {
@@ -964,7 +966,14 @@ bool IsValidNameMappingList(yyjson_val *fields) {
 	return true;
 }
 
-void ValidateNameMapping(const std::string &mapping) {
+} // namespace
+
+void ValidateNameMapping(const IcebergTableMetadata &metadata) {
+	auto property = metadata.properties.find("schema.name-mapping.default");
+	if (property == metadata.properties.end()) {
+		return;
+	}
+	auto &mapping = property->second;
 	auto doc = yyjson_read(mapping.data(), mapping.size(), YYJSON_READ_NOFLAG);
 	if (!doc) {
 		throw InvalidConfigurationException("Invalid Iceberg name mapping: not valid JSON");
@@ -1177,10 +1186,6 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		                 });
 	}
 	ValidateIds(metadata);
-	auto name_mapping = metadata.properties.find("schema.name-mapping.default");
-	if (name_mapping != metadata.properties.end()) {
-		ValidateNameMapping(name_mapping->second);
-	}
 	return metadata;
 }
 
