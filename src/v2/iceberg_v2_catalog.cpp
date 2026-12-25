@@ -3211,6 +3211,20 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 			throw BinderException("RETURNING clause not yet supported for insertion into Iceberg table");
 		}
 	}
+	{
+		// as the original, a statement that changes the rows is refused before it reads any
+		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto pending = transaction.pending.find(TableKey(GetRestSchema().encoded, name));
+		if (pending != transaction.pending.end() && pending->second.rolls_back) {
+			throw InvalidInputException("Cannot change table \"" + name +
+			                            "\" after rolling it back in the same transaction");
+		}
+		if (pending != transaction.pending.end() && pending->second.rewrites) {
+			throw InvalidInputException("Cannot change table \"" + name +
+			                            "\" after rewriting its data files in the same transaction");
+		}
+	}
 	if (input.GetStatementType() == StatementType::MERGE_INTO) {
 		// a MERGE chose its actions against the snapshot it read, so even an insert-only one is not re-applied to a
 		// newer snapshot
@@ -4698,7 +4712,7 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 				manifest.min_sequence_number = written.min_sequence_number;
 				manifest.added_snapshot_id = written.snapshot_id;
 				manifest.first_row_id = written.first_row_id;
-				auto entries = ReadManifestWithEntries(context, fresh->table, manifest, IcebergOptions());
+				auto entries = ReadManifestWithEntries(context, fresh->table, manifest, IcebergOptions(), &connection);
 				auto write = TableWrite(now);
 				write.spec = now.GetPartitionSpec(written.partition_spec_id);
 				auto shifted =
@@ -6734,6 +6748,12 @@ std::optional<CatalogObject> FindCatalogObject(Context &context, const std::stri
 CatalogObject RequireCatalogTable(Context &context, const std::string &name, const std::string &function) {
 	if (name.empty()) {
 		throw InvalidInputException("Table name is empty");
+	}
+	auto name_parts = ParseQualifiedName(name);
+	for (auto &part : name_parts) {
+		if (part.empty() && name_parts.size() <= 3) {
+			throw InvalidInputException("Table name " + name + " has an empty component");
+		}
 	}
 	auto result = FindCatalogObject(context, name, true);
 	if (!result) {

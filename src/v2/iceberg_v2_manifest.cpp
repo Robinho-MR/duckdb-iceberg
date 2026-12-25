@@ -48,9 +48,14 @@ struct NamedRows {
 	}
 };
 
-NamedRows ReadAvro(Context &context, const std::string &path) {
-	auto connection = context.ConnectInTransaction();
-	auto result = connection.Execute("SELECT * FROM read_avro(" + SQLString(path) + ")");
+//! Reads with `connection` when given: a commit has no transaction to read in
+NamedRows ReadAvro(Context &context, const std::string &path, Connection *connection = nullptr) {
+	std::optional<Connection> own;
+	if (!connection) {
+		own.emplace(context.ConnectInTransaction());
+		connection = &*own;
+	}
+	auto result = connection->Execute("SELECT * FROM read_avro(" + SQLString(path) + ")");
 	NamedRows rows;
 	auto schema = result.GetSchema();
 	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
@@ -293,8 +298,9 @@ void ForEachMetric(const std::optional<Value> &metric, CALLBACK &&callback) {
 
 std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
                                                const IcebergManifest &manifest, const IcebergOptions &options,
-                                               std::vector<std::pair<std::string, LogicalTypeId>> *fields = nullptr) {
-	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, manifest.manifest_path));
+                                               std::vector<std::pair<std::string, LogicalTypeId>> *fields = nullptr,
+                                               Connection *connection = nullptr) {
+	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, manifest.manifest_path), connection);
 	auto data_file_column = rows.Find("data_file");
 	if (!data_file_column) {
 		throw InvalidConfigurationException("Manifest " + manifest.manifest_path + " has no 'data_file'");
@@ -337,9 +343,14 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 		auto partition = StructGet(data_file, "partition");
 		if (partition && !partition->IsNull() && partition->GetLogicalType().GetTypeId() == LogicalTypeId::STRUCT) {
 			auto type = partition->GetLogicalType();
+			// Avro names are sanitized, e.g. 'lhs.id' is written 'lhs_x2Eid': the fields follow the spec's order
+			auto spec = table.metadata.partition_specs.find(manifest.partition_spec_id);
+			auto by_position = spec != table.metadata.partition_specs.end() &&
+			                   spec->second.fields.size() == type.GetStructChildCount();
 			for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
 				auto value = partition->GetChild(i);
-				file.partition.emplace_back(type.GetStructChildName(i), PartitionValueText(value));
+				auto name = by_position ? spec->second.fields[i].name : type.GetStructChildName(i);
+				file.partition.emplace_back(std::move(name), PartitionValueText(value));
 			}
 		}
 		file.record_count = OptInt(StructGet(data_file, "record_count")).value_or(0);
@@ -388,9 +399,10 @@ std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const Ic
 }
 
 IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
-                                                   IcebergManifest manifest, const IcebergOptions &options) {
+                                                   IcebergManifest manifest, const IcebergOptions &options,
+                                                   Connection *connection) {
 	IcebergManifestWithEntries result;
-	result.entries = ReadManifest(context, table, manifest, options, &result.data_file_fields);
+	result.entries = ReadManifest(context, table, manifest, options, &result.data_file_fields, connection);
 	result.manifest = std::move(manifest);
 	return result;
 }

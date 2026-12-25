@@ -379,9 +379,10 @@ std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const Ic
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,
                                                               const IcebergOptions &options);
-//! Reads the entries of a manifest of the manifest list of a snapshot
+//! Reads the entries of a manifest of the manifest list of a snapshot, with `connection` when given
 IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
-                                                   IcebergManifest manifest, const IcebergOptions &options);
+                                                   IcebergManifest manifest, const IcebergOptions &options,
+                                                   Connection *connection = nullptr);
 std::string ManifestContentToString(ManifestContent content);
 std::string EntryStatusToString(EntryStatus status);
 std::string FileContentToString(FileContent content);

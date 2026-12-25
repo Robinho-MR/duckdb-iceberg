@@ -245,7 +245,17 @@ void CollectMetricsFields(const IcebergColumn &column, const std::string &stats_
 	auto stats_key = stats_prefix + SQLIdentifier(column.name);
 	auto full_name = name_prefix + column.name;
 	auto mode = default_mode;
-	auto entry = properties.find("write.metadata.metrics.column." + full_name);
+	// the column is matched case-insensitively, an exact match first
+	auto key = "write.metadata.metrics.column." + full_name;
+	auto entry = properties.find(key);
+	if (entry == properties.end()) {
+		for (auto it = properties.begin(); it != properties.end(); ++it) {
+			if (Lower(it->first) == Lower(key)) {
+				entry = it;
+				break;
+			}
+		}
+	}
 	if (entry != properties.end()) {
 		mode = ParseMetricsMode(entry->second);
 	}
@@ -656,7 +666,9 @@ std::optional<std::string> EncodeBound(const MetricsField &field, const std::str
 			}
 			return LittleEndian<int64_t>(parsed->first * per_day + of_day);
 		} else if (type == "string") {
-			return TruncateString(text, truncate, upper);
+			// as the original, truncate(n) keeps at most n bytes, on a code point boundary
+			return truncate < 0 ? std::optional<std::string>(text)
+			                    : TruncateStringBytes(text, static_cast<idx_t>(truncate), upper);
 		} else if (type == "uuid") {
 			std::string hex;
 			for (auto c : text) {

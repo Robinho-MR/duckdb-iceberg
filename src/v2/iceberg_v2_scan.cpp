@@ -3368,7 +3368,9 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 	if (shared) {
 		data.schema = *shared->schema;
 		data.specs = shared->metadata.partition_specs;
-		data.mapped_field_ids = NameMappingFieldIds(shared->metadata);
+		if (!data.files.empty()) {
+			data.mapped_field_ids = NameMappingFieldIds(shared->metadata);
+		}
 		data.name_mapping = shared->metadata.properties.count("schema.name-mapping.default") > 0;
 	} else {
 		// no task: the columns of the schema column, which no file is read with
@@ -3824,7 +3826,10 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.manifests = std::move(plan.manifests);
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
-	data.mapped_field_ids = NameMappingFieldIds(table.metadata);
+	// as the original, the name mapping is only parsed to read files: a table without any binds with an invalid one
+	if (!data.files.empty()) {
+		data.mapped_field_ids = NameMappingFieldIds(table.metadata);
+	}
 	data.name_mapping = table.metadata.properties.count("schema.name-mapping.default") > 0;
 	data.capture_token = capture_token;
 	if (!plan.delete_manifests.empty()) {
