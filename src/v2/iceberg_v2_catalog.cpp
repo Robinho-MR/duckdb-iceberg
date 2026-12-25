@@ -639,6 +639,8 @@ struct PendingTable {
 	bool replaces = false;
 	//! The snapshot of `main` the replaced table had
 	std::optional<int64_t> replaced_snapshot_id;
+	//! Rolled back by iceberg_rollback_to_snapshot: a snapshot added later would undo the rollback
+	bool rolls_back = false;
 };
 
 //! A transaction stages its changes and commits them to the catalog at once, as one request
@@ -998,6 +1000,8 @@ public:
 	bool remove_files_on_delete = true;
 	//! Whether /config says the catalog is Nessie, which ignores the removal of `main`
 	bool nessie = false;
+	//! Whether the catalog is AWS Glue, whose namespace deletes also delete the tables in them
+	bool glue = false;
 
 private:
 	std::mutex lock;
@@ -1238,6 +1242,7 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		std::string service;
 		std::string region;
 		if (endpoint_type == "glue") {
+			glue = true;
 			CheckGlueWarehouse(options.warehouse);
 			auto secret = GetStorageSecret(context, secret_name.value_or(""));
 			auto secret_region = secret.GetValue("region");
@@ -1879,6 +1884,10 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 			if (column.doc) {
 				info.SetColumnComment(i, *column.doc);
 			}
+		}
+		auto comment = loaded->table.metadata.properties.find("comment");
+		if (comment != loaded->table.metadata.properties.end()) {
+			info.SetComment(comment->second);
 		}
 		info.SetScanFunction(GetRestDatabase().scan_function);
 		// DELETE and UPDATE find their rows by the file and position the reader read them at
@@ -3582,6 +3591,14 @@ void IcebergRestDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto &rest_schema = schema.Cast<IcebergRestSchema>();
 	auto name = std::string(rest_schema.GetName());
+	// Glue deletes the tables of a namespace with it, so it takes CASCADE, and only Glue does
+	if (input.IsCascade() && !glue) {
+		throw NotImplementedException("DROP SCHEMA <schema_name> CASCADE is not supported for Iceberg schemas currently");
+	}
+	if (!input.IsCascade() && glue) {
+		throw NotImplementedException("DROP SCHEMA without CASCADE is not supported for AWS Glue: deleting a namespace "
+		                              "also deletes its tables. Use DROP SCHEMA <schema_name> CASCADE");
+	}
 	SetSchemaState(name, SchemaState::ASSUMED);
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	if (!transaction.created_schemas.erase(name)) {
@@ -3632,6 +3649,10 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	auto &visible = tables[key];
 	auto current = visible ? visible : loaded;
 	auto &table = pending[key];
+	if (append && table.rolls_back) {
+		throw InvalidInputException("Cannot change table \"" + name +
+		                            "\" after rolling it back in the same transaction");
+	}
 	change = Change::UPDATE;
 	if (table.name.empty()) {
 		table.levels = schema.levels;
@@ -4437,6 +4458,9 @@ void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &inpu
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		transaction.replacing[key] = loaded ? loaded : rest_table.loaded;
 		return;
+	}
+	if (input.IsCascade()) {
+		throw NotImplementedException("DROP TABLE <table_name> CASCADE is not supported for Iceberg tables currently");
 	}
 	// the transaction drops the table when it commits
 	std::lock_guard<std::mutex> guard(transaction.lock);
@@ -5630,6 +5654,16 @@ void RollbackToSnapshotInit(TableFunction::InitGlobalInput &input) {
 		throw InvalidInputException("Cannot roll back to snapshot, not an ancestor of the current state: " +
 		                            std::to_string(rollback.snapshot_id));
 	}
+	{
+		// the commit points main at the last snapshot the transaction adds, which would undo the rollback
+		std::lock_guard<std::mutex> guard(object->transaction->lock);
+		auto pending = object->transaction->pending.find(key);
+		if (pending != object->transaction->pending.end() &&
+		    (!pending->second.appends.empty() || pending->second.rolls_back)) {
+			throw InvalidInputException("Cannot roll back table \"" + object->name +
+			                            "\": it was already changed in this transaction");
+		}
+	}
 	RollbackToSnapshotState state;
 	state.previous_snapshot_id = *metadata.current_snapshot_id;
 	state.snapshot_id = rollback.snapshot_id;
@@ -5640,6 +5674,10 @@ void RollbackToSnapshotInit(TableFunction::InitGlobalInput &input) {
 	                                  {"{\"action\": \"set-snapshot-ref\", \"ref-name\": \"main\", \"type\": "
 	                                   "\"branch\", \"snapshot-id\": " +
 	                                   std::to_string(state.snapshot_id) + "}"});
+	{
+		std::lock_guard<std::mutex> guard(object->transaction->lock);
+		object->transaction->pending[key].rolls_back = true;
+	}
 	input.SetGlobalState<RollbackToSnapshotState>(state);
 }
 
