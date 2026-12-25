@@ -440,6 +440,27 @@ IcebergSchema ParseSchema(yyjson_val *schema) {
 	return result;
 }
 
+//! Refuses a bucket or truncate transform without a positive 32-bit parameter, as the original's transform parser
+const std::string &ValidateTransform(const std::string &transform) {
+	for (std::string name : {"bucket", "truncate"}) {
+		if (!StartsWith(transform, name)) {
+			continue;
+		}
+		auto prefix = name + "[";
+		if (!StartsWith(transform, prefix) || transform.size() <= prefix.size() + 1 || transform.back() != ']') {
+			throw InvalidConfigurationException("Invalid Iceberg transform: " + transform);
+		}
+		auto digits = transform.substr(prefix.size(), transform.size() - prefix.size() - 1);
+		bool valid = digits.size() <= 10 && digits.find_first_not_of("0123456789") == std::string::npos &&
+		             std::stoll(digits) > 0 && std::stoll(digits) <= std::numeric_limits<int32_t>::max();
+		if (!valid) {
+			throw InvalidConfigurationException("Invalid Iceberg transform: " + transform +
+			                                    " (expected a positive 32-bit integer)");
+		}
+	}
+	return transform;
+}
+
 IcebergPartitionSpec ParsePartitionSpec(yyjson_val *fields, int32_t spec_id) {
 	IcebergPartitionSpec spec;
 	spec.spec_id = spec_id;
@@ -464,7 +485,7 @@ IcebergPartitionSpec ParsePartitionSpec(yyjson_val *fields, int32_t spec_id) {
 		partition_field.field_id =
 		    static_cast<int32_t>(GetOptInt(field, "field-id").value_or(1000 + static_cast<int64_t>(idx)));
 		partition_field.name = GetRequiredString(field, "name", "PartitionField");
-		partition_field.transform = GetRequiredString(field, "transform", "PartitionField");
+		partition_field.transform = ValidateTransform(GetRequiredString(field, "transform", "PartitionField"));
 		spec.fields.push_back(std::move(partition_field));
 	}
 	return spec;
@@ -922,7 +943,7 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 						return value && yyjson_is_str(value) ? std::string(yyjson_get_str(value))
 						                                     : std::string(fallback);
 					};
-					sort_order.transforms.push_back(text("transform", "identity"));
+					sort_order.transforms.push_back(ValidateTransform(text("transform", "identity")));
 					sort_order.directions.push_back(text("direction", "asc"));
 					sort_order.null_orders.push_back(text("null-order", "nulls-first"));
 				}

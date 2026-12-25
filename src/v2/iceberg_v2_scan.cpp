@@ -3427,7 +3427,10 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		}
 		FoldDeletes(factory, options, metadata.location, metadata, schema, data_file, positional, equality, row_filter,
 		            constants, file, exact_count);
-		cardinality += static_cast<idx_t>(data_file.record_count);
+		// the counts of a task are its caller's: summed up to the largest BIGINT, and never an upper bound
+		auto max_count = static_cast<idx_t>(std::numeric_limits<int64_t>::max());
+		auto file_count = static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
+		cardinality = file_count > max_count - cardinality ? max_count : cardinality + file_count;
 		data.files.push_back(std::move(file));
 	}
 	if (shared) {
@@ -3450,7 +3453,7 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 			data.schema.columns.push_back(std::move(column));
 		}
 	}
-	input.SetCardinality(cardinality, exact_count);
+	input.SetCardinality(cardinality, false);
 	input.SetReaderOption("schema", MakeReaderSchema(factory, data.schema));
 	input.SetReaderOption("allow_empty", Value::Create(factory, true));
 	input.SetBindData<ScanData>(std::move(data));

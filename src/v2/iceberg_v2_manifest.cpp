@@ -387,6 +387,24 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 				(*bound.second)[field_id] = std::string(value.Get<blob_t>());
 			});
 		}
+		// as the original, a manifest entry is checked before anything plans with its counts
+		if (file.file_path.empty()) {
+			throw InvalidConfigurationException("Manifest entry in " + manifest.manifest_path +
+			                                    " has an empty file_path");
+		}
+		if (file.record_count < 0 || file.file_size_in_bytes < 0) {
+			throw InvalidConfigurationException("Manifest entry for " + file.file_path +
+			                                    " has a negative record_count or file_size_in_bytes");
+		}
+		for (auto metric : {&file.column_sizes, &file.value_counts, &file.null_value_counts, &file.nan_value_counts}) {
+			for (auto &count : *metric) {
+				if (count.second < 0) {
+					throw InvalidConfigurationException("Manifest entry for " + file.file_path +
+					                                    " has a negative count for field " +
+					                                    std::to_string(count.first));
+				}
+			}
+		}
 		result.push_back(std::move(entry));
 	}
 	return result;
