@@ -1076,6 +1076,8 @@ public:
 	IcebergRestSchema &GetSchemaEntry(const std::vector<std::string> &levels);
 	//! The schema for these levels as a nested path reaches it: each level nested in the schema of the one before
 	IcebergRestSchema &GetNestedSchemaEntry(const std::vector<std::string> &levels);
+	//! Retires the entries of a dropped schema and the schemas in it: a schema created again gets a new entry
+	void RetireSchemaEntries(const std::vector<std::string> &levels);
 	//! What the catalog knows of a schema, which the original hands out without asking the catalog
 	enum class SchemaState { ASSUMED, EXISTS, MISSING };
 	SchemaState GetSchemaState(const std::string &name);
@@ -1123,6 +1125,8 @@ private:
 	std::map<std::string, std::unique_ptr<IcebergRestSchema>> schemas;
 	//! The schemas of more than one level that nested paths and listings reach, by key
 	std::map<std::string, std::unique_ptr<IcebergRestSchema>> nested_schemas;
+	//! The entries of dropped schemas, kept for the transactions that still hold them
+	std::vector<std::unique_ptr<IcebergRestSchema>> retired_schemas;
 	//! What the catalog said of the schemas it was asked about, for every transaction
 	std::map<std::string, SchemaState> schema_states;
 	//! The nested schemas statements named through this catalog, by key: without SUPPORT_NESTED_NAMESPACES the
@@ -2018,6 +2022,22 @@ IcebergRestSchema &IcebergRestDatabase::GetNestedSchemaEntry(const std::vector<s
 	return *entry;
 }
 
+void IcebergRestDatabase::RetireSchemaEntries(const std::vector<std::string> &levels) {
+	std::lock_guard<std::mutex> guard(lock);
+	for (auto *entries : {&schemas, &nested_schemas}) {
+		for (auto it = entries->begin(); it != entries->end();) {
+			auto &entry_levels = it->second->levels;
+			if (entry_levels.size() >= levels.size() &&
+			    std::equal(levels.begin(), levels.end(), entry_levels.begin())) {
+				retired_schemas.push_back(std::move(it->second));
+				it = entries->erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+}
+
 //! The schema in SQL: one identifier, or the nested path of its levels
 std::string SchemaSQL(const IcebergRestSchema &schema) {
 	std::string result;
@@ -2106,14 +2126,17 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 			return entry();
 		}
 		// a catalog that creates a nested namespace without its parent leaves the parent implicit: a DDL statement on
-		// the child still resolves the parent
+		// the parent of a child the catalog has resolves the parent
 		bool implicit_parent = false;
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			for (auto &named : named_nested_schemas) {
 				auto &child = named.second;
-				implicit_parent = implicit_parent || (child.size() > levels.size() &&
-				                                      std::equal(levels.begin(), levels.end(), child.begin()));
+				auto state = schema_states.find(named.first);
+				implicit_parent =
+				    implicit_parent ||
+				    (child.size() > levels.size() && std::equal(levels.begin(), levels.end(), child.begin()) &&
+				     state != schema_states.end() && state->second == SchemaState::EXISTS);
 			}
 		}
 		// the entry takes the lock itself
@@ -2129,6 +2152,11 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 		throw CatalogError("default namespace '" + name +
 		                   "' does not exist in this Iceberg catalog - create it, or attach with DEFAULT_SCHEMA "
 		                   "'<namespace>'");
+	}
+	// DuckDB looks up a schema named as the database to tell whether "database.x" is ambiguous: only ask the catalog
+	if (!parent && levels.size() == 1 && Lower(name) == Lower(database_name) &&
+	    GetSchemaState(name) == SchemaState::ASSUMED && !VerifySchema(input.GetContext(), name, levels)) {
+		return nullptr;
 	}
 	if (GetSchemaState(name) == SchemaState::MISSING) {
 		return nullptr;
@@ -5033,6 +5061,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 		        HttpMethod::HTTP_DELETE);
 		SetSchemaState(schema->first, SchemaState::ASSUMED);
 		SetNamedNestedSchema(schema->first, schema->second, false);
+		RetireSchemaEntries(schema->second);
 	}
 }
 
