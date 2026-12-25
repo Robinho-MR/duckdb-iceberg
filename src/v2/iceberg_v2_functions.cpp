@@ -285,7 +285,7 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 				partition = file.partition.empty() ? "NULL" : SQLString("{" + partition + "}");
 				for (idx_t f = 0; f < fields.size(); f++) {
 					auto &field = *fields[f];
-					auto bound = [&](const std::map<int32_t, std::string> &bounds) {
+					auto bound = [&](const std::map<int32_t, std::string> &bounds, bool upper) {
 						auto found = bounds.find(field.id);
 						if (found == bounds.end()) {
 							return std::string("NULL");
@@ -294,13 +294,17 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 							// a parquet-variant object of the leaf bounds keyed by JSON path, shown as its VARIANT
 							return "TRY(variant_bytes_to_variant(" + BytesLiteral(found->second) + ")::VARCHAR)";
 						}
-						auto text = DecodeBound(factory, field, found->second);
+						// a string bound a writer cut inside a character is repaired as the scan reads it: an upper
+						// bound rounds its last code point up
+						auto text = field.type == "string"
+						                ? DecodeIcebergPruningBound(factory, field, found->second, upper)
+						                : DecodeBound(factory, field, found->second);
 						return text ? SQLString(*text) : std::string("NULL");
 					};
 					rows.push_back({SQLString(EntryStatusToString(entry.status)),
 					                SQLString(FileContentToString(file.content)), SQLString(file.file_path), partition,
-					                SQLString(field.name), SQLString(field_types[f]), bound(file.lower_bounds),
-					                bound(file.upper_bounds), OptionalLiteral(file.column_sizes, field.id),
+					                SQLString(field.name), SQLString(field_types[f]), bound(file.lower_bounds, false),
+					                bound(file.upper_bounds, true), OptionalLiteral(file.column_sizes, field.id),
 					                OptionalLiteral(file.value_counts, field.id),
 					                OptionalLiteral(file.null_value_counts, field.id),
 					                OptionalLiteral(file.nan_value_counts, field.id),
