@@ -660,6 +660,8 @@ struct StagedSnapshot {
 	std::string manifest_list;
 	//! The data manifests carried over that the snapshot gives row ids, after an upgrade to v3
 	std::set<std::string> row_id_manifests;
+	//! See IcebergFileChanges::partial_rewrite
+	bool partial_rewrite = false;
 };
 
 //! The changes a transaction commits to a table: the requirements of the state it started from, and the updates
@@ -855,6 +857,8 @@ struct IcebergFileChanges {
 	std::optional<int64_t> data_sequence_number;
 	//! The operation of the snapshot, when it isn't the one its files imply
 	std::string operation;
+	//! A copy-on-write rewrite that wrote the kept rows of files it removes, for the state it read
+	bool partial_rewrite = false;
 };
 
 //! The names of the row identity of a table among the columns of a DELETE or
@@ -3662,6 +3666,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	StagedSnapshot staged;
 	staged.snapshot_id = GenerateSnapshotId();
 	staged.operation = changes.operation;
+	staged.partial_rewrite = changes.partial_rewrite;
 	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
 	for (auto &file : files) {
 		staged.added_rows += file.record_count;
@@ -3972,10 +3977,11 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		auto from = "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" +
 		            touched_paths + ") AND NOT EXISTS (SELECT 1 FROM (" + changed_sql + ") r WHERE r." +
 		            FILENAME_COLUMN + " = t.filename AND r." + POSITION_COLUMN + " = t.file_row_number))";
-		// the new values of updated rows go into the same files as the rows kept, as a rewrite of the files
+		// the new values of the rows an UPDATE changes go into the same files as the rows kept, as a rewrite of the
+		// files; a MERGE writes them to files of their own, as the original
 		std::string updated;
 		for (idx_t i = 0; i < parts.size(); i++) {
-			if (!parts[i].update) {
+			if (!parts[i].update || statement != "UPDATE") {
 				continue;
 			}
 			std::string columns;
@@ -4180,7 +4186,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		}
 	}
 	for (auto &part : parts) {
-		if (!part.update || copy_on_write) {
+		if (!part.update || (copy_on_write && part.statement == "UPDATE")) {
 			continue;
 		}
 		// the new rows keep their row ids (v3 row lineage); their sequence number becomes that of the snapshot
@@ -4195,6 +4201,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 	}
 	if (copy_on_write) {
 		changes.operation = changes.data_files.empty() ? "delete" : "overwrite";
+		changes.partial_rewrite = !changes.data_files.empty();
 	}
 	StageChanges(context, transaction, changes);
 }
@@ -4585,7 +4592,8 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 	}
 	auto deletes = false;
 	for (auto &append : table.appends) {
-		deletes = deletes || append.delete_files > 0;
+		// a copy-on-write DELETE that removes whole files deletes rows too
+		deletes = deletes || append.delete_files > 0 || (append.removed_data_files > 0 && append.operation == "delete");
 	}
 	if (deletes) {
 		VerifyDeletesReapply(table.name, base, now);
@@ -4744,6 +4752,10 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 					AddUpdateRequirements(entry.second);
 					retryable = retryable && !table.assert_create && table.append_only && !table.appends.empty() &&
 					            !transaction.merged_tables.count(entry.first);
+					// a copy-on-write rewrite of part of a file wrote its kept rows for the state it read
+					for (auto &append : table.appends) {
+						retryable = retryable && !append.partial_rewrite;
+					}
 					auto config = TableRetryConfig(transaction.GetState(entry.first, table.base)->table.metadata);
 					retry = changes.empty() ? config : retry.MostLenient(config);
 				}
@@ -6571,6 +6583,10 @@ std::optional<CatalogObject> FindCatalogObject(Context &context, const std::stri
 CatalogObject RequireCatalogTable(Context &context, const std::string &name, const std::string &function) {
 	auto result = FindCatalogObject(context, name, true);
 	if (!result) {
+		// as the original, a URL is not looked up as a file: the table lookup fails
+		if (name.find("://") != std::string::npos) {
+			throw CatalogError("Table with name " + name + " does not exist!");
+		}
 		auto parts = ParseQualifiedName(name);
 		if (parts.size() == 1 && context.GetFileSystem().Exists(name)) {
 			throw InvalidInputException("Cannot call " + function + "() on a file/directory");

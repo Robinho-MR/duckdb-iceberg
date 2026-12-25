@@ -1936,7 +1936,8 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 		           (was_deleted ? "true" : "false") + ", " + std::to_string(was_deleted || is_removed ? 2 : 0) + ", " +
 		           std::to_string(entry_snapshot) + ", " + std::to_string(entry.sequence_number) + ", " +
 		           std::to_string(entry.file_sequence_number) + ", " +
-		           (row_id ? std::to_string(*row_id) : std::string("NULL")) + ")";
+		           (row_id ? std::to_string(*row_id) : std::string("NULL")) + ", " +
+		           (file.content_offset ? std::to_string(*file.content_offset) : std::string("NULL")) + "::BIGINT)";
 	}
 	auto min_sequence = min_sequence_number.value_or(manifest.manifest.min_sequence_number);
 	result.min_sequence_number =
@@ -2009,8 +2010,11 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 	return "SELECT m.status::INTEGER AS status, m.snapshot_id::BIGINT AS snapshot_id, m.sequence_number::BIGINT "
 	       "AS sequence_number, m.file_sequence_number::BIGINT AS file_sequence_number, {" +
 	       data_file + "} AS data_file FROM read_avro(" + SQLString(path) + ") a JOIN (VALUES " + entries +
-	       ") m(file_path, was_deleted, status, snapshot_id, sequence_number, file_sequence_number, first_row_id) ON "
-	       "a.data_file.file_path = m.file_path AND (a.status = 2) = m.was_deleted";
+	       ") m(file_path, was_deleted, status, snapshot_id, sequence_number, file_sequence_number, first_row_id, "
+	       "content_offset) ON a.data_file.file_path = m.file_path AND (a.status = 2) = m.was_deleted" +
+	       // the deletion vectors of a Puffin file share its path
+	       (field_type("content_offset") ? " AND a.data_file.content_offset IS NOT DISTINCT FROM m.content_offset"
+	                                     : "");
 }
 
 IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
