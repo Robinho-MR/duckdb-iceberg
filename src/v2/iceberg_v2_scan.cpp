@@ -332,8 +332,75 @@ void SetFilterQueryDefaults(std::vector<IcebergColumn> &columns, const std::map<
 	}
 }
 
-//! The schema a filter query reads a data file and its equality deletes with: the scan's, with the top-level
-//! columns of earlier schemas that equality ids name but the scan's schema dropped
+//! The fields from a top-level column down to a field, through structs, lists and maps. `nested_in_collection` tells
+//! whether a list or a map holds the field.
+bool FieldChain(const std::vector<IcebergColumn> &columns, int32_t field_id, std::vector<const IcebergColumn *> &chain,
+                bool &nested_in_collection) {
+	for (auto &column : columns) {
+		chain.push_back(&column);
+		if (column.id == field_id) {
+			return true;
+		}
+		auto collection = column.type == "list" || column.type == "map";
+		if (FieldChain(column.children, field_id, chain, nested_in_collection)) {
+			nested_in_collection = nested_in_collection || collection;
+			return true;
+		}
+		chain.pop_back();
+	}
+	return false;
+}
+
+//! The struct fields from a top-level column down to an equality field, in the first schema of the scan's or the
+//! table's that has it. Empty when no schema has it.
+std::vector<const IcebergColumn *> EqualityFieldChain(const IcebergTableMetadata &metadata,
+                                                      const IcebergSchema &schema, const IcebergDataFile &delete_file,
+                                                      int32_t field_id) {
+	std::vector<const IcebergColumn *> chain;
+	bool nested_in_collection = false;
+	auto found = FieldChain(schema.columns, field_id, chain, nested_in_collection);
+	for (auto it = metadata.schemas.begin(); !found && it != metadata.schemas.end(); ++it) {
+		chain.clear();
+		found = FieldChain(it->second.columns, field_id, chain, nested_in_collection);
+	}
+	if (!found) {
+		chain.clear();
+	} else if (nested_in_collection) {
+		throw InvalidConfigurationException("Equality-delete file '" + delete_file.file_path +
+		                                    "' references field id " + std::to_string(field_id) +
+		                                    ", which is inside a list or a map");
+	}
+	return chain;
+}
+
+//! Adds the fields of a chain that `columns` lacks, by field id; the names of the fields it adds are their ids, as
+//! the names of dropped fields can repeat
+void AddFieldChain(std::vector<IcebergColumn> &columns, const std::vector<const IcebergColumn *> &chain) {
+	auto current = &columns;
+	for (idx_t depth = 0; depth < chain.size(); depth++) {
+		auto &field = *chain[depth];
+		IcebergColumn *existing = nullptr;
+		for (auto &column : *current) {
+			if (column.id == field.id) {
+				existing = &column;
+			}
+		}
+		if (!existing) {
+			IcebergColumn column = field;
+			column.name = "r" + std::to_string(field.id);
+			column.required = false;
+			if (depth + 1 < chain.size()) {
+				column.children.clear();
+			}
+			current->push_back(std::move(column));
+			existing = &current->back();
+		}
+		current = &existing->children;
+	}
+}
+
+//! The schema a filter query reads a data file and its equality deletes with: the scan's, with the fields of earlier
+//! schemas that equality ids name but the scan's schema dropped
 IcebergSchema FilterQuerySchema(const IcebergTableMetadata &metadata, const IcebergSchema &schema,
                                 const std::vector<const IcebergDataFile *> &equality) {
 	IcebergSchema result = schema;
@@ -342,24 +409,21 @@ IcebergSchema FilterQuerySchema(const IcebergTableMetadata &metadata, const Iceb
 			if (result.FindColumn(field_id)) {
 				continue;
 			}
-			for (auto &candidate : metadata.schemas) {
-				for (auto &column : candidate.second.columns) {
-					std::string unused;
-					bool name_taken = false;
-					for (auto &existing : result.columns) {
-						name_taken = name_taken || Lower(existing.name) == Lower(column.name);
-					}
-					if (!name_taken && FieldPath({column}, field_id, unused)) {
-						result.columns.push_back(column);
-					}
-				}
-				if (result.FindColumn(field_id)) {
-					break;
-				}
+			auto chain = EqualityFieldChain(metadata, schema, *delete_file, field_id);
+			if (!chain.empty()) {
+				AddFieldChain(result.columns, chain);
 			}
 		}
 	}
 	return result;
+}
+
+//! Drops the defaults of fields, which read as NULL when a file lacks them
+void ClearDefaults(std::vector<IcebergColumn> &columns) {
+	for (auto &column : columns) {
+		column.initial_default.reset();
+		ClearDefaults(column.children);
+	}
 }
 
 //! The filter query of a data file: the rows its deletes leave and, for a stored scan task, its row filter keeps.
@@ -383,23 +447,30 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 		std::string conditions;
 		for (idx_t i = 0; i < equality.size(); i++) {
 			auto &delete_file = *equality[i];
-			// a delete file stores each equality field as a top-level column with the field's id
+			// a delete file stores a nested equality field inside its structs, as Iceberg writers do, or as a
+			// top-level column, as DuckDB's writer does: both are read, and the one the file lacks reads as NULL
 			IcebergSchema delete_schema;
 			std::string matches;
 			for (auto field_id : delete_file.equality_ids) {
 				std::string path;
-				auto field = filter_schema.FindColumn(field_id);
-				if (!field || !FieldPath(filter_schema.columns, field_id, path)) {
+				auto chain = EqualityFieldChain(metadata, filter_schema, delete_file, field_id);
+				if (chain.empty() || !FieldPath(filter_schema.columns, field_id, path)) {
 					throw InvalidConfigurationException("Equality delete field id " + std::to_string(field_id) +
 					                                    " is not a field of the table schema");
 				}
-				auto delete_column = *field;
-				delete_column.name = "r" + std::to_string(field_id);
-				delete_column.initial_default.reset();
-				delete_schema.columns.push_back(std::move(delete_column));
-				matches += (matches.empty() ? "" : " AND ") + std::string("e.") +
-				           SQLIdentifier(delete_schema.columns.back().name) + " IS NOT DISTINCT FROM d." + path;
+				AddFieldChain(delete_schema.columns, chain);
+				std::string stored;
+				for (auto field : chain) {
+					stored += "." + SQLIdentifier("r" + std::to_string(field->id));
+				}
+				stored = "e" + stored;
+				if (chain.size() > 1) {
+					AddFieldChain(delete_schema.columns, {chain.back()});
+					stored = "coalesce(" + stored + ", e." + SQLIdentifier("r" + std::to_string(field_id)) + ")";
+				}
+				matches += (matches.empty() ? "" : " AND ") + stored + " IS NOT DISTINCT FROM d." + path;
 			}
+			ClearDefaults(delete_schema.columns);
 			if (matches.empty()) {
 				throw InvalidConfigurationException("Equality delete file " + delete_file.file_path +
 				                                    " has no equality ids");
