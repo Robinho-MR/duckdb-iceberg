@@ -6139,7 +6139,12 @@ std::vector<std::string> QualifyName(Context &context, std::vector<std::string> 
 //! The table `database.schema.table` of an attached Iceberg catalog, or of a schema `database.schema`; nullopt when
 //! the name has too few components or names no attached Iceberg catalog
 std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table) {
-	auto parts = QualifyName(context, ParseQualifiedName(name), table);
+	auto parsed = ParseQualifiedName(name);
+	// a shorter name that is an existing file or directory stays a table location
+	if (table && parsed.size() < 3 && context.GetFileSystem().Exists(name)) {
+		return std::nullopt;
+	}
+	auto parts = QualifyName(context, std::move(parsed), table);
 	if (parts.size() < (table ? 3 : 2)) {
 		return std::nullopt;
 	}
@@ -6192,6 +6197,26 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 	return std::move(*result);
 }
 
+//! The `database.schema.table` name of a table, which names the same table whatever the search path is later
+std::string CanonicalTableName(const CatalogObject &object) {
+	return SQLIdentifier(object.database->database_name) + "." +
+	       SQLIdentifier(std::string(object.schema->GetName())) + "." + SQLIdentifier(object.name);
+}
+
+//! A table name for a function: 'table', 'schema.table' or 'catalog.schema.table', resolved through the search path
+//! as a query resolves it
+void CheckTableName(const std::string &name) {
+	auto parts = ParseQualifiedName(name);
+	if (parts.size() > 3) {
+		throw InvalidInputException("Too many identifiers in table name " + name);
+	}
+	for (auto &part : parts) {
+		if (part.empty()) {
+			throw InvalidInputException("Table name " + name + " has an empty component");
+		}
+	}
+}
+
 std::string ArgumentText(FunctionBindInput &input, idx_t index) {
 	auto value = input.GetConstantArgument(index);
 	if (value.IsNull()) {
@@ -6217,9 +6242,7 @@ std::string MapLiteral(yyjson_val *object) {
 void LoadTableResponseBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto name = ArgumentText(input, 0);
-	if (ParseQualifiedName(name).size() != 3) {
-		throw InvalidInputException("Expected fully qualified table name (catalog.schema.table), got: " + name);
-	}
+	CheckTableName(name);
 	auto table = RequireCatalogTable(context, name, "iceberg_load_table_response");
 	auto &database = *table.database;
 	auto url = database.Url("namespaces/" + table.schema->encoded + "/tables/" + UrlEncode(table.name));
@@ -6451,18 +6474,10 @@ void RollbackToSnapshotBind(TableFunction::BindInput &input) {
 	if (parts.size() == 1 && context.GetFileSystem().Exists(rollback.name)) {
 		throw InvalidInputException("Cannot call iceberg_rollback_to_snapshot() on a file/directory");
 	}
-	if (parts.size() != 3) {
-		throw InvalidInputException("iceberg_rollback_to_snapshot: table identifier must be "
-		                            "'catalog.schema.table', got '" +
-		                            rollback.name + "'");
-	}
-	for (auto &part : parts) {
-		if (part.empty()) {
-			throw InvalidInputException("iceberg_rollback_to_snapshot: table identifier '" + rollback.name +
-			                            "' has an empty component");
-		}
-	}
+	CheckTableName(rollback.name);
 	auto object = RequireCatalogTable(context, rollback.name, "iceberg_rollback_to_snapshot");
+	// the function runs later, when the search path may name another table
+	rollback.name = CanonicalTableName(object);
 	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
 	input.AddResultColumn("previous_snapshot_id", factory.ParseType("BIGINT"));
 	input.AddResultColumn("current_snapshot_id", factory.ParseType("BIGINT"));
@@ -6851,17 +6866,7 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	auto &factory = context.GetFactory();
 	RewriteDataFiles rewrite;
 	rewrite.name = ArgumentText(input, 0);
-	auto parts = ParseQualifiedName(rewrite.name);
-	if (parts.size() != 3) {
-		throw InvalidInputException(
-		    "iceberg_rewrite_data_files: table identifier must be 'catalog.schema.table', got '" + rewrite.name + "'");
-	}
-	for (auto &part : parts) {
-		if (part.empty()) {
-			throw InvalidInputException("iceberg_rewrite_data_files: table identifier '" + rewrite.name +
-			                            "' has an empty component");
-		}
-	}
+	CheckTableName(rewrite.name);
 	for (idx_t i = 0; i < input.GetArgCount(); i++) {
 		auto option = Lower(input.GetArgName(i));
 		if (option.empty()) {
@@ -6942,14 +6947,18 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 			                            std::to_string(max_size) + ")");
 		}
 	}
-	auto catalog = ParseQualifiedName(rewrite.name)[0];
-	auto databases =
-	    QueryInTransaction(context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
-	                                    SQLString(catalog) + ")");
-	if (databases.empty() || GetInt(databases[0][0], 0) == 0) {
-		throw CatalogError("Catalog \"" + catalog + "\" does not exist!");
+	auto parts = ParseQualifiedName(rewrite.name);
+	if (parts.size() == 3) {
+		auto databases = QueryInTransaction(
+		    context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
+		                 SQLString(parts[0]) + ")");
+		if (databases.empty() || GetInt(databases[0][0], 0) == 0) {
+			throw CatalogError("Catalog \"" + parts[0] + "\" does not exist!");
+		}
 	}
 	auto object = RequireCatalogTable(context, rewrite.name, "iceberg_rewrite_data_files");
+	// the rewrite runs later, when the search path may name another table
+	rewrite.name = CanonicalTableName(object);
 	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
 	// Spark's result columns
 	for (auto column : {"rewritten_data_files_count", "added_data_files_count", "rewritten_bytes_count",
