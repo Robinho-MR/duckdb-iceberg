@@ -29,6 +29,9 @@ using namespace duckdb_yyjson; // NOLINT
 
 namespace {
 
+Exception CatalogError(const std::string &message);
+std::string NamespaceJSON(const std::vector<std::string> &levels);
+
 //===--------------------------------------------------------------------===//
 // JSON and HTTP
 //===--------------------------------------------------------------------===//
@@ -1040,6 +1043,16 @@ public:
 	bool nessie = false;
 	//! Whether the catalog is AWS Glue, whose namespace deletes also delete the tables in them
 	bool glue = false;
+	//! IDENTIFIER_CASE 'lowercase': namespace and table names are lowercased before they reach the catalog, for
+	//! catalogs that only accept (S3 Tables) or only store (Glue) lowercase names; column names are never changed
+	bool lowercase_identifiers = false;
+	//! The DEFAULT_SCHEMA of a DEFAULT_SCHEMA_POLICY 'unenforced' attach, checked on its first lookup instead
+	std::string unenforced_default_schema;
+
+	//! Applies IDENTIFIER_CASE to a namespace or table name
+	std::string FoldIdentifier(const std::string &name) const {
+		return lowercase_identifiers ? Lower(name) : name;
+	}
 
 private:
 	std::mutex lock;
@@ -1317,6 +1330,36 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	} else if (set_purge_requested) {
 		options.purge_requested = true;
 	}
+	// S3 Tables rejects uppercase namespace and table names, and Glue lowercases them
+	if (auto identifier_case = AttachText(input, "identifier_case")) {
+		auto value = Lower(*identifier_case);
+		if (value != "preserve_case" && value != "lowercase") {
+			throw InvalidConfigurationException("Unrecognized 'identifier_case' (" + value +
+			                                    "), accepted options are: preserve_case, lowercase");
+		}
+		lowercase_identifiers = value == "lowercase";
+	} else {
+		lowercase_identifiers = set_purge_requested;
+	}
+	// how ATTACH treats the DEFAULT_SCHEMA: check it exists, create it, or leave the check to its first lookup
+	std::string default_schema_policy = "error";
+	if (auto policy = AttachText(input, "default_schema_policy")) {
+		default_schema_policy = Lower(*policy);
+		if (default_schema_policy != "error" && default_schema_policy != "create" &&
+		    default_schema_policy != "unenforced") {
+			throw InvalidConfigurationException("Unrecognized 'default_schema_policy' (" + default_schema_policy +
+			                                    "), accepted options are: error, create, unenforced");
+		}
+		auto attach_default_schema = AttachText(input, "default_schema");
+		if (!attach_default_schema) {
+			throw InvalidConfigurationException("DEFAULT_SCHEMA_POLICY requires DEFAULT_SCHEMA");
+		}
+		// an empty DEFAULT_SCHEMA means no default schema, which leaves nothing to check or create
+		if (attach_default_schema->empty() && default_schema_policy != "unenforced") {
+			throw InvalidConfigurationException(
+			    "DEFAULT_SCHEMA_POLICY 'error' or 'create' requires a non-empty DEFAULT_SCHEMA");
+		}
+	}
 	if (auto stage = input.GetOption("stage_create_tables")) {
 		options.stage_create_tables = !stage->IsNull() && stage->Get<bool>();
 	} else if (set_stage_create_tables) {
@@ -1496,15 +1539,32 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	multi_table_commit = multi_table_commit && !disable_multi_table_commit;
 	auto default_schema = LayerValue(resolved, "default_schema");
 	if (default_schema && !default_schema->empty()) {
-		auto levels = options.support_nested_namespaces ? Split(*default_schema, '.')
-		                                                : std::vector<std::string> {*default_schema};
-		if (Request(context, options, Url("namespaces/" + EncodeNamespace(options, levels)), false, true).missing) {
-			throw InvalidConfigurationException("default_schema '" + *default_schema +
-			                                    "' does not exist. ATTACH with no DEFAULT_SCHEMA to successfully "
-			                                    "attach");
+		auto schema_name = FoldIdentifier(*default_schema);
+		auto levels = options.support_nested_namespaces ? Split(schema_name, '.')
+		                                                : std::vector<std::string> {schema_name};
+		input.SetDefaultSchema(schema_name);
+		if (default_schema_policy == "unenforced") {
+			// no round trip here: the first lookup of the default schema checks it
+			unenforced_default_schema = schema_name;
+			return;
 		}
-		input.SetDefaultSchema(*default_schema);
-		SetSchemaState(*default_schema, SchemaState::EXISTS);
+		auto namespace_url = Url("namespaces/" + EncodeNamespace(options, levels));
+		if (Request(context, options, namespace_url, false, true).missing) {
+			if (default_schema_policy != "create") {
+				throw InvalidConfigurationException("default_schema '" + schema_name +
+				                                    "' does not exist. ATTACH with no DEFAULT_SCHEMA to successfully "
+				                                    "attach, or with DEFAULT_SCHEMA_POLICY 'create' to create it");
+			}
+			if (input.IsReadOnly()) {
+				throw InvalidConfigurationException("default_schema '" + schema_name +
+				                                    "' does not exist, and DEFAULT_SCHEMA_POLICY 'create' cannot "
+				                                    "create it on a READ_ONLY attach");
+			}
+			auto body = "{\"namespace\": " + NamespaceJSON(levels) + ", \"properties\": {}}";
+			// a 409 means another client created it in the meantime
+			Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body, true);
+		}
+		SetSchemaState(schema_name, SchemaState::EXISTS);
 	}
 }
 
@@ -1765,7 +1825,7 @@ bool IcebergRestDatabase::VerifySchema(Context &context, const std::string &name
 
 VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-	auto name = std::string(input.GetName());
+	auto name = FoldIdentifier(std::string(input.GetName()));
 	auto levels = SchemaLevels(name);
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
@@ -1788,6 +1848,12 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 		// as the original, a DDL miss is not remembered: the next lookup assumes the schema again
 		SetSchemaState(name, SchemaState::ASSUMED);
 		return nullptr;
+	}
+	if (!unenforced_default_schema.empty() && name == unenforced_default_schema &&
+	    GetSchemaState(name) == SchemaState::ASSUMED && !VerifySchema(input.GetContext(), name)) {
+		throw CatalogError("default namespace '" + name +
+		                   "' does not exist in this Iceberg catalog - create it, or attach with DEFAULT_SCHEMA "
+		                   "'<namespace>'");
 	}
 	if (GetSchemaState(name) == SchemaState::MISSING) {
 		return nullptr;
@@ -2008,8 +2074,8 @@ void IcebergRestSchema::DropUnusedEntries(const std::string &name) {
 VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-	auto name = std::string(input.GetName());
 	auto &database = GetRestDatabase();
+	auto name = database.FoldIdentifier(std::string(input.GetName()));
 	auto loaded = database.LoadTable(context, transaction, *this, name);
 	if (!loaded) {
 		// as the original, a table that is not found has the catalog asked whether its schema exists
@@ -3807,7 +3873,7 @@ VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) 
 		    "CREATE OR REPLACE not supported in DuckDB-Iceberg. Please use separate Drop and Create Statements");
 	}
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-	auto name = std::string(input.GetName());
+	auto name = FoldIdentifier(std::string(input.GetName()));
 	auto levels = SchemaLevels(name);
 	{
 		// each namespace change is a request of its own, which the commit could not apply atomically with another
@@ -4534,7 +4600,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	// a CREATE TABLE AS creates the table while other operators of the statement may change tables of the transaction
 	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
-	auto name = std::string(input.GetName());
+	auto name = GetRestDatabase().FoldIdentifier(std::string(input.GetName()));
 	if (input.GetConstraintCount() > 0) {
 		throw NotImplementedException("Only NOT NULL constraints are supported for Iceberg tables");
 	}
@@ -4649,7 +4715,7 @@ VirtualTableEntry &IcebergRestSchema::ReplaceTable(TableCreateInput &input, Iceb
                                                    const std::vector<LogicalType> &types) {
 	auto &context = input.GetContext();
 	auto &database = GetRestDatabase();
-	auto name = std::string(input.GetName());
+	auto name = database.FoldIdentifier(std::string(input.GetName()));
 	auto &metadata = replaced->table.metadata;
 	TableKey key(encoded, name);
 	{
@@ -4745,7 +4811,7 @@ void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	auto properties = options.properties;
 	// the plan cannot tell an OR REPLACE: a table of the name that exists is the one the statement replaces, or the
 	// statement fails or does nothing once it runs
-	auto table_name = std::string(input.GetTableName());
+	auto table_name = GetRestDatabase().FoldIdentifier(std::string(input.GetTableName()));
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto existing = GetRestDatabase().LoadTable(context, transaction, *this, table_name);
 	if (existing) {
@@ -5695,6 +5761,9 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	if (kind == Alteration::RENAME_TABLE || kind == Alteration::RENAME_COLUMN || kind == Alteration::RENAME_FIELD ||
 	    kind == Alteration::ADD_COLUMN || kind == Alteration::ADD_FIELD) {
 		new_name = std::string(input.GetNewName());
+		if (kind == Alteration::RENAME_TABLE) {
+			new_name = GetRestDatabase().FoldIdentifier(new_name);
+		}
 	}
 	if (kind == Alteration::SET_OPTIONS || kind == Alteration::RESET_OPTIONS) {
 		AlterTableOptions(input, transaction, rest_table, metadata);
