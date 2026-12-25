@@ -720,7 +720,8 @@ public:
 	//! When the transaction began, in milliseconds since the epoch
 	int64_t start_ms = 0;
 	std::mutex lock;
-	//! Held by a function that reads a table and stages a change of it, for calls on several threads of one statement
+	//! Held by an operator or function that reads a table and stages a change of it, or creates a table: the ones of
+	//! one statement run on several threads. Taken before `lock`.
 	std::mutex update_lock;
 	//! The state of the tables the transaction used, by namespace and name; null when there is no such table
 	std::map<TableKey, std::shared_ptr<LoadedTable>> tables;
@@ -2928,6 +2929,7 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 
 void IcebergRestTable::StageChanges(Context &context, IcebergRestTransaction &transaction,
                                     const IcebergFileChanges &changes) {
+	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
 	StageFileChanges(context, transaction, GetRestSchema(), name, loaded, options, changes);
 }
 
@@ -4283,6 +4285,8 @@ IcebergSchema ReplacementWriteSchema(Context &context, const IcebergTableMetadat
 VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	// a CREATE TABLE AS creates the table while other operators of the statement may change tables of the transaction
+	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
 	auto name = std::string(input.GetName());
 	if (input.GetConstraintCount() > 0) {
 		throw NotImplementedException("Only NOT NULL constraints are supported for Iceberg tables");
@@ -6050,6 +6054,8 @@ void PropertyChangeInit(TableFunction::InitGlobalInput &input) {
 	auto &transaction = *object->transaction;
 	PropertyChangeState state;
 	if (change.table) {
+		// several functions of one statement may change the table: the count is read with the change
+		std::lock_guard<std::mutex> update_guard(transaction.update_lock);
 		std::vector<std::string> updates;
 		if (!change.updates.empty()) {
 			std::string entries;
@@ -6151,6 +6157,8 @@ void RollbackToSnapshotInit(TableFunction::InitGlobalInput &input) {
 	if (!object || !object->loaded) {
 		throw CatalogError("Table with name " + rollback.name + " does not exist!");
 	}
+	// the state is read and the rollback staged without another function of the statement changing the table between
+	std::lock_guard<std::mutex> update_guard(object->transaction->update_lock);
 	auto key = TableKey(object->schema->encoded, object->name);
 	auto current = object->transaction->GetState(key, object->loaded);
 	auto &metadata = current->table.metadata;
@@ -6792,6 +6800,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	// the rewritten rows keep the data sequence number of the snapshot, so equality deletes still apply to them
 	changes.data_sequence_number = *current->sequence_number;
 	result.added_data_files = static_cast<int64_t>(changes.data_files.size());
+	std::lock_guard<std::mutex> update_guard(object->transaction->update_lock);
 	StageFileChanges(context, *object->transaction, *object->schema, object->name, object->loaded, options, changes);
 	input.SetGlobalState<RewriteDataFilesState>(result);
 }
