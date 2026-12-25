@@ -1692,6 +1692,18 @@ void CreateVendedSecret(Context &context, const RestOptions &options, const std:
 		region = JsonString(config, "client.region");
 	}
 	set("region", region.empty() ? options.default_region : region);
+	auto path_style = yyjson_obj_get(config, "s3.path-style-access");
+	if (path_style) {
+		auto text = yyjson_is_str(path_style) ? std::string(yyjson_get_str(path_style)) : JsonWrite(path_style);
+		if (text != "true" && text != "false") {
+			throw InvalidInputException("Unexpected value ('" + text +
+			                            "') for 's3.path-style-access' in 'config' property");
+		}
+		// path-style access only changes where the bucket name goes in the URL; the endpoint's scheme decides ssl
+		if (text == "true") {
+			set("url_style", "path");
+		}
+	}
 	auto endpoint = JsonString(config, "s3.endpoint");
 	if (!endpoint.empty()) {
 		auto scheme = endpoint.find("://");
@@ -1702,7 +1714,6 @@ void CreateVendedSecret(Context &context, const RestOptions &options, const std:
 			endpoint = endpoint.substr(scheme + 3);
 		}
 		set("endpoint", endpoint);
-		set("url_style", "path");
 	}
 	// the vended secret is scoped to the table, so it hides the user's S3 secret: it keeps the user's KMS key
 	if (auto user_secret = context.LookupSecret(location, "s3")) {
