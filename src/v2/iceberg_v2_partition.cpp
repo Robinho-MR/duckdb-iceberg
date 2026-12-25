@@ -382,9 +382,19 @@ std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &sche
 		if (field.transform == "void") {
 			continue;
 		}
-		result += (result.empty() ? "" : ", ") + PartitionExpression(field, schema) +
-		          (Lower(order.directions[i]) == "desc" ? " DESC" : " ASC") +
-		          (Lower(order.null_orders[i]) == "nulls-last" ? " NULLS LAST" : " NULLS FIRST");
+		auto suffix = std::string(Lower(order.directions[i]) == "desc" ? " DESC" : " ASC") +
+		              (Lower(order.null_orders[i]) == "nulls-last" ? " NULLS LAST" : " NULLS FIRST");
+		auto key = PartitionExpression(field, schema);
+		auto type = PartitionResultIcebergType(field, schema);
+		if (type == "float" || type == "double") {
+			// Iceberg orders -NaN before -Infinity, -0 before +0 and NaN after Infinity; SQL ties the zeros and puts
+			// every NaN last. The keys: the NaN sign, the value, then the sign of a zero.
+			result += (result.empty() ? "" : ", ") + std::string("CASE WHEN isnan(") + key + ") THEN CASE WHEN signbit(" +
+			          key + ") THEN 0 ELSE 2 END WHEN " + key + " IS NOT NULL THEN 1 END" + suffix + ", " + key +
+			          suffix + ", NOT signbit(" + key + ")" + suffix;
+			continue;
+		}
+		result += (result.empty() ? "" : ", ") + key + suffix;
 	}
 	return result;
 }
@@ -401,7 +411,9 @@ bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchem
 		}
 		auto top_level = std::find_if(schema.columns.begin(), schema.columns.end(),
 		                              [&](const IcebergColumn &column) { return column.id == field.source_id; });
-		if (top_level == schema.columns.end() || !top_level->children.empty()) {
+		// COPY groups floating keys by SQL equality, which merges the signed zeros: they get a computed key
+		if (top_level == schema.columns.end() || !top_level->children.empty() || top_level->type == "float" ||
+		    top_level->type == "double") {
 			return false;
 		}
 	}
@@ -436,6 +448,11 @@ std::string PartitionDirectoryExpression(const IcebergPartitionField &field, con
 	auto expression = PartitionExpression(field, schema);
 	if (field.transform == "day") {
 		return "CAST(date_diff('day', DATE '1970-01-01', " + expression + ") AS INTEGER)";
+	}
+	auto type = PartitionResultIcebergType(field, schema);
+	if (type == "float" || type == "double") {
+		// the key is the round-trip text, which tells the signed zeros apart, with one spelling of NaN
+		return "CASE WHEN isnan(" + expression + ") THEN 'nan' ELSE CAST(" + expression + " AS VARCHAR) END";
 	}
 	return expression;
 }

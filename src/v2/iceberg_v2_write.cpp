@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <set>
@@ -1000,7 +1001,12 @@ std::string BoundsMap(Factory &factory, const std::vector<MetricsField> &fields,
 			if (text == stats->second.end()) {
 				continue;
 			}
-			auto bound = EncodeBound(field, text->second, upper);
+			auto bound_text = text->second;
+			if ((field.type == "float" || field.type == "double") && std::strtod(bound_text.c_str(), nullptr) == 0) {
+				// the statistics compare by SQL, which ties the signed zeros: a zero extremum bounds both
+				bound_text = upper ? "0.0" : "-0.0";
+			}
+			auto bound = EncodeBound(field, bound_text, upper);
 			if (bound) {
 				entries += (entries.empty() ? "" : ", ") + std::to_string(field.id) + ": " + BlobLiteral(*bound);
 			}
@@ -1694,9 +1700,11 @@ static std::vector<IcebergPartitionSummary> PartitionSummaries(Connection &conne
 		} else if (type == "binary" || StartsWith(type, "fixed")) {
 			text = "hex(" + value + ")";
 		}
+		// Iceberg orders -0 before +0, which SQL ties: the sign breaks the tie
+		auto order = floating ? "{'v': " + value + ", 's': NOT signbit(" + value + ")}" : value;
 		select += std::string(select.empty() ? "" : ", ") + "bool_or(" + value + " IS NULL), " +
 		          (floating ? "coalesce(bool_or(isnan(" + value + ")), false)" : std::string("false")) + ", arg_min(" +
-		          text + ", " + value + ") FILTER (WHERE " + valid + "), arg_max(" + text + ", " + value +
+		          text + ", " + order + ") FILTER (WHERE " + valid + "), arg_max(" + text + ", " + order +
 		          ") FILTER (WHERE " + valid + ")";
 	}
 	// Iceberg compares UUIDs as two signed longs, DuckDB as unsigned bytes: when the lowest or highest values of the

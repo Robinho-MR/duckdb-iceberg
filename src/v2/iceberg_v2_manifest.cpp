@@ -1,5 +1,7 @@
 #include "iceberg_v2.hpp"
 
+#include <cmath>
+
 namespace iceberg_v2 {
 
 std::string ManifestContentToString(ManifestContent content) {
@@ -55,6 +57,19 @@ NamedRows ReadAvro(Context &context, const std::string &path) {
 	}
 	rows.rows = FetchAll(std::move(result));
 	return rows;
+}
+
+//! A partition value as text, nullopt for NULL. Every NaN encoding is the same Iceberg partition.
+std::optional<std::string> PartitionValueText(const Value &value) {
+	if (value.IsNull()) {
+		return std::nullopt;
+	}
+	auto type = value.GetLogicalType().GetTypeId();
+	if ((type == LogicalTypeId::FLOAT && std::isnan(value.Get<float>())) ||
+	    (type == LogicalTypeId::DOUBLE && std::isnan(value.Get<double>()))) {
+		return std::string("nan");
+	}
+	return value.ToText();
 }
 
 std::optional<int64_t> OptInt(const Value &value) {
@@ -228,8 +243,7 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 			auto type = partition->GetLogicalType();
 			for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
 				auto value = partition->GetChild(i);
-				file.partition.emplace_back(type.GetStructChildName(i),
-				                            value.IsNull() ? std::nullopt : std::optional<std::string>(value.ToText()));
+				file.partition.emplace_back(type.GetStructChildName(i), PartitionValueText(value));
 			}
 		}
 		file.record_count = OptInt(StructGet(data_file, "record_count")).value_or(0);

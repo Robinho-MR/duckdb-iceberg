@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -2059,11 +2060,21 @@ std::string DeleteManifestMayMatch(Factory &factory, const IcebergSchema &schema
 			}
 			continue;
 		}
-		if (!schema.FindColumn(field.source_id) || !summary.lower_bound || !summary.upper_bound) {
+		if (!schema.FindColumn(field.source_id)) {
 			continue;
 		}
 		auto result_type = PartitionResultIcebergType(field, schema);
-		if (result_type == "uuid" || result_type == "float" || result_type == "double") {
+		if (result_type == "float" || result_type == "double") {
+			// the summary bounds leave NaN out, so a NaN partition is matched by contains_nan instead
+			auto number = std::strtod(value->second->c_str(), nullptr);
+			if (std::isnan(number)) {
+				if (summary.contains_nan && !*summary.contains_nan) {
+					return "false";
+				}
+				continue;
+			}
+		}
+		if (result_type == "uuid" || !summary.lower_bound || !summary.upper_bound) {
 			continue;
 		}
 		IcebergColumn bound_column;
