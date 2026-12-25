@@ -249,7 +249,8 @@ void AddFileColumnStatistics(
 	std::vector<std::pair<std::string, std::string>> stats;
 	auto value_count = file.value_counts.find(column.id);
 	auto null_count = file.null_value_counts.find(column.id);
-	if (null_count != file.null_value_counts.end()) {
+	// the null count of a VARIANT leaves out its variant nulls, which read as NULL
+	if (null_count != file.null_value_counts.end() && column.type != "variant") {
 		stats.emplace_back(
 		    "count", std::to_string(value_count != file.value_counts.end() ? value_count->second : file.record_count));
 		stats.emplace_back("null_count", std::to_string(null_count->second));

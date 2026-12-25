@@ -3082,6 +3082,10 @@ public:
 
 	void Finalize(FinalizeInput &input) override {
 		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		if (!update) {
+			// a join can match a row more than once: the statement reports the rows it deletes
+			input.SetRowCount(DistinctRowCount(input.GetContext().GetFactory()));
+		}
 		IcebergRowChangePart part;
 		part.update = update;
 		part.copy_on_write = copy_on_write;
@@ -3092,6 +3096,24 @@ public:
 	}
 
 private:
+	//! The number of distinct rows of the table the collected rows are, by data file and position
+	idx_t DistinctRowCount(Factory &factory) {
+		auto file_column =
+		    static_cast<idx_t>(std::find(names.begin(), names.end(), std::string(FILENAME_COLUMN)) - names.begin());
+		std::set<std::pair<std::string, int64_t>> seen;
+		auto shared = rows->CreateSharedScanState();
+		auto worker = rows->CreateWorkerScanState();
+		DataChunk chunk(factory, types);
+		while (rows->Scan(shared, worker, chunk)) {
+			auto files = chunk.GetVector(file_column);
+			auto positions = chunk.GetVector(file_column + 1);
+			for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+				seen.emplace(files.GetValue(row).ToText(), GetInt(positions.GetValue(row), 0));
+			}
+		}
+		return seen.size();
+	}
+
 	IcebergRestTable &table;
 	bool update;
 	bool copy_on_write;
