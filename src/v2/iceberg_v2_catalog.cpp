@@ -6739,9 +6739,11 @@ std::vector<std::string> QualifyName(Context &context, std::vector<std::string> 
 //! the name has too few components or names no attached Iceberg catalog
 std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table) {
 	auto parsed = ParseQualifiedName(name);
-	// a shorter name that is an existing file or directory stays a table location
-	// a URL is never a table name: it isn't looked up remotely
-	if (table && parsed.size() < 3 && (name.find("://") != std::string::npos || context.GetFileSystem().Exists(name))) {
+	// as the original, a shorter name that looks like a path, or is an existing file or directory, stays a table
+	// location: a path is not looked up in the file system
+	if (table && parsed.size() < 3 &&
+	    (name.find("://") != std::string::npos || name.find_first_of("/\\") != std::string::npos ||
+	     context.GetFileSystem().Exists(name))) {
 		return std::nullopt;
 	}
 	auto parts = QualifyName(context, std::move(parsed), table);
@@ -6798,7 +6800,7 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 			    context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
 			                 SQLString(qualified[0]) + ")");
 			if (databases.empty() || GetInt(databases[0][0], 0) == 0) {
-				throw CatalogError("Catalog \"" + qualified[0] + "\" does not exist!");
+				throw BinderException("Catalog \"" + qualified[0] + "\" does not exist!");
 			}
 			auto rows = QueryInTransaction(
 			    context, "SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(qualified[0]) +
