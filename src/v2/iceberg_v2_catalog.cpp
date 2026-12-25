@@ -714,6 +714,11 @@ public:
 	}
 	//! Throws unless the transaction may change one more table, or drop or rename one
 	void CheckChange(const TableKey &key, bool drop_or_rename, bool create = false);
+	//! The requests the commit sends to the catalog: the table changes share one, each namespace change takes one
+	idx_t CatalogRequestCount() const;
+	//! Throws unless the transaction may add a namespace change: the commit could not apply it atomically with
+	//! another request
+	void CheckNamespaceChange() const;
 
 	enum class Change : uint8_t { NONE, UPDATE, DROP, RENAME };
 
@@ -3590,14 +3595,14 @@ VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) 
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto name = std::string(input.GetName());
 	auto levels = SchemaLevels(name);
-	SetSchemaState(name, SchemaState::ASSUMED);
 	{
+		// each namespace change is a request of its own, which the commit could not apply atomically with another
 		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.CheckNamespaceChange();
 		transaction.missing_schemas.erase(name);
-		if (!transaction.dropped_schemas.erase(name)) {
-			transaction.created_schemas[name] = levels;
-		}
+		transaction.created_schemas[name] = levels;
 	}
+	SetSchemaState(name, SchemaState::ASSUMED);
 	return GetSchemaEntry(levels);
 }
 
@@ -3613,11 +3618,15 @@ void IcebergRestDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput
 		throw NotImplementedException("DROP SCHEMA without CASCADE is not supported for AWS Glue: deleting a namespace "
 		                              "also deletes its tables. Use DROP SCHEMA <schema_name> CASCADE");
 	}
-	SetSchemaState(name, SchemaState::ASSUMED);
-	std::lock_guard<std::mutex> guard(transaction.lock);
-	if (!transaction.created_schemas.erase(name)) {
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		if (transaction.dropped_schemas.count(name)) {
+			return;
+		}
+		transaction.CheckNamespaceChange();
 		transaction.dropped_schemas[name] = rest_schema.levels;
 	}
+	SetSchemaState(name, SchemaState::ASSUMED);
 }
 
 //===--------------------------------------------------------------------===//
@@ -3627,7 +3636,23 @@ Exception TransactionError(const std::string &message) {
 	return Exception(DUCKDB_V2_ERROR_DATABASE_TRANSACTION, message);
 }
 
+idx_t IcebergRestTransaction::CatalogRequestCount() const {
+	idx_t tables = change != Change::NONE || !pending.empty() || !created_tables.empty() ? 1 : 0;
+	return tables + created_schemas.size() + dropped_schemas.size() + schema_properties.size();
+}
+
+void IcebergRestTransaction::CheckNamespaceChange() const {
+	if (CatalogRequestCount() > 0) {
+		throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because the namespace "
+		                       "operation requires a separate REST request");
+	}
+}
+
 void IcebergRestTransaction::CheckChange(const TableKey &key, bool drop_or_rename, bool create) {
+	if (!created_schemas.empty() || !dropped_schemas.empty() || !schema_properties.empty()) {
+		throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because the namespace "
+		                       "operation requires a separate REST request");
+	}
 	if (drop_or_rename ? change != Change::NONE : change == Change::DROP || change == Change::RENAME) {
 		throw TransactionError("Iceberg REST Catalog cannot commit this "
 		                       "transaction atomically because it mixes "
@@ -6077,6 +6102,10 @@ void PropertyChangeInit(TableFunction::InitGlobalInput &input) {
 		                                     : static_cast<int64_t>(change.updates.size());
 	} else {
 		std::lock_guard<std::mutex> guard(transaction.lock);
+		// the property changes of one namespace share a request
+		if (!transaction.schema_properties.count(std::string(object->schema->GetName()))) {
+			transaction.CheckNamespaceChange();
+		}
 		auto &pending = transaction.schema_properties[std::string(object->schema->GetName())];
 		pending.first = object->schema->levels;
 		for (auto &update : change.updates) {
