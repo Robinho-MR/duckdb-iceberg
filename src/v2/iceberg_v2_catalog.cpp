@@ -3499,7 +3499,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		};
 		if (statement != "DELETE" && !run("SELECT " + std::string(FILENAME_COLUMN) + ", " + POSITION_COLUMN +
 		                                  " FROM (" + changed_sql + ") GROUP BY ALL HAVING count(*) > 1 LIMIT 1")
-		                                 .empty()) {
+		                                  .empty()) {
 			throw NotImplementedException("The same row was updated multiple times - this is not (yet) supported in "
 			                              "Iceberg. Eliminate duplicate matches prior to running the " +
 			                              statement);
@@ -6914,8 +6914,8 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		auto pending = object->transaction->pending.find(key);
 		if (pending != object->transaction->pending.end()) {
 			auto &table = pending->second;
-			bool changed = table.assert_create || table.main_snapshot_id || !table.appends.empty() ||
-			               table.replaces || table.rolls_back || table.rewrites;
+			bool changed = table.assert_create || table.main_snapshot_id || !table.appends.empty() || table.replaces ||
+			               table.rolls_back || table.rewrites;
 			for (auto &update : table.updates) {
 				JsonDocument update_doc(update, "table update");
 				changed = changed || JsonString(update_doc.Root(), "action") != "upgrade-format-version";
@@ -7150,8 +7150,8 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 			}
 		}
 	}
-	auto live_file = [&](const std::string &path) -> const std::pair<const IcebergManifestWithEntries *,
-	                                                                 const IcebergManifestEntry *> * {
+	auto live_file = [&](const std::string &path)
+	    -> const std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *> * {
 		for (auto &file : live_files) {
 			if (file.second->data_file.file_path == path) {
 				return &file;
@@ -7251,8 +7251,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		lineage_select = std::string(", t.") + ROW_ID_COLUMN_NAME + " AS " + ROW_ID_IDENTITY_COLUMN + ", t." +
 		                 LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME + " AS " + SEQUENCE_NUMBER_KEEP_COLUMN;
 	}
-	auto from =
-	    "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" + paths + "))";
+	auto from = "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" + paths + "))";
 	changes.data_files =
 	    WriteDataFiles(connection, metadata, directory, from, nullptr, {}, target, lineage, {}, lineage);
 	int64_t written = 0;
@@ -7261,6 +7260,13 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	}
 	auto at_least = max_deleted_rows ? selected_rows - *max_deleted_rows : int64_t(0);
 	if (written > selected_rows || written < at_least) {
+		// nothing references the files written
+		for (auto &file : changes.data_files) {
+			try {
+				fs.Remove(options.ResolvePath(state->table.table_location, file.path));
+			} catch (...) {
+			}
+		}
 		throw CatalogError("iceberg_rewrite_data_files: the rewritten files hold " + std::to_string(written) +
 		                   " rows, but the " + std::to_string(selected.size()) + " files selected hold " +
 		                   std::to_string(selected_rows) + " rows before deletes and at least " +

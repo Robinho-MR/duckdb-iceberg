@@ -905,8 +905,8 @@ void PartitionsBindReplace(TableFunction::BindReplaceInput &input) {
 					continue;
 				}
 				auto &file = entry.data_file;
-				auto partition = partition_fields.empty() ? std::string()
-				                                          : PartitionStructLiteral(partition_fields, spec, file);
+				auto partition =
+				    partition_fields.empty() ? std::string() : PartitionStructLiteral(partition_fields, spec, file);
 				auto key = std::make_pair(field_count, partition);
 				auto found = partition_index.find(key);
 				if (found == partition_index.end()) {
