@@ -65,8 +65,10 @@ std::optional<std::string> PartitionValueText(const Value &value) {
 		return std::nullopt;
 	}
 	auto type = value.GetLogicalType().GetTypeId();
-	if ((type == LogicalTypeId::FLOAT && std::isnan(value.Get<float>())) ||
-	    (type == LogicalTypeId::DOUBLE && std::isnan(value.Get<double>()))) {
+	if (type == LogicalTypeId::FLOAT) {
+		return FloatPartitionText(value.Get<float>());
+	}
+	if (type == LogicalTypeId::DOUBLE && std::isnan(value.Get<double>())) {
 		return std::string("nan");
 	}
 	return value.ToText();

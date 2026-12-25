@@ -2414,6 +2414,12 @@ PartitionValues(const IcebergPartitionSpec &spec, const IcebergSchema &schema,
 		auto value = partition_keys.find(PartitionColumnName(field, schema, identity_only));
 		if (field.transform == "void" || all_null || value == partition_keys.end()) {
 			result.emplace_back(std::nullopt);
+		} else if (PartitionResultIcebergType(field, schema) == "float") {
+			// the key is the shortest FLOAT text, which a later promotion would read as another DOUBLE
+			char *end = nullptr;
+			auto parsed = std::strtof(value->second.c_str(), &end);
+			auto exact = !value->second.empty() && end == value->second.c_str() + value->second.size();
+			result.emplace_back(exact ? FloatPartitionText(parsed) : value->second);
 		} else {
 			result.emplace_back(PartitionValueOfDirectory(field, value->second));
 		}

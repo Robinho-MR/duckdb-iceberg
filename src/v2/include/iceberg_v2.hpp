@@ -487,6 +487,9 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 std::string PartitionDirectoryExpression(const IcebergPartitionField &field, const IcebergSchema &schema);
 //! The partition value of a field from the value its directory is named by
 std::string PartitionValueOfDirectory(const IcebergPartitionField &field, const std::string &directory_value);
+//! The text of a FLOAT partition value: the digits of its exact DOUBLE widening, so that the value stays the same
+//! after a promotion to DOUBLE
+std::string FloatPartitionText(float value);
 //! Whether every field of the spec is void or the identity of a top-level column: files are then partitioned on
 //! the columns themselves, which stay in the files, as the original writes them
 bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchema &schema);

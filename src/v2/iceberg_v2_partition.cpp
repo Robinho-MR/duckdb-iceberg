@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -455,6 +456,15 @@ std::string PartitionDirectoryExpression(const IcebergPartitionField &field, con
 		return "CASE WHEN isnan(" + expression + ") THEN 'nan' ELSE CAST(" + expression + " AS VARCHAR) END";
 	}
 	return expression;
+}
+
+std::string FloatPartitionText(float value) {
+	if (std::isnan(value)) {
+		return "nan";
+	}
+	char buffer[64];
+	snprintf(buffer, sizeof(buffer), "%.17g", static_cast<double>(value));
+	return buffer;
 }
 
 std::string PartitionValueOfDirectory(const IcebergPartitionField &field, const std::string &directory_value) {

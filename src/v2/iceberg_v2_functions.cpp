@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <set>
@@ -234,6 +235,8 @@ std::string OptionalLiteral(const std::map<int32_t, int64_t> &metrics, int32_t f
 
 std::string BytesLiteral(const std::string &bytes);
 
+const IcebergPartitionSpec &ManifestSpec(const IcebergTableMetadata &metadata, const IcebergManifest &manifest);
+
 void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
@@ -254,9 +257,15 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
 			for (auto &entry : manifest.entries) {
 				auto &file = entry.data_file;
+				auto &spec = ManifestSpec(table.metadata, manifest.manifest);
 				std::string partition;
 				for (idx_t i = 0; i < file.partition.size(); i++) {
-					auto &value = file.partition[i].second;
+					auto value = file.partition[i].second;
+					if (value && i < spec.fields.size() &&
+					    PartitionResultIcebergType(spec.fields[i], schema) == "float" && *value != "nan") {
+						// shown as the FLOAT it is, not by the digits of its DOUBLE widening
+						value = Value::Create(factory, std::strtof(value->c_str(), nullptr)).ToText();
+					}
 					partition += (i == 0 ? "" : ", ") + std::string("'r") + std::to_string(i) +
 					             "': " + (value ? *value : std::string("NULL"));
 				}
