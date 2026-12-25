@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 
 namespace iceberg_v2 {
 
@@ -280,8 +281,37 @@ void VerifyTransformSource(const std::string &key_sql, const std::string &transf
 
 } // namespace
 
-IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, const IcebergSchema &schema,
-                                        int32_t spec_id, int32_t first_field_id) {
+namespace {
+
+//! The name Iceberg Java's partition update gives a field, e.g. `ts_day` or `id_bucket_16`
+std::string DefaultPartitionFieldName(const std::string &transform, const std::string &column_name) {
+	if (transform == "identity" || transform == "void") {
+		return column_name;
+	}
+	if (StartsWith(transform, "bucket")) {
+		return column_name + "_bucket_" + TransformParameter(transform);
+	}
+	if (StartsWith(transform, "truncate")) {
+		return column_name + "_trunc_" + TransformParameter(transform);
+	}
+	if (transform == "year" || transform == "month" || transform == "day" || transform == "hour") {
+		return column_name + "_" + transform;
+	}
+	throw NotImplementedException("No default partition field name for transform '" + transform + "'");
+}
+
+std::string SourceFullName(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	std::string result;
+	for (auto &name : SourcePath(field, schema)) {
+		result += (result.empty() ? "" : ".") + name;
+	}
+	return result;
+}
+
+} // namespace
+
+IcebergPartitionSpec BuildPartitionSpecFields(const std::vector<std::string> &keys, const IcebergSchema &schema,
+                                              int32_t spec_id, int32_t first_field_id) {
 	IcebergPartitionSpec spec;
 	spec.spec_id = spec_id;
 	for (auto &key_sql : keys) {
@@ -293,20 +323,64 @@ IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, co
 		field.source_id = source.id;
 		field.field_id = first_field_id + static_cast<int32_t>(spec.fields.size());
 		field.transform = transform;
-		// as the original names the field: transform field names cannot be the
-		// column name
-		std::string raw = transform;
-		for (auto &c : raw) {
-			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
-				c = '_';
-			}
-		}
-		if (!raw.empty() && std::isdigit(static_cast<unsigned char>(raw[0]))) {
-			raw = "_" + raw;
-		}
-		field.name = raw + "_" + source.name + "_" + std::to_string(source.id);
+		// as Iceberg Java's partition update names the fields
+		field.name = DefaultPartitionFieldName(transform, SourceFullName(field, schema));
 		spec.fields.push_back(std::move(field));
 	}
+	return spec;
+}
+
+void FinalizePartitionFieldNames(IcebergPartitionSpec &spec, const IcebergSchema &schema, int32_t first_new_field_id) {
+	std::map<std::string, int32_t> schema_field_ids;
+	std::set<std::string> reserved;
+	std::function<void(const std::vector<IcebergColumn> &, const std::string &)> index;
+	index = [&](const std::vector<IcebergColumn> &columns, const std::string &parent) {
+		for (auto &column : columns) {
+			auto name = parent.empty() ? column.name : parent + "." + column.name;
+			schema_field_ids.emplace(Lower(name), column.id);
+			reserved.insert(Lower(name));
+			index(column.children, name);
+		}
+	};
+	index(schema.columns, std::string());
+	std::set<std::string> assigned;
+	std::map<int32_t, std::set<std::string>> source_transforms;
+	for (auto &field : spec.fields) {
+		// another name must not turn a repeated expression into a second partition field
+		if (!source_transforms[field.source_id].insert(field.transform).second) {
+			throw InvalidInputException("Cannot use partition name more than once: " + field.name);
+		}
+		reserved.insert(Lower(field.name));
+		if (field.field_id < first_new_field_id && !assigned.insert(Lower(field.name)).second) {
+			throw InvalidInputException("Cannot use partition name more than once: " + field.name);
+		}
+	}
+	for (auto &field : spec.fields) {
+		if (field.field_id < first_new_field_id) {
+			continue;
+		}
+		auto column = schema_field_ids.find(Lower(field.name));
+		auto schema_conflict =
+		    column != schema_field_ids.end() && (field.transform != "identity" || column->second != field.source_id);
+		if (schema_conflict || assigned.count(Lower(field.name))) {
+			auto source_name = SourceFullName(field, schema);
+			auto base_suffix = "_" + std::to_string(field.field_id);
+			auto suffix = base_suffix;
+			idx_t attempt = 0;
+			do {
+				field.name = DefaultPartitionFieldName(field.transform, source_name) + suffix;
+				suffix = base_suffix + "_" + std::to_string(++attempt);
+			} while (reserved.count(Lower(field.name)));
+		}
+		assigned.insert(Lower(field.name));
+		reserved.insert(Lower(field.name));
+	}
+}
+
+IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, const IcebergSchema &schema,
+                                        int32_t spec_id, int32_t first_field_id) {
+	auto spec = BuildPartitionSpecFields(keys, schema, spec_id, first_field_id);
+	FinalizePartitionFieldNames(spec, schema, first_field_id);
 	return spec;
 }
 
@@ -455,7 +529,21 @@ std::string PartitionColumnName(const IcebergPartitionField &field, const Iceber
 			return source->name;
 		}
 	}
-	return field.name;
+	// the computed column is written next to the columns of the table: an identity field named after its column
+	// takes another name
+	auto name = field.name;
+	auto taken = [&]() {
+		for (auto &column : schema.columns) {
+			if (Lower(column.name) == Lower(name)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	while (taken()) {
+		name += "_" + std::to_string(field.field_id);
+	}
+	return name;
 }
 
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema) {

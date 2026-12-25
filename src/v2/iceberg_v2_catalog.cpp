@@ -2251,8 +2251,9 @@ void PlanPartitionedWrite(ModifyPlanInput &input, const IcebergSchema &schema, c
 			}
 			continue;
 		}
-		input.AddWriteColumn(field.name, PartitionDirectoryExpression(field, schema));
-		input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(field.name)));
+		auto name = PartitionColumnName(field, schema, false);
+		input.AddWriteColumn(name, PartitionDirectoryExpression(field, schema));
+		input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(name)));
 	}
 	input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, identity_only));
 }
@@ -2542,7 +2543,8 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 				continue;
 			}
 			if (!identity_only) {
-				select += ", " + PartitionDirectoryExpression(field, write.schema) + " AS " + SQLIdentifier(field.name);
+				select += ", " + PartitionDirectoryExpression(field, write.schema) + " AS " +
+				          SQLIdentifier(PartitionColumnName(field, write.schema, false));
 			}
 			auto name = SQLIdentifier(PartitionColumnName(field, write.schema, identity_only));
 			partition_by += (partition_by.empty() ? "" : ", ") + name;
@@ -4956,7 +4958,7 @@ std::vector<std::string> PartitionSpecUpdates(const IcebergTableMetadata &metada
 		spec_id = std::max(spec_id, entry.first + 1);
 	}
 	auto first_field_id = metadata.last_partition_id + 1;
-	auto spec = BuildPartitionSpec(keys, schema, spec_id, first_field_id);
+	auto spec = BuildPartitionSpecFields(keys, schema, spec_id, first_field_id);
 	auto default_spec = metadata.partition_specs.find(metadata.default_spec_id);
 	if (metadata.format_version >= 2) {
 		auto next_field_id = first_field_id;
@@ -4985,7 +4987,9 @@ std::vector<std::string> PartitionSpecUpdates(const IcebergTableMetadata &metada
 				field.field_id = next_field_id++;
 			}
 		}
-	} else if (default_spec != metadata.partition_specs.end()) {
+	}
+	FinalizePartitionFieldNames(spec, schema, first_field_id);
+	if (metadata.format_version < 2 && default_spec != metadata.partition_specs.end()) {
 		PreserveV1PartitionFields(spec, default_spec->second, schema, first_field_id);
 	}
 	for (auto &entry : metadata.partition_specs) {

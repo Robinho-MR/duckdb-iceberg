@@ -484,6 +484,11 @@ void BindScan(VirtualTableEntry::ScanBindInput &input, const IcebergResolvedTabl
 //! e.g. `bucket(16, id)` or `"day"(ts)`) over a schema
 IcebergPartitionSpec BuildPartitionSpec(const std::vector<std::string> &keys, const IcebergSchema &schema,
                                         int32_t spec_id, int32_t first_field_id);
+//! `BuildPartitionSpec` without `FinalizePartitionFieldNames`, for fields that may still take ids of earlier specs
+IcebergPartitionSpec BuildPartitionSpecFields(const std::vector<std::string> &keys, const IcebergSchema &schema,
+                                              int32_t spec_id, int32_t first_field_id);
+//! Renames new fields (ids from `first_new_field_id`) whose name a column or another field has, as Iceberg Java does
+void FinalizePartitionFieldNames(IcebergPartitionSpec &spec, const IcebergSchema &schema, int32_t first_new_field_id);
 std::string PartitionSpecJSON(const IcebergPartitionSpec &spec);
 //! The JSON of the sort order of the keys of SORTED BY over a schema
 //! `default_order` and `default_null_order` are the values of the settings of the same name

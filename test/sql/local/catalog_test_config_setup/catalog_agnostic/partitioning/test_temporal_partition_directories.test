@@ -24,12 +24,12 @@ insert into my_datalake.default.temporal_partition_directories values
 
 # year, month and day as the years, months and days since 1970, hour as the hours since the epoch
 query I
-SELECT DISTINCT array_to_string(regexp_extract_all(replace(file_path, chr(92), '/'), '([a-z]+_[a-z]+_[0-9]+=[^/]+)/', 1), '/')
+SELECT DISTINCT array_to_string(regexp_extract_all(replace(file_path, chr(92), '/'), '([a-z]+_[a-z]+=[^/]+)/', 1), '/')
 FROM iceberg_metadata(my_datalake.default.temporal_partition_directories)
 ORDER BY 1;
 ----
-year_d_2=-1/month_d_2=-1/day_d_2=-1/hour_ts_3=-1
-year_d_2=56/month_d_2=678/day_d_2=20653/hour_ts_3=495677
+d_year=-1/d_month=-1/d_day=-1/ts_hour=-1
+d_year=56/d_month=678/d_day=20653/ts_hour=495677
 
 query I
 SELECT id FROM my_datalake.default.temporal_partition_directories WHERE d = DATE '1969-12-31';
@@ -67,7 +67,7 @@ insert into my_datalake.default.temporal_partition_directories_ts values
 
 # the identity of a date keeps the date
 query II
-SELECT DISTINCT regexp_extract(replace(file_path, chr(92), '/'), 'day_ts_3=([^/]+)/', 1),
+SELECT DISTINCT regexp_extract(replace(file_path, chr(92), '/'), 'ts_day=([^/]+)/', 1),
 	regexp_extract(replace(file_path, chr(92), '/'), '=([0-9]{4}-[0-9]{2}-[0-9]{2})/', 1)
 FROM iceberg_metadata(my_datalake.default.temporal_partition_directories_ts)
 ORDER BY 1;
