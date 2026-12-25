@@ -1338,6 +1338,28 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			fallback["sigv4_region"] = region;
 		}
 		set_stage_create_tables = set_purge_requested = true;
+	} else if (client.count("uri")) {
+		// a Glue URL gets the Glue behavior without ENDPOINT_TYPE: the whole authority must be a Glue host, with an
+		// optional port, China endpoints included
+		auto host = Lower(client["uri"]);
+		auto scheme = host.find("://");
+		if (scheme != std::string::npos) {
+			host = host.substr(scheme + 3);
+		}
+		host = host.substr(0, host.find_first_of("/?#"));
+		const std::regex GLUE_HOST("^glue\\.([a-z0-9-]+)\\.amazonaws\\.com(\\.cn)?(:[0-9]+)?$");
+		std::smatch match;
+		if (std::regex_match(host, match, GLUE_HOST)) {
+			glue = true;
+			if (config_warehouse == ":") {
+				config_warehouse.clear();
+			}
+			// only defaults: the attach may name its own authorization and signing
+			fallback["authorization_type"] = "sigv4";
+			fallback["sigv4_service"] = "glue";
+			fallback["sigv4_region"] = match[1].str();
+			set_stage_create_tables = set_purge_requested = true;
+		}
 	}
 	for (auto name : {"prefix", "namespace_separator"}) {
 		if (auto value = AttachText(input, name)) {
