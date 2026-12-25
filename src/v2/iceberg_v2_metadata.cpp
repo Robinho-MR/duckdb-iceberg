@@ -283,6 +283,20 @@ bool GetBool(yyjson_val *obj, const char *key, bool default_value) {
 
 //! The initial default of a field, from its JSON single-value serialization
 std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
+	// a boolean or number default has to be that JSON kind, as the original checks
+	static constexpr const char *KINDS[][2] = {
+	    {"boolean", "BOOLEAN"}, {"int", "INTEGER"}, {"long", "BIGINT"}, {"float", "FLOAT"}, {"double", "DOUBLE"}};
+	for (auto &kind : KINDS) {
+		if (iceberg_type != kind[0]) {
+			continue;
+		}
+		bool matches = iceberg_type == "boolean"                         ? yyjson_is_bool(value)
+		               : iceberg_type == "int" || iceberg_type == "long" ? yyjson_is_int(value)
+		                                                                 : yyjson_is_num(value);
+		if (!matches) {
+			throw InvalidConfigurationException(std::string("Invalid JSON default value for ") + kind[1]);
+		}
+	}
 	if (yyjson_is_bool(value)) {
 		return yyjson_get_bool(value) ? "true" : "false";
 	}

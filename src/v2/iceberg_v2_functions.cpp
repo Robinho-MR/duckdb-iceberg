@@ -1095,7 +1095,18 @@ std::optional<std::string> DecodeIcebergPruningBound(Factory &factory, const Ice
 	} else if (type == "uuid") {
 		valid = size == 16;
 	} else if (StartsWith(type, "decimal")) {
-		valid = size >= 1 && size <= 16;
+		// at most the bytes the precision needs: the digits n bytes of two's complement hold, n = 1 to 16
+		static constexpr int64_t DIGITS[] = {2, 4, 6, 9, 11, 14, 16, 18, 21, 24, 26, 28, 31, 33, 35, 38};
+		auto open = type.find('(');
+		int64_t precision = open == std::string::npos ? 38 : std::atoll(type.c_str() + open + 1);
+		idx_t max_size = 16;
+		for (idx_t n = 0; n < 16; n++) {
+			if (DIGITS[n] >= precision) {
+				max_size = n + 1;
+				break;
+			}
+		}
+		valid = size >= 1 && size <= max_size;
 	} else if (type == "binary" || StartsWith(type, "fixed")) {
 		// bytes compare unsigned and lexicographically, so a truncated bound bounds as it is
 		valid = true;
