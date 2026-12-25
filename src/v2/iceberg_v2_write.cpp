@@ -1630,7 +1630,20 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 		rows += (rows.empty() ? "" : " UNION ALL ") + row;
 	}
 	if (rows.empty()) {
-		return rows;
+		// a snapshot without manifests, e.g. of a CREATE OR REPLACE TABLE ... AS of no rows: an empty list
+		std::string empty =
+		    "SELECT NULL::VARCHAR AS manifest_path, NULL::BIGINT AS manifest_length, NULL::INTEGER AS "
+		    "partition_spec_id, NULL::BIGINT AS added_snapshot_id, NULL::INTEGER AS added_files_count, "
+		    "NULL::INTEGER AS existing_files_count, NULL::INTEGER AS deleted_files_count, NULL::BIGINT "
+		    "AS added_rows_count, NULL::BIGINT AS existing_rows_count, NULL::BIGINT AS "
+		    "deleted_rows_count, " +
+		    PartitionSummariesSQL({}) +
+		    " AS partitions, NULL::INTEGER AS content, NULL::BIGINT AS sequence_number, NULL::BIGINT AS "
+		    "min_sequence_number";
+		if (table.format_version >= 3) {
+			empty += ", NULL::BIGINT AS first_row_id";
+		}
+		return empty + " LIMIT 0";
 	}
 	// the branches of a UNION ALL come out in any order: the manifests of the snapshot before keep theirs, and the
 	// new ones follow, in the order they were written

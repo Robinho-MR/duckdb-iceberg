@@ -1074,6 +1074,8 @@ public:
 	enum class SchemaState { ASSUMED, EXISTS, MISSING };
 	SchemaState GetSchemaState(const std::string &name);
 	void SetSchemaState(const std::string &name, SchemaState state);
+	//! Records whether a statement named a nested schema through this catalog, which lists it from then on
+	void SetNamedNestedSchema(const std::string &name, const std::vector<std::string> &levels, bool named);
 	//! Asks the catalog whether a schema exists, and records the answer
 	bool VerifySchema(Context &context, const std::string &name, const std::vector<std::string> &levels);
 	//! The levels of a schema name
@@ -1117,6 +1119,9 @@ private:
 	std::map<std::string, std::unique_ptr<IcebergRestSchema>> nested_schemas;
 	//! What the catalog said of the schemas it was asked about, for every transaction
 	std::map<std::string, SchemaState> schema_states;
+	//! The nested schemas statements named through this catalog, by key: without SUPPORT_NESTED_NAMESPACES the
+	//! listing adds them to the top-level namespaces
+	std::map<std::string, std::vector<std::string>> named_nested_schemas;
 	//! The last LoadTable response of a table that came with an ETag, to revalidate in later transactions
 	struct CachedLoad {
 		std::string etag;
@@ -2042,6 +2047,19 @@ void IcebergRestDatabase::SetSchemaState(const std::string &name, SchemaState st
 	}
 }
 
+void IcebergRestDatabase::SetNamedNestedSchema(const std::string &name, const std::vector<std::string> &levels,
+                                               bool named) {
+	if (levels.size() <= 1) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (named) {
+		named_nested_schemas[name] = levels;
+	} else {
+		named_nested_schemas.erase(name);
+	}
+}
+
 bool IcebergRestDatabase::VerifySchema(Context &context, const std::string &name,
                                        const std::vector<std::string> &levels) {
 	auto missing =
@@ -2057,7 +2075,11 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 	auto name = JoinLevels(levels);
 	// a nested path reaches a nested entry, a single name (also "a.b") a schema of the database itself
 	auto entry = [&]() -> VirtualSchemaEntry * {
-		return parent ? &GetNestedSchemaEntry(levels) : &GetSchemaEntry(levels);
+		if (!parent) {
+			return &GetSchemaEntry(levels);
+		}
+		SetNamedNestedSchema(name, levels, true);
+		return &GetNestedSchemaEntry(levels);
 	};
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
@@ -2110,6 +2132,20 @@ void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
 		if (!dropped.count(name) && !missing.count(name)) {
 			created.erase(name);
 			input.Add(schema);
+		}
+	}
+	if (!options.support_nested_namespaces) {
+		std::map<std::string, std::vector<std::string>> named;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			named = named_nested_schemas;
+		}
+		for (auto &schema : named) {
+			if (dropped.count(schema.first) || missing.count(schema.first) || created.count(schema.first) ||
+			    GetSchemaState(schema.first) == SchemaState::MISSING) {
+				continue;
+			}
+			input.Add(GetNestedSchemaEntry(schema.second));
 		}
 	}
 	for (auto &schema : created) {
@@ -2548,7 +2584,7 @@ CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<s
 	for (auto &option : options) {
 		auto name = Lower(option.first);
 		if (option.second.IsNull()) {
-			throw InvalidInputException("NULL is not supported as a valid option for '" + option.first + "'");
+			throw BinderException("NULL is not supported as a valid option for '" + option.first + "'");
 		}
 		if (name == "format-version") {
 			auto version = option.second.Cast(factory, factory.ParseType("INTEGER")).Get<int32_t>();
@@ -3922,6 +3958,25 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		auto from = "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" +
 		            touched_paths + ") AND NOT EXISTS (SELECT 1 FROM (" + changed_sql + ") r WHERE r." +
 		            FILENAME_COLUMN + " = t.filename AND r." + POSITION_COLUMN + " = t.file_row_number))";
+		// the new values of updated rows go into the same files as the rows kept, as a rewrite of the files
+		std::string updated;
+		for (idx_t i = 0; i < parts.size(); i++) {
+			if (!parts[i].update) {
+				continue;
+			}
+			std::string columns;
+			for (auto &column : parts[i].names) {
+				if (column == FILENAME_COLUMN || column == POSITION_COLUMN ||
+				    (column == ROW_ID_IDENTITY_COLUMN && !lineage)) {
+					continue;
+				}
+				columns += (columns.empty() ? "" : ", ") + SQLIdentifier(column);
+			}
+			updated += " UNION ALL BY NAME SELECT " + columns + " FROM " + collections[i].name;
+		}
+		if (!updated.empty()) {
+			from = "(SELECT * FROM " + from + updated + ")";
+		}
 		for (auto &file : WriteDataFiles(connection, metadata, directory, from, nullptr, {}, std::nullopt, lineage,
 		                                 collections, lineage)) {
 			if (file.record_count > 0) {
@@ -4098,7 +4153,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		}
 	}
 	for (auto &part : parts) {
-		if (!part.update) {
+		if (!part.update || copy_on_write) {
 			continue;
 		}
 		// the new rows keep their row ids (v3 row lineage); their sequence number becomes that of the snapshot
@@ -4611,6 +4666,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 			throw;
 		}
 		SetSchemaState(schema.first, SchemaState::EXISTS);
+		SetNamedNestedSchema(schema.first, schema.second, true);
 	}
 	for (auto &schema : transaction.schema_properties) {
 		std::string updates, removals;
@@ -4756,6 +4812,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 		Request(context, options, Url("namespaces/" + EncodeNamespace(options, schema->second)), false, false,
 		        HttpMethod::HTTP_DELETE);
 		SetSchemaState(schema->first, SchemaState::ASSUMED);
+		SetNamedNestedSchema(schema->first, schema->second, false);
 	}
 }
 
@@ -4845,7 +4902,7 @@ ReplaceOptions ParseReplaceOptions(Context &context, const IcebergTableMetadata 
 	result.format_version = metadata.format_version;
 	for (auto &option : options) {
 		if (option.second.IsNull()) {
-			throw InvalidInputException("NULL is not supported as a valid option for '" + option.first + "'");
+			throw BinderException("NULL is not supported as a valid option for '" + option.first + "'");
 		}
 	}
 	for (auto &option : options) {
@@ -5118,13 +5175,23 @@ void IcebergRestSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	}
 	int32_t last_column_id = 0;
 	auto options = ParseCreateOptions(context, input.GetOptions());
-	auto schema = BuildIcebergSchema(names, types, options.format_version, last_column_id);
-	auto properties = options.properties;
 	// the plan cannot tell an OR REPLACE: a table of the name that exists is the one the statement replaces, or the
 	// statement fails or does nothing once it runs
 	auto table_name = GetRestDatabase().FoldIdentifier(std::string(input.GetTableName()));
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto existing = GetRestDatabase().LoadTable(context, transaction, *this, table_name);
+	if (existing) {
+		// a replacement keeps the format version of the table, not the default for new tables
+		bool explicit_version = false;
+		for (auto &option : input.GetOptions()) {
+			explicit_version = explicit_version || Lower(option.first) == "format-version";
+		}
+		if (!explicit_version) {
+			options.format_version = existing->table.metadata.format_version;
+		}
+	}
+	auto schema = BuildIcebergSchema(names, types, options.format_version, last_column_id);
+	auto properties = options.properties;
 	if (existing) {
 		schema = ReplacementWriteSchema(context, existing->table.metadata, table_name, input, names, types, properties);
 	}
