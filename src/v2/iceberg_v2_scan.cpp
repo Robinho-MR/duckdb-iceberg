@@ -3376,38 +3376,44 @@ uint32_t Crc32(const uint8_t *data, size_t length) {
 }
 
 std::vector<int64_t> DecodeDeletionVector(const std::vector<uint8_t> &blob) {
-	// https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
-	if (blob.size() < 12) {
-		throw InvalidConfigurationException("Blob is too small (length of " + std::to_string(blob.size()) +
-		                                    " bytes) to be a deletion-vector-v1");
+	// https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type: a length field, the magic bytes, the
+	// bitmaps and a checksum. Every read is checked against the blob length first.
+	constexpr size_t MIN_BLOB_LENGTH = sizeof(uint32_t) + 4 + sizeof(int64_t) + sizeof(uint32_t);
+	auto blob_length = blob.size();
+	if (blob_length < MIN_BLOB_LENGTH) {
+		throw InvalidInputException("Blob is too small (length of " + std::to_string(blob_length) +
+		                            " bytes) to be a deletion-vector-v1");
 	}
 	auto data = blob.data();
+	// the length field covers the magic bytes and the bitmaps, as Iceberg Java requires
 	auto vector_size = LoadBigEndian32(data);
-	static const uint8_t MAGIC[] = {0xD1, 0xD3, 0x39, 0x64};
-	if (memcmp(data + 4, MAGIC, 4) != 0) {
-		throw InvalidInputException("Magic bytes mismatch, deletion vector is corrupt!");
-	}
-	if (vector_size + 8 > blob.size()) {
-		throw InvalidInputException("Deletion vector length exceeds its blob");
+	auto expected_vector_size = blob_length - 2 * sizeof(uint32_t);
+	if (vector_size != expected_vector_size) {
+		throw InvalidInputException("Invalid bitmap data length (" + std::to_string(vector_size) +
+		                            ") in deletion vector of " + std::to_string(blob_length) + " bytes, expected " +
+		                            std::to_string(expected_vector_size) + ", the DeletionVector is corrupted");
 	}
 	auto checksummed = data + 4;
-	auto stored_checksum = LoadBigEndian32(data + 4 + vector_size);
-	if (Crc32(checksummed, vector_size) != stored_checksum) {
-		throw InvalidInputException("Stored checksum does not match computed "
-		                            "checksum, the DeletionVector is corrupted");
+	auto end = checksummed + vector_size;
+	static const uint8_t MAGIC[] = {0xD1, 0xD3, 0x39, 0x64};
+	if (memcmp(checksummed, MAGIC, 4) != 0) {
+		throw InvalidInputException("Magic bytes mismatch, deletion vector is corrupt!");
 	}
-	auto pos = data + 8;
-	auto end = data + 4 + vector_size;
-	if (end - pos < 8) {
-		throw InvalidInputException("Deletion vector is truncated");
-	}
+	auto pos = checksummed + 4;
 	int64_t bitmap_count;
 	memcpy(&bitmap_count, pos, sizeof(int64_t));
 	pos += sizeof(int64_t);
+	// every bitmap takes at least its key
+	auto remaining = static_cast<size_t>(end - pos);
+	if (bitmap_count < 0 || static_cast<uint64_t>(bitmap_count) > remaining / sizeof(int32_t)) {
+		throw InvalidInputException("Invalid bitmap count (" + std::to_string(bitmap_count) +
+		                            ") in deletion vector of " + std::to_string(blob_length) +
+		                            " bytes, the DeletionVector is corrupted");
+	}
 	std::vector<int64_t> positions;
 	for (int64_t i = 0; i < bitmap_count; i++) {
-		if (end - pos < 4) {
-			throw InvalidInputException("Deletion vector is truncated");
+		if (static_cast<size_t>(end - pos) < sizeof(int32_t)) {
+			throw InvalidInputException("Deletion vector is truncated, the DeletionVector is corrupted");
 		}
 		uint32_t key;
 		memcpy(&key, pos, sizeof(uint32_t));
@@ -3416,14 +3422,30 @@ std::vector<int64_t> DecodeDeletionVector(const std::vector<uint8_t> &blob) {
 		auto size =
 		    roaring::api::roaring_bitmap_portable_deserialize_size(reinterpret_cast<const char *>(pos), available);
 		if (size == 0) {
-			throw InvalidInputException("Deletion vector holds an invalid bitmap");
+			throw InvalidInputException("Invalid bitmap in deletion vector, the DeletionVector is corrupted");
 		}
-		auto bitmap = roaring::Roaring::readSafe(reinterpret_cast<const char *>(pos), size);
+		// readSafe throws a plain std::runtime_error, the C function returns NULL
+		auto bitmap_p = roaring::api::roaring_bitmap_portable_deserialize_safe(reinterpret_cast<const char *>(pos), size);
+		if (!bitmap_p) {
+			throw InvalidInputException("Invalid bitmap in deletion vector, the DeletionVector is corrupted");
+		}
+		roaring::Roaring bitmap(bitmap_p);
 		pos += size;
 		auto high = static_cast<int64_t>(key) << 32;
 		for (auto low : bitmap) {
 			positions.push_back(high | static_cast<int64_t>(low));
 		}
+	}
+	if (pos != end) {
+		throw InvalidInputException("Deletion vector has " + std::to_string(end - pos) +
+		                            " bytes after its bitmaps, the DeletionVector is corrupted");
+	}
+	auto stored_checksum = LoadBigEndian32(end);
+	auto checksum = Crc32(checksummed, vector_size);
+	if (checksum != stored_checksum) {
+		throw InvalidInputException("Stored checksum (" + std::to_string(stored_checksum) +
+		                            ") does not match computed checksum (" + std::to_string(checksum) +
+		                            "), the DeletionVector is corrupted");
 	}
 	return positions;
 }
