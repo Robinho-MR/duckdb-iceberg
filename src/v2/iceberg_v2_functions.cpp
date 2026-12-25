@@ -170,12 +170,12 @@ std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &co
 			axes.push_back(ReadLittleEndian<double>(bytes.substr(i * sizeof(double), sizeof(double))));
 		}
 		auto number = [&](idx_t axis) -> std::string {
-			if (axis >= count || std::isinf(axes[axis])) {
+			if (axis >= count || !std::isfinite(axes[axis])) {
 				return "null";
 			}
 			return Value::Create(factory, axes[axis]).ToText();
 		};
-		// three doubles are x, y and z; four are x, y, z and m, with an infinite z for an XYM box
+		// three doubles are x, y and z; four are x, y, z and m, with a NaN (or older infinite) z for an XYM box
 		return "{\"bbox_x\":" + number(0) + ",\"bbox_y\":" + number(1) + ",\"bbox_z\":" + number(2) +
 		       ",\"bbox_m\":" + number(3) + "}";
 	}
