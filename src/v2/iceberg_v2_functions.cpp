@@ -255,9 +255,9 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 			field_types.push_back(DuckDBType(factory, *field).ToText());
 		}
 		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
+			auto &spec = ManifestSpec(table.metadata, manifest.manifest);
 			for (auto &entry : manifest.entries) {
 				auto &file = entry.data_file;
-				auto &spec = ManifestSpec(table.metadata, manifest.manifest);
 				std::string partition;
 				for (idx_t i = 0; i < file.partition.size(); i++) {
 					auto value = file.partition[i].second;
@@ -431,8 +431,9 @@ void PartitionSpecsBindReplace(TableFunction::BindReplaceInput &input) {
 const IcebergPartitionSpec &ManifestSpec(const IcebergTableMetadata &metadata, const IcebergManifest &manifest) {
 	auto spec = metadata.partition_specs.find(manifest.partition_spec_id);
 	if (spec == metadata.partition_specs.end()) {
-		throw InvalidInputException("Manifest " + manifest.manifest_path + " references 'partition_spec_id' " +
-		                            std::to_string(manifest.partition_spec_id) + " which doesn't exist");
+		throw InvalidConfigurationException("Manifest refers to partition spec " +
+		                                    std::to_string(manifest.partition_spec_id) +
+		                                    ", which is not in the table's partition-specs");
 	}
 	return spec->second;
 }
@@ -719,7 +720,7 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 	std::vector<std::vector<std::string>> rows;
 	if (scan.snapshot) {
 		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
-			auto &spec = metadata.GetPartitionSpec(manifest.manifest.partition_spec_id);
+			auto &spec = ManifestSpec(metadata, manifest.manifest);
 			for (auto &entry : manifest.entries) {
 				if (entry.status == EntryStatus::DELETED) {
 					continue;

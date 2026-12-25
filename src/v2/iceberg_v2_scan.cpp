@@ -569,6 +569,14 @@ void CheckReservedManifestEntries(Context &context, const IcebergManifest &manif
 	}
 }
 
+//! Fails when a manifest of a scan names a partition spec the table metadata lacks
+void CheckManifestSpec(const IcebergTableMetadata &metadata, const IcebergManifest &manifest) {
+	if (!metadata.partition_specs.count(manifest.partition_spec_id)) {
+		throw InvalidInputException("Manifest " + manifest.manifest_path + " references 'partition_spec_id' " +
+		                            std::to_string(manifest.partition_spec_id) + " which doesn't exist");
+	}
+}
+
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
                          const IcebergOptions &options, bool defer_deletes) {
 	IcebergScanPlan plan;
@@ -583,6 +591,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 			throw InvalidConfigurationException("snapshot.sequence_number is not set");
 		}
 		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			CheckManifestSpec(metadata, manifest);
 			// as Iceberg Java's ignoreDeleted: a manifest whose counts prove it holds only DELETED entries adds no
 			// file to the scan, and is not read
 			if (manifest.added_files_count && manifest.existing_files_count && *manifest.added_files_count == 0 &&
@@ -599,6 +608,7 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 	} else {
 		manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
 		for (auto &manifest : manifests) {
+			CheckManifestSpec(metadata, manifest.manifest);
 			CheckReservedManifestEntries(context, manifest.manifest);
 		}
 	}
