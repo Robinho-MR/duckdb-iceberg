@@ -2125,26 +2125,12 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 		if (VerifySchema(input.GetContext(), name, levels)) {
 			return entry();
 		}
-		// a catalog that creates a nested namespace without its parent leaves the parent implicit: a DDL statement on
-		// the parent of a child the catalog has resolves the parent
-		bool implicit_parent = false;
-		{
-			std::lock_guard<std::mutex> guard(lock);
-			for (auto &named : named_nested_schemas) {
-				auto &child = named.second;
-				auto state = schema_states.find(named.first);
-				implicit_parent =
-				    implicit_parent ||
-				    (child.size() > levels.size() && std::equal(levels.begin(), levels.end(), child.begin()) &&
-				     state != schema_states.end() && state->second == SchemaState::EXISTS);
-			}
-		}
-		// the entry takes the lock itself
-		if (implicit_parent) {
-			return entry();
-		}
-		// as the original, a DDL miss is not remembered: the next lookup assumes the schema again
+		// as the original, a DDL miss is not remembered: the next lookup assumes the schema again, but the listing
+		// no longer shows it
 		SetSchemaState(name, SchemaState::ASSUMED);
+		if (parent) {
+			SetNamedNestedSchema(name, levels, false);
+		}
 		return nullptr;
 	}
 	if (!unenforced_default_schema.empty() && name == unenforced_default_schema &&
