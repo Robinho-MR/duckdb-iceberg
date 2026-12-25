@@ -4445,10 +4445,33 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	} else {
 		table.append_only = false;
 	}
-	// the requirements are those of the state the transaction started from
+	// the requirements are those of the state the transaction started from: a value asserted on the state an earlier
+	// change of the transaction made is the value it had then
 	for (auto &requirement : requirements) {
 		JsonDocument doc(requirement, "table requirement");
-		if (table.requirement_types.insert(JsonString(doc.Root(), "type")).second) {
+		auto type = JsonString(doc.Root(), "type");
+		if (!table.requirement_types.insert(type).second) {
+			continue;
+		}
+		if (!table.base) {
+			table.requirements.push_back(requirement);
+			continue;
+		}
+		auto &base = table.base->table.metadata;
+		auto assert_value = [&](const char *field, int64_t value) {
+			return "{\"type\": \"" + type + "\", \"" + field + "\": " + std::to_string(value) + "}";
+		};
+		if (type == "assert-default-spec-id") {
+			table.requirements.push_back(assert_value("default-spec-id", base.default_spec_id));
+		} else if (type == "assert-default-sort-order-id") {
+			table.requirements.push_back(assert_value("default-sort-order-id", base.default_sort_order_id));
+		} else if (type == "assert-current-schema-id") {
+			table.requirements.push_back(assert_value("current-schema-id", base.current_schema_id));
+		} else if (type == "assert-last-assigned-field-id") {
+			table.requirements.push_back(assert_value("last-assigned-field-id", base.last_column_id));
+		} else if (type == "assert-last-assigned-partition-id") {
+			table.requirements.push_back(assert_value("last-assigned-partition-id", base.last_partition_id));
+		} else {
 			table.requirements.push_back(requirement);
 		}
 	}
@@ -6717,7 +6740,8 @@ std::vector<std::string> QualifyName(Context &context, std::vector<std::string> 
 std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table) {
 	auto parsed = ParseQualifiedName(name);
 	// a shorter name that is an existing file or directory stays a table location
-	if (table && parsed.size() < 3 && context.GetFileSystem().Exists(name)) {
+	// a URL is never a table name: it isn't looked up remotely
+	if (table && parsed.size() < 3 && (name.find("://") != std::string::npos || context.GetFileSystem().Exists(name))) {
 		return std::nullopt;
 	}
 	auto parts = QualifyName(context, std::move(parsed), table);

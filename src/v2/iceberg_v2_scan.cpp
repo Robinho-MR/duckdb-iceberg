@@ -2811,8 +2811,9 @@ void ValidateRowFilter(Context &context, const std::string &row_filter) {
 	    is_set("sample") || is_set("modifiers") || yyjson_arr_size(cte_map) != 0) {
 		throw BinderException(UNSUPPORTED);
 	}
-	static constexpr const char *ALLOWED[] = {"COLUMN_REF",  "CONSTANT", "CAST",    "COMPARISON",
-	                                          "CONJUNCTION", "BETWEEN",  "OPERATOR"};
+	// the target of a CAST is a TYPE expression
+	static constexpr const char *ALLOWED[] = {"COLUMN_REF",  "CONSTANT", "CAST",     "COMPARISON",
+	                                          "CONJUNCTION", "BETWEEN",  "OPERATOR", "TYPE"};
 	std::vector<yyjson_val *> pending {yyjson_arr_get_first(select_list)};
 	while (!pending.empty()) {
 		auto val = pending.back();
