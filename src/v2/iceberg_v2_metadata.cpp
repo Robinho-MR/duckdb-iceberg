@@ -575,22 +575,33 @@ IcebergPrimitive ParseIcebergPrimitive(const std::string &type) {
 	if (StartsWith(type, "decimal")) {
 		auto start = type.find('(');
 		auto end = type.rfind(')');
-		if (start == std::string::npos || end == std::string::npos) {
-			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+		auto expected = "Invalid decimal type \"" + type + "\" - expected decimal(precision, scale)";
+		if (start != 7 || end != type.size() - 1) {
+			throw InvalidConfigurationException(expected);
 		}
 		auto params = type.substr(start + 1, end - start - 1);
-		result.sql = "DECIMAL(" + params + ")";
-		result.id = LogicalTypeId::DECIMAL;
 		auto comma = params.find(',');
-		if (comma == std::string::npos) {
-			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+		if (comma == std::string::npos || params.find(',', comma + 1) != std::string::npos) {
+			throw InvalidConfigurationException(expected);
 		}
+		int64_t width;
+		int64_t scale;
 		try {
-			result.params.push_back(std::stoll(params.substr(0, comma)));
-			result.params.push_back(std::stoll(params.substr(comma + 1)));
+			width = std::stoll(params.substr(0, comma));
+			scale = std::stoll(params.substr(comma + 1));
 		} catch (std::exception &) {
-			throw InvalidConfigurationException("Unrecognized primitive type: " + type);
+			throw InvalidConfigurationException("Invalid decimal type \"" + type +
+			                                    "\" - precision and scale must be numbers");
 		}
+		if (width < 1 || width > static_cast<int64_t>(ICEBERG_DECIMAL_MAX_PRECISION) || scale < 0 || scale > width) {
+			throw InvalidConfigurationException("Invalid decimal type \"" + type + "\" - precision must be between 1 and " +
+			                                    std::to_string(ICEBERG_DECIMAL_MAX_PRECISION) +
+			                                    " and scale between 0 and the precision");
+		}
+		result.sql = "DECIMAL(" + std::to_string(width) + ", " + std::to_string(scale) + ")";
+		result.id = LogicalTypeId::DECIMAL;
+		result.params.push_back(width);
+		result.params.push_back(scale);
 		return result;
 	}
 	if (StartsWith(type, "geometry")) {
