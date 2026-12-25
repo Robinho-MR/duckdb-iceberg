@@ -812,6 +812,8 @@ public:
 	//! Schemas created and dropped, by name, with their levels
 	std::map<std::string, std::vector<std::string>> created_schemas;
 	std::map<std::string, std::vector<std::string>> dropped_schemas;
+	//! The created schemas of a CREATE SCHEMA IF NOT EXISTS, which the catalog may have by commit time
+	std::set<std::string> keep_existing_schemas;
 	//! Schemas a table lookup of the transaction found missing: the transaction keeps not seeing them
 	std::set<std::string> missing_schemas;
 	//! Property changes of schemas by name: the levels, and each property's new value, or nullopt for a removal
@@ -1748,7 +1750,8 @@ void CreateVendedSecret(Context &context, const RestOptions &options, const std:
 	}
 	auto &factory = context.GetFactory();
 	auto secret = Secret::Create(factory);
-	secret.SetType("s3").SetProvider("config").SetPersistType("temporary");
+	// as the original, the transaction holds the vended secret, which the next load of the table vends again
+	secret.SetType("s3").SetProvider("iceberg").SetPersistType("transaction");
 	secret.SetName("__internal_iceberg_" + std::to_string(std::hash<std::string>()(location)));
 	secret.AddScope(location);
 	auto set = [&](const char *key, const std::string &value) {
@@ -1791,7 +1794,9 @@ void CreateVendedSecret(Context &context, const RestOptions &options, const std:
 	if (auto user_secret = context.LookupSecret(location, "s3")) {
 		set("kms_key_id", SecretText(*user_secret, "kms_key_id").value_or(""));
 	}
-	context.CreateSecret(secret, SecretOnConflict::REPLACE);
+	// registered as the catalog vended it, without a secret function: CreateSecret is refused when
+	// enable_external_access is false, which would fail every read of the table
+	context.RegisterSecret(secret, SecretOnConflict::REPLACE);
 }
 
 //! Makes the table what it was when the transaction began, by its metadata-log, unless iceberg_use_metadata_log is
@@ -4118,6 +4123,11 @@ VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) 
 		transaction.CheckNamespaceChange();
 		transaction.missing_schemas.erase(name);
 		transaction.created_schemas[name] = levels;
+		if (input.GetOnConflict() == CreateOnConflict::KEEP) {
+			transaction.keep_existing_schemas.insert(name);
+		} else {
+			transaction.keep_existing_schemas.erase(name);
+		}
 	}
 	SetSchemaState(name, SchemaState::ASSUMED);
 	// the engine checks that the schema is created in the parent it passed
@@ -4553,7 +4563,18 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 	for (auto &schema : by_depth(transaction.created_schemas)) {
 		auto body = "{\"namespace\": " + NamespaceJSON(schema.second) + ", \"properties\": {}}";
 		try {
-			Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body);
+			auto response =
+			    Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body, true);
+			// another client created the namespace since: IF NOT EXISTS keeps it; some catalogs answer other
+			// conflicts with a 409 too, so the namespace has to exist
+			if (response.conflict) {
+				if (!VerifySchema(context, schema.first, schema.second)) {
+					throw IOException(response.body);
+				}
+				if (!transaction.keep_existing_schemas.count(schema.first)) {
+					throw CatalogError("Schema with name \"" + schema.first + "\" already exists");
+				}
+			}
 		} catch (HTTPException &error) {
 			// some catalogs only create a nested namespace inside an existing parent
 			if (error.GetStatusCode() == 404 && schema.second.size() > 1) {
