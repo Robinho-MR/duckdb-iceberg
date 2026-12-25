@@ -61,6 +61,18 @@ void MetadataBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto options = IcebergOptions::FromArguments(input);
 	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	// the location may resolve to another table than the caller expects
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		if (Lower(input.GetArgName(i)) != "expected_table_uuid") {
+			continue;
+		}
+		auto expected = input.GetConstantArgument(i);
+		auto expected_text = expected.IsNull() ? std::string("NULL") : expected.ToText();
+		if (Lower(expected_text) != Lower(table.metadata.table_uuid)) {
+			throw InvalidInputException("Table UUID mismatch: expected '" + expected_text + "', found '" +
+			                            table.metadata.table_uuid + "'");
+		}
+	}
 	auto scan = table.GetSnapshot(options);
 	std::vector<std::vector<std::string>> rows;
 	if (scan.snapshot) {
@@ -813,12 +825,16 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 }
 
 void RegisterBindReplace(Extension &extension, Factory &factory, const std::string &name,
-                         TableFunction::BindReplaceCallback callback, bool with_snapshot) {
+                         TableFunction::BindReplaceCallback callback, bool with_snapshot,
+                         bool with_expected_uuid = false) {
 	auto function = TableFunction::Create(factory);
 	function.SetName(name);
 	function.WithSignature([&](FunctionSignature &signature) {
 		signature.AddParameter(factory.ParseType("VARCHAR"));
 		AddIcebergOptions(signature, factory, with_snapshot);
+		if (with_expected_uuid) {
+			signature.AddTypedKwarg("options", "expected_table_uuid", factory.ParseType("VARCHAR"));
+		}
 	});
 	function.SetBindReplaceCallback(callback);
 	function.SetBindCallback(UnreachableBind);
@@ -911,7 +927,7 @@ std::optional<std::string> DecodeIcebergPruningBound(Factory &factory, const Ice
 }
 
 void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
-	RegisterBindReplace(extension, factory, "iceberg_metadata", MetadataBindReplace, true);
+	RegisterBindReplace(extension, factory, "iceberg_metadata", MetadataBindReplace, true, true);
 	RegisterBindReplace(extension, factory, "iceberg_snapshots", SnapshotsBindReplace, false);
 	RegisterBindReplace(extension, factory, "iceberg_refs", RefsBindReplace, false);
 	RegisterBindReplace(extension, factory, "iceberg_history", HistoryBindReplace, false);
