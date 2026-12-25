@@ -621,20 +621,23 @@ std::optional<std::string> PartitionPathExpression(const IcebergPartitionSpec &s
 	if (IdentityPartitionsOnly(spec, schema)) {
 		return std::nullopt;
 	}
-	bool temporal = false;
+	// the directories are named by the partition fields, as the original names them, which the computed columns of a
+	// field named after a table column are not
+	bool custom = false;
 	std::string components;
 	for (auto &field : spec.fields) {
 		auto name = PartitionColumnName(field, schema, false);
 		auto value = SQLIdentifier(name);
 		if (field.transform == "year" || field.transform == "month" || field.transform == "day" ||
 		    field.transform == "hour") {
-			temporal = true;
+			custom = true;
 			value = TemporalPartitionValueSQL(field.transform, value);
 		}
-		components += (components.empty() ? "" : ", ") + std::string("hive_partition_component(") + SQLString(name) +
-		              ", " + value + ")";
+		custom = custom || name != field.name;
+		components += (components.empty() ? "" : ", ") + std::string("hive_partition_component(") +
+		              SQLString(field.name) + ", " + value + ")";
 	}
-	if (!temporal) {
+	if (!custom) {
 		return std::nullopt;
 	}
 	return "path_join(" + components + ")";
