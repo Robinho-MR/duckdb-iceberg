@@ -686,6 +686,9 @@ public:
 	void Rollback(Context &context) override {
 		ReleaseTableEntries();
 		CleanupWrittenFiles(context);
+		if (!commit_attempted) {
+			DropCreatedTables(context);
+		}
 	}
 	//! Records files a statement of the transaction wrote for a table, which a rollback deletes
 	void AddWrittenFiles(const TableKey &key, const std::vector<std::string> &paths) {
@@ -729,6 +732,18 @@ public:
 	std::map<TableKey, std::vector<std::string>> written_files;
 	//! Once a commit was sent, its outcome may be unknown: a rollback keeps the files it would reference
 	bool commit_attempted = false;
+	//! Cleared while a commit request is out: a commit that fails otherwise was not applied
+	bool commit_outcome_known = true;
+	//! A table the catalog created without stage-create, ahead of the commit, and the version it created
+	struct CreatedTable {
+		std::vector<std::string> levels;
+		std::string name;
+		std::string metadata_location;
+		std::string table_uuid;
+	};
+	std::vector<CreatedTable> created_tables;
+	//! Drops the created tables the catalog still holds as they were created, when the transaction does not commit
+	void DropCreatedTables(Context &context);
 	//! The table dropped or renamed, and its new name
 	TableKey changed_table;
 	std::vector<std::string> changed_levels;
@@ -3704,6 +3719,9 @@ void IcebergRestTransaction::Commit(Context &context) {
 		database.CommitTransaction(context, *this);
 	} catch (Exception &error) {
 		ReleaseTableEntries();
+		if (commit_outcome_known) {
+			DropCreatedTables(context);
+		}
 		auto message = error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage();
 		throw Exception(error.GetCode(), "Failed to commit Iceberg transaction: " + message);
 	}
@@ -3742,6 +3760,45 @@ void IcebergRestTransaction::CleanupWrittenFiles(Context &context) {
 			context.Log(LogLevel::LOG_INFO,
 			            "Iceberg Transaction Cleanup, failed to delete one or more of " + std::to_string(paths.size()) +
 			                " data_file(s): " + error,
+			            "Iceberg");
+		}
+	}
+}
+
+void IcebergRestTransaction::DropCreatedTables(Context &context) {
+	auto tables = std::move(created_tables);
+	created_tables.clear();
+	auto &options = database.options;
+	for (auto &table : tables) {
+		auto table_name = database.QualifiedName(table.levels, table.name);
+		auto url =
+		    database.Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name));
+		try {
+			// other transactions have seen the table since it was created: it is dropped only while the catalog
+			// still holds the version the create returned
+			auto response = Request(context, options, url, true, true);
+			if (response.missing) {
+				context.Log(LogLevel::LOG_INFO,
+				            "Iceberg Transaction Cleanup, did not drop table '" + table_name + "': loading it returned NotFound_404",
+				            "Iceberg");
+				continue;
+			}
+			auto current = database.ParseLoadResult(context, response.body, table.name);
+			if (table.metadata_location.empty() || current->metadata_location != table.metadata_location ||
+			    current->table.metadata.table_uuid != table.table_uuid) {
+				context.Log(LogLevel::LOG_INFO,
+				            "Iceberg Transaction Cleanup, did not drop table '" + table_name +
+				                "': the catalog does not report the version this transaction created",
+				            "Iceberg");
+				continue;
+			}
+			Request(context, options, url + (options.purge_requested ? "?purgeRequested=true" : "?purgeRequested=false"),
+			        false, false, HttpMethod::HTTP_DELETE);
+			context.Log(LogLevel::LOG_INFO, "Iceberg Transaction Cleanup, dropped table '" + table_name + "'",
+			            "Iceberg");
+		} catch (std::exception &ex) {
+			context.Log(LogLevel::LOG_INFO,
+			            "Iceberg Transaction Cleanup, failed to drop table '" + table_name + "': " + ex.what(),
 			            "Iceberg");
 		}
 	}
@@ -3999,6 +4056,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				break;
 			}
 			RestResponse response;
+			transaction.commit_outcome_known = false;
 			if (multi_table_commit && !creates) {
 				std::string list;
 				for (auto &change : changes) {
@@ -4013,12 +4071,14 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				    Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name)),
 				    false, false, HttpMethod::HTTP_POST, changes[0].second, true);
 			} else {
+				transaction.commit_outcome_known = true;
 				throw TransactionError("Iceberg REST Catalog cannot commit this "
 				                       "transaction atomically because it "
 				                       "would require multiple table commit requests "
 				                       "without atomic multi-table "
 				                       "commit support");
 			}
+			transaction.commit_outcome_known = true;
 			if (!response.conflict) {
 				break;
 			}
@@ -4312,6 +4372,12 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto response = Request(context, database.options, database.Url("namespaces/" + encoded + "/tables"), true, false,
 	                        HttpMethod::HTTP_POST, body);
 	auto loaded = database.ParseLoadResult(context, response.body, name);
+	if (!stage) {
+		// the catalog holds the table already: a transaction that doesn't commit drops it again
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.created_tables.push_back(
+		    {levels, name, loaded->metadata_location, loaded->table.metadata.table_uuid});
+	}
 	if (stage) {
 		// the transaction creates the staged table when it commits, with the metadata the catalog staged
 		std::lock_guard<std::mutex> guard(transaction.lock);
