@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -824,8 +823,6 @@ struct ScanData {
 	std::shared_ptr<DeferredDeletes> deferred;
 	//! The key of `deferred` in the object cache while a query runs the scan
 	std::string deferred_token;
-	//! The error of a malformed name mapping, thrown when the scan starts
-	std::exception_ptr name_mapping_error;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -2451,9 +2448,6 @@ constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGI
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &data = input.GetBindData<ScanData>();
-	if (data.name_mapping_error) {
-		std::rethrow_exception(data.name_mapping_error);
-	}
 	if (data.deferred) {
 		// the filter queries of the files find the deferred deletes until the query ends
 		auto &context = input.GetContext();
@@ -3961,12 +3955,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	data.manifests = std::move(plan.manifests);
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
-	// a malformed name mapping fails the scan when it starts, so that DESCRIBE and the catalog still bind it
-	try {
-		ValidateNameMapping(table.metadata);
-	} catch (...) {
-		data.name_mapping_error = std::current_exception();
-	}
+	// as the original, the name mapping is only parsed to read files: a table without any binds with an invalid one
 	if (!data.files.empty()) {
 		data.mapped_field_ids = NameMappingFieldIds(table.metadata);
 	}

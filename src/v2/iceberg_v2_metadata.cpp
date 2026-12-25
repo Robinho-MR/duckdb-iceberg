@@ -6,7 +6,6 @@
 #include <cctype>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 #include <set>
 
 #include <algorithm>
@@ -925,65 +924,7 @@ void ValidateIds(const IcebergTableMetadata &metadata) {
 	}
 }
 
-//! Whether a name mapping list is well-formed: objects with string names, an int32 field-id and nested lists
-bool IsValidNameMappingList(yyjson_val *fields) {
-	if (!yyjson_is_arr(fields)) {
-		return false;
-	}
-	size_t idx, max;
-	yyjson_val *field;
-	yyjson_arr_foreach(fields, idx, max, field) {
-		if (!yyjson_is_obj(field)) {
-			return false;
-		}
-		auto field_id = yyjson_obj_get(field, "field-id");
-		if (field_id && !yyjson_is_null(field_id)) {
-			if (!yyjson_is_int(field_id)) {
-				return false;
-			}
-			auto id = yyjson_get_sint(field_id);
-			if (id < std::numeric_limits<int32_t>::min() || id > std::numeric_limits<int32_t>::max() ||
-			    (yyjson_is_uint(field_id) && yyjson_get_uint(field_id) > std::numeric_limits<int32_t>::max())) {
-				return false;
-			}
-		}
-		auto names = yyjson_obj_get(field, "names");
-		if (!yyjson_is_arr(names)) {
-			return false;
-		}
-		size_t name_idx, name_max;
-		yyjson_val *name;
-		yyjson_arr_foreach(names, name_idx, name_max, name) {
-			if (!yyjson_is_str(name)) {
-				return false;
-			}
-		}
-		auto nested = yyjson_obj_get(field, "fields");
-		if (nested && !yyjson_is_null(nested) && !IsValidNameMappingList(nested)) {
-			return false;
-		}
-	}
-	return true;
-}
-
 } // namespace
-
-void ValidateNameMapping(const IcebergTableMetadata &metadata) {
-	auto property = metadata.properties.find("schema.name-mapping.default");
-	if (property == metadata.properties.end()) {
-		return;
-	}
-	auto &mapping = property->second;
-	auto doc = yyjson_read(mapping.data(), mapping.size(), YYJSON_READ_NOFLAG);
-	if (!doc) {
-		throw InvalidConfigurationException("Invalid Iceberg name mapping: not valid JSON");
-	}
-	std::unique_ptr<yyjson_doc, void (*)(yyjson_doc *)> owned(doc, yyjson_doc_free);
-	if (!IsValidNameMappingList(yyjson_doc_get_root(doc))) {
-		throw InvalidConfigurationException("Invalid Iceberg name mapping: expected a list of fields with string "
-		                                    "names, 32-bit field ids and nested field lists");
-	}
-}
 
 IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	JsonDocument doc(json);
