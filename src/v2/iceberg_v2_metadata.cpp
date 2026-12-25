@@ -3,6 +3,7 @@
 #include "yyjson.hpp"
 
 #include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <limits>
 #include <set>
@@ -298,6 +299,21 @@ std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
 		if (iceberg_type == "binary" || StartsWith(iceberg_type, "fixed")) {
 			// Binary values are serialized as hexadecimal; the BLOB cast reads \x
 			// escapes
+			if (text.size() % 2 != 0) {
+				throw InvalidConfigurationException("Invalid hexadecimal default: expected an even number of digits");
+			}
+			for (auto c : text) {
+				if (!isxdigit(static_cast<unsigned char>(c))) {
+					throw InvalidConfigurationException("Invalid hexadecimal default: expected hexadecimal digits");
+				}
+			}
+			if (StartsWith(iceberg_type, "fixed[")) {
+				auto width = std::strtoll(iceberg_type.c_str() + 6, nullptr, 10);
+				if (static_cast<int64_t>(text.size() / 2) != width) {
+					throw InvalidConfigurationException("Invalid default length for ICEBERG_FIXED(" +
+					                                    std::to_string(width) + ")");
+				}
+			}
 			std::string escaped;
 			for (size_t i = 0; i + 1 < text.size(); i += 2) {
 				escaped += "\\x" + text.substr(i, 2);
@@ -591,15 +607,20 @@ IcebergPrimitive ParseIcebergPrimitive(const std::string &type) {
 		if (comma == std::string::npos || params.find(',', comma + 1) != std::string::npos) {
 			throw InvalidConfigurationException(expected);
 		}
-		int64_t width;
-		int64_t scale;
-		try {
-			width = std::stoll(params.substr(0, comma));
-			scale = std::stoll(params.substr(comma + 1));
-		} catch (std::exception &) {
-			throw InvalidConfigurationException("Invalid decimal type \"" + type +
-			                                    "\" - precision and scale must be numbers");
-		}
+		// each parameter is a number, with nothing after it but spaces
+		auto number = [&](std::string text) -> int64_t {
+			auto first = text.find_first_not_of(' ');
+			auto last = text.find_last_not_of(' ');
+			text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+			auto digits = !text.empty() && text[0] == '-' ? text.substr(1) : text;
+			if (digits.empty() || digits.size() > 18 || digits.find_first_not_of("0123456789") != std::string::npos) {
+				throw InvalidConfigurationException("Invalid decimal type \"" + type +
+				                                    "\" - precision and scale must be numbers");
+			}
+			return std::stoll(text);
+		};
+		auto width = number(params.substr(0, comma));
+		auto scale = number(params.substr(comma + 1));
 		if (width < 1 || width > static_cast<int64_t>(ICEBERG_DECIMAL_MAX_PRECISION) || scale < 0 || scale > width) {
 			throw InvalidConfigurationException(
 			    "Invalid decimal type \"" + type + "\" - precision must be between 1 and " +

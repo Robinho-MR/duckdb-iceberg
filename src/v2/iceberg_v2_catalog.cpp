@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -6463,6 +6464,12 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 			throw InvalidInputException("Too many identifiers in table name " + name);
 		}
 		if (qualified.size() == 3) {
+			auto databases = QueryInTransaction(
+			    context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
+			                 SQLString(qualified[0]) + ")");
+			if (databases.empty() || GetInt(databases[0][0], 0) == 0) {
+				throw CatalogError("Catalog \"" + qualified[0] + "\" does not exist!");
+			}
 			auto rows = QueryInTransaction(
 			    context, "SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(qualified[0]) +
 			                 " AND schema_name = " + SQLString(qualified[1]) +
@@ -7138,12 +7145,36 @@ struct RewriteDataFilesState {
 //! A count bound as BIGINT would round a fractional argument, so the value is checked for a whole number first
 int64_t WholeNumberArgument(const Value &value, const std::string &what) {
 	auto text = value.ToText();
-	char *end = nullptr;
-	auto number = std::strtod(text.c_str(), &end);
-	if (text.empty() || end != text.c_str() + text.size() || !std::isfinite(number) || std::floor(number) != number) {
-		throw InvalidInputException("iceberg_rewrite_data_files: '" + what + "' must be a whole number, got " + text);
+	auto refuse = [&]() {
+		return InvalidInputException("iceberg_rewrite_data_files: '" + what + "' must be a whole number, got " + text);
+	};
+	// a string is not a number, even when it reads as one
+	if (value.GetLogicalType().GetTypeId() == LogicalTypeId::VARCHAR) {
+		throw refuse();
 	}
-	return static_cast<int64_t>(number);
+	if (text.find_first_of("eEnN") != std::string::npos) {
+		// a DOUBLE in scientific notation, inf or nan
+		char *end = nullptr;
+		auto number = std::strtod(text.c_str(), &end);
+		if (text.empty() || end != text.c_str() + text.size() || !std::isfinite(number) ||
+		    std::floor(number) != number) {
+			throw refuse();
+		}
+		return static_cast<int64_t>(number);
+	}
+	// the decimal text, so that a fraction beyond DOUBLE precision is still seen
+	auto dot = text.find('.');
+	if (dot != std::string::npos && text.find_first_not_of('0', dot + 1) != std::string::npos) {
+		throw refuse();
+	}
+	auto whole = text.substr(0, dot);
+	char *end = nullptr;
+	errno = 0;
+	auto number = std::strtoll(whole.c_str(), &end, 10);
+	if (whole.empty() || whole == "-" || end != whole.c_str() + whole.size() || errno == ERANGE) {
+		throw refuse();
+	}
+	return number;
 }
 
 void RewriteDataFilesBind(TableFunction::BindInput &input) {
@@ -7851,7 +7882,21 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 
 std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const std::string &name, bool committed) {
 	auto object = FindCatalogObject(context, name, true);
-	if (!object || !object->loaded) {
+	if (!object) {
+		// a table of another catalog is not a table location
+		auto parts = ParseQualifiedName(name);
+		if (parts.size() == 3 && name.find_first_of("/\\") == std::string::npos &&
+		    std::none_of(parts.begin(), parts.end(), [](const std::string &part) { return part.empty(); })) {
+			auto rows = QueryInTransaction(
+			    context, "SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(parts[0]) +
+			                 " AND schema_name = " + SQLString(parts[1]) + " AND table_name = " + SQLString(parts[2]));
+			if (!rows.empty() && GetInt(rows[0][0], 0) > 0) {
+				throw InvalidInputException("Table " + name + " is not an Iceberg table");
+			}
+		}
+		return std::nullopt;
+	}
+	if (!object->loaded) {
 		return std::nullopt;
 	}
 	VerifyEncryption(*object->loaded, object->name, false);

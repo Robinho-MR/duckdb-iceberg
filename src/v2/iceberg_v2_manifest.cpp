@@ -251,8 +251,8 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 				manifest.partitions.push_back(std::move(summary));
 			}
 		}
-		// only a v1 manifest list lists v1 manifests
-		if (!rows.Find("sequence_number")) {
+		// a v1 list, or any list of a v1 table, is checked against the table's format version
+		if (!rows.Find("sequence_number") || metadata.format_version < 2) {
 			ResolveV1ManifestSpec(context, metadata, options.ResolvePath(table.table_location, manifest.manifest_path),
 			                      manifest);
 		}
