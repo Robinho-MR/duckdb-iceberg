@@ -935,6 +935,10 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		throw InvalidConfigurationException("'current_schema_id' field is missing from the metadata.json file");
 	}
 	metadata.current_schema_id = static_cast<int32_t>(*current_schema_id);
+	if (!metadata.schemas.count(metadata.current_schema_id)) {
+		throw InvalidConfigurationException("'current-schema-id' " + std::to_string(metadata.current_schema_id) +
+		                                    " is not among the schemas of the metadata.json file");
+	}
 
 	if (auto specs = Get(root, "partition-specs")) {
 		size_t idx, max;
@@ -961,6 +965,10 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	if (metadata.partition_specs.empty()) {
 		metadata.partition_specs[metadata.default_spec_id] = IcebergPartitionSpec();
 		metadata.partition_specs[metadata.default_spec_id].spec_id = metadata.default_spec_id;
+	}
+	if (!metadata.partition_specs.count(metadata.default_spec_id)) {
+		throw InvalidConfigurationException("'default-spec-id' " + std::to_string(metadata.default_spec_id) +
+		                                    " is not among the partition specs of the metadata.json file");
 	}
 	metadata.last_partition_id = 999;
 	for (auto &spec : metadata.partition_specs) {
@@ -996,6 +1004,16 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		}
 	}
 	metadata.default_sort_order_id = static_cast<int32_t>(GetOptInt(root, "default-sort-order-id").value_or(0));
+	// order 0 is the unsorted order, which a table need not list
+	bool sort_order_known = metadata.default_sort_order_id == 0;
+	for (auto &order : metadata.sort_orders) {
+		sort_order_known = sort_order_known || order.order_id == metadata.default_sort_order_id;
+	}
+	if (!sort_order_known) {
+		throw InvalidConfigurationException("'default-sort-order-id' " +
+		                                    std::to_string(metadata.default_sort_order_id) +
+		                                    " is not among the sort orders of the metadata.json file");
+	}
 
 	auto current_snapshot_id = GetOptInt(root, "current-snapshot-id");
 	if (current_snapshot_id && *current_snapshot_id != -1) {

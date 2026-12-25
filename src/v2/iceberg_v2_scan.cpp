@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -824,8 +823,6 @@ struct ScanData {
 	std::shared_ptr<DeferredDeletes> deferred;
 	//! The key of `deferred` in the object cache while a query runs the scan
 	std::string deferred_token;
-	//! The error of an invalid iceberg_scan_tasks task, thrown when the scan starts
-	std::exception_ptr task_error;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -2451,9 +2448,6 @@ constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGI
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &data = input.GetBindData<ScanData>();
-	if (data.task_error) {
-		std::rethrow_exception(data.task_error);
-	}
 	if (data.deferred) {
 		// the filter queries of the files find the deferred deletes until the query ends
 		auto &context = input.GetContext();
@@ -3152,7 +3146,12 @@ struct TaskLayout {
 	std::vector<int32_t> partition_ids;
 };
 
-TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type) {
+//! Whether a task column is part of the shared context, which the call may give once instead of in each row
+bool IsTaskContextColumn(idx_t column) {
+	return column == TASK_SNAPSHOT_ID || column == TASK_SCHEMA_ID || column == TASK_METADATA || column == TASK_SCHEMA;
+}
+
+TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type, bool call_context) {
 	TaskLayout result;
 	std::map<std::string, idx_t> indexes;
 	for (idx_t i = 0; i < task_type.GetStructChildCount(); i++) {
@@ -3166,7 +3165,7 @@ TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type) {
 		std::string name = TASK_COLUMNS[c][0];
 		auto entry = indexes.find(name);
 		if (entry == indexes.end()) {
-			if (c == TASK_ROW_FILTER || c == TASK_PARTITION_VALUES) {
+			if (c == TASK_ROW_FILTER || c == TASK_PARTITION_VALUES || (call_context && IsTaskContextColumn(c))) {
 				result.fields.push_back(NO_TASK_FIELD);
 				continue;
 			}
@@ -3184,9 +3183,11 @@ TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type) {
 		}
 		result.fields.push_back(entry->second);
 	}
-	result.schema_type.emplace(task_type.GetStructChildType(result.fields[TASK_SCHEMA]));
-	if (result.schema_type->GetStructChildCount() == 0) {
-		throw BinderException("iceberg_scan_tasks schema must contain at least one column");
+	if (result.fields[TASK_SCHEMA] != NO_TASK_FIELD) {
+		result.schema_type.emplace(task_type.GetStructChildType(result.fields[TASK_SCHEMA]));
+		if (result.schema_type->GetStructChildCount() == 0) {
+			throw BinderException("iceberg_scan_tasks schema must contain at least one column");
+		}
 	}
 	auto partition_type = task_type.GetStructChildType(result.fields[TASK_PARTITION_CONSTANTS]);
 	std::set<int32_t> ids;
@@ -3229,7 +3230,7 @@ struct TaskMetadata {
 };
 
 void ReadTaskMetadata(Factory &factory, const std::string &json, const Value &schema_id, const Value &snapshot_id,
-                      const LogicalType &schema_type, TaskMetadata &result) {
+                      const std::optional<LogicalType> &schema_type, TaskMetadata &result) {
 	using namespace duckdb_yyjson; // NOLINT
 	auto doc = yyjson_read(json.data(), json.size(), YYJSON_READ_NOFLAG);
 	if (doc) {
@@ -3261,7 +3262,7 @@ void ReadTaskMetadata(Factory &factory, const std::string &json, const Value &sc
 		throw InvalidInputException("iceberg_scan_tasks schema_id is absent from the metadata");
 	}
 	result.schema = &schema->second;
-	if (factory.ParseType(SchemaStructSQL(*result.schema)) != schema_type) {
+	if (schema_type && factory.ParseType(SchemaStructSQL(*result.schema)) != *schema_type) {
 		throw InvalidInputException("iceberg_scan_tasks schema column does not match the selected metadata schema");
 	}
 	if (!snapshot_id.IsNull() && !result.metadata.FindSnapshot(GetInt(snapshot_id, 0))) {
@@ -3338,41 +3339,79 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 	    list_type.GetListChildType().GetTypeId() != LogicalTypeId::STRUCT) {
 		throw BinderException("iceberg_scan_tasks requires a list of task structs");
 	}
-	auto layout = BindTaskLayout(factory, list_type.GetListChildType());
+	// the shared context of the tasks, which the call may give once instead of in each row
+	std::optional<Value> call_metadata, call_schema_id, call_snapshot_id;
+	std::optional<LogicalType> call_schema_type;
+	for (idx_t i = 1; i < input.GetArgCount(); i++) {
+		auto name = Lower(input.GetArgName(i));
+		if (name == "metadata") {
+			call_metadata = input.GetConstantArgument(i);
+		} else if (name == "schema_id") {
+			call_schema_id = input.GetConstantArgument(i);
+		} else if (name == "snapshot_id") {
+			call_snapshot_id = input.GetConstantArgument(i);
+		} else if (name == "schema") {
+			call_schema_type = input.GetArgType(i);
+			if (call_schema_type->GetTypeId() != LogicalTypeId::STRUCT) {
+				throw BinderException("iceberg_scan_tasks schema must be a STRUCT value");
+			}
+		}
+	}
+	bool call_context = call_metadata || call_schema_id || call_snapshot_id || call_schema_type;
+	if (call_context && (!call_metadata || !call_schema_id || call_metadata->IsNull() || call_schema_id->IsNull())) {
+		throw InvalidInputException("iceberg_scan_tasks call context requires non-NULL metadata and schema_id");
+	}
+	auto layout = BindTaskLayout(factory, list_type.GetListChildType(), call_context);
 	auto tasks = input.GetConstantArgument(0);
 	auto task_count = tasks.IsNull() ? 0 : tasks.GetChildCount();
 
 	std::optional<TaskMetadata> shared;
+	auto json_type = factory.ParseType("JSON");
+	if (call_context) {
+		auto json = call_metadata->Cast(factory, json_type).ToText();
+		auto snapshot_id =
+		    call_snapshot_id ? std::move(*call_snapshot_id) : Value::CreateNull(factory, factory.ParseType("BIGINT"));
+		shared.emplace();
+		ReadTaskMetadata(factory, json, *call_schema_id, snapshot_id, call_schema_type, *shared);
+		shared->json = std::move(json);
+		if (call_schema_type) {
+			layout.schema_type.emplace(std::move(*call_schema_type));
+		} else {
+			layout.schema_type.emplace(factory.ParseType(SchemaStructSQL(*shared->schema)));
+		}
+	}
 	std::map<std::string, bool> validated_filters;
 	IcebergOptions options;
 	bool exact_count = true;
 	idx_t cardinality = 0;
 	ScanData data;
-	auto json_type = factory.ParseType("JSON");
-	auto add_task = [&](const Value &task) {
+	for (idx_t t = 0; t < task_count; t++) {
+		auto task = tasks.GetChild(t);
 		if (task.IsNull()) {
 			throw InvalidInputException("iceberg_scan_tasks requires non-NULL task structs");
 		}
-		auto schema_id = TaskValue(factory, task, layout, TASK_SCHEMA_ID, true);
-		auto snapshot_id = TaskValue(factory, task, layout, TASK_SNAPSHOT_ID, true);
-		auto metadata_value = TaskValue(factory, task, layout, TASK_METADATA, true);
-		if (metadata_value.IsNull() || schema_id.IsNull()) {
-			throw InvalidInputException("iceberg_scan_tasks metadata and schema_id cannot be NULL");
-		}
-		auto json = metadata_value.Cast(factory, json_type).ToText();
-		auto snapshot_text = snapshot_id.IsNull() ? std::string() : snapshot_id.ToText();
-		if (shared) {
-			if (json != shared->json || schema_id.ToText() != shared->schema_id ||
-			    snapshot_text != shared->snapshot_id) {
-				throw InvalidInputException(
-				    "iceberg_scan_tasks requires one metadata document, schema ID, and snapshot ID");
+		if (!call_context) {
+			auto schema_id = TaskValue(factory, task, layout, TASK_SCHEMA_ID, true);
+			auto snapshot_id = TaskValue(factory, task, layout, TASK_SNAPSHOT_ID, true);
+			auto metadata_value = TaskValue(factory, task, layout, TASK_METADATA, true);
+			if (metadata_value.IsNull() || schema_id.IsNull()) {
+				throw InvalidInputException("iceberg_scan_tasks metadata and schema_id cannot be NULL");
 			}
-		} else {
-			shared.emplace();
-			ReadTaskMetadata(factory, json, schema_id, snapshot_id, *layout.schema_type, *shared);
-			shared->json = std::move(json);
-			shared->schema_id = schema_id.ToText();
-			shared->snapshot_id = snapshot_text;
+			auto json = metadata_value.Cast(factory, json_type).ToText();
+			auto snapshot_text = snapshot_id.IsNull() ? std::string() : snapshot_id.ToText();
+			if (shared) {
+				if (json != shared->json || schema_id.ToText() != shared->schema_id ||
+				    snapshot_text != shared->snapshot_id) {
+					throw InvalidInputException(
+					    "iceberg_scan_tasks requires one metadata document, schema ID, and snapshot ID");
+				}
+			} else {
+				shared.emplace();
+				ReadTaskMetadata(factory, json, schema_id, snapshot_id, layout.schema_type, *shared);
+				shared->json = std::move(json);
+				shared->schema_id = schema_id.ToText();
+				shared->snapshot_id = snapshot_text;
+			}
 		}
 		auto &metadata = shared->metadata;
 		auto &schema = *shared->schema;
@@ -3449,30 +3488,13 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		}
 		FoldDeletes(factory, options, metadata.location, metadata, schema, data_file, positional, equality, row_filter,
 		            constants, file, exact_count);
+		// the counts of a task are its caller's: summed up to the largest BIGINT, and never an upper bound
+		auto max_count = static_cast<idx_t>(std::numeric_limits<int64_t>::max());
+		auto file_count = static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
+		cardinality = file_count > max_count - cardinality ? max_count : cardinality + file_count;
 		data.files.push_back(std::move(file));
-	};
-	for (idx_t t = 0; t < task_count; t++) {
-		auto task = tasks.GetChild(t);
-		// the estimate sums the usable counts of the tasks, up to the largest BIGINT, and is never an upper bound
-		auto count = task.IsNull() || layout.fields[TASK_RECORD_COUNT] == NO_TASK_FIELD
-		                 ? Value::CreateNull(factory, factory.ParseType("BIGINT"))
-		                 : task.GetChild(layout.fields[TASK_RECORD_COUNT]);
-		if (!count.IsNull() && count.Get<int64_t>() > 0) {
-			auto max_count = static_cast<idx_t>(std::numeric_limits<int64_t>::max());
-			auto file_count = static_cast<idx_t>(count.Get<int64_t>());
-			cardinality = file_count > max_count - cardinality ? max_count : cardinality + file_count;
-		}
-		// an invalid task fails the scan when it starts, so that planning still sees the others
-		if (data.task_error) {
-			continue;
-		}
-		try {
-			add_task(task);
-		} catch (...) {
-			data.task_error = std::current_exception();
-		}
 	}
-	if (shared && shared->schema) {
+	if (shared) {
 		data.schema = *shared->schema;
 		data.specs = shared->metadata.partition_specs;
 		if (!data.files.empty()) {
@@ -3997,8 +4019,14 @@ void RegisterScanFunctions(Extension &extension, Factory &factory) {
 	extension.Register(plan_capture);
 
 	auto scan_tasks = MakeScanFunction(factory, "iceberg_scan_tasks");
-	scan_tasks.WithSignature(
-	    [&](FunctionSignature &signature) { signature.AddParameter(factory.CreateType(LogicalTypeId::ANY)); });
+	scan_tasks.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.CreateType(LogicalTypeId::ANY));
+		// the shared context of tasks that do not carry it in their rows
+		signature.AddTypedKwarg("options", "snapshot_id", factory.ParseType("BIGINT"));
+		signature.AddTypedKwarg("options", "schema_id", factory.ParseType("INTEGER"));
+		signature.AddTypedKwarg("options", "metadata", factory.CreateType(LogicalTypeId::ANY));
+		signature.AddTypedKwarg("options", "schema", factory.CreateType(LogicalTypeId::ANY));
+	});
 	scan_tasks.SetBindCallback(ScanTasksBind);
 	extension.Register(scan_tasks);
 
