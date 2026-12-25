@@ -734,6 +734,10 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	IcebergTableMetadata metadata;
 	metadata.metadata_json = json;
 	metadata.format_version = static_cast<int32_t>(GetRequiredInt(root, "format-version", "TableMetadata"));
+	if (metadata.format_version < 1) {
+		throw InvalidConfigurationException("'format-version' " + std::to_string(metadata.format_version) +
+		                                    " in the metadata.json file is not a valid Iceberg format version");
+	}
 	if (metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
 		throw NotImplementedException("Iceberg format-version " + std::to_string(metadata.format_version) +
 		                              " is not supported, the highest supported version is " +
@@ -756,7 +760,14 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		                              "(encryption-keys is not empty)");
 	}
 	metadata.table_uuid = GetOptString(root, "table-uuid").value_or("");
-	metadata.location = GetOptString(root, "location").value_or("");
+	auto location = GetOptString(root, "location");
+	if (!location) {
+		throw InvalidConfigurationException("'location' field is missing from the metadata.json file");
+	}
+	metadata.location = *location;
+	if (!GetOptInt(root, "last-updated-ms")) {
+		throw InvalidConfigurationException("'last-updated-ms' field is missing from the metadata.json file");
+	}
 	metadata.last_sequence_number = GetOptInt(root, "last-sequence-number").value_or(0);
 	metadata.next_row_id = GetOptInt(root, "next-row-id");
 	metadata.last_column_id = static_cast<int32_t>(GetOptInt(root, "last-column-id").value_or(0));
@@ -766,6 +777,10 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		size_t idx, max;
 		yyjson_val *schema;
 		yyjson_arr_foreach(schemas, idx, max, schema) {
+			if (!GetOptInt(schema, "schema-id")) {
+				throw InvalidConfigurationException(
+				    "'schema-id' field is missing from a schema in the metadata.json file");
+			}
 			auto parsed = ParseSchema(schema);
 			metadata.schemas[parsed.schema_id] = std::move(parsed);
 		}
@@ -785,7 +800,12 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		size_t idx, max;
 		yyjson_val *spec;
 		yyjson_arr_foreach(specs, idx, max, spec) {
-			auto spec_id = static_cast<int32_t>(GetOptInt(spec, "spec-id").value_or(0));
+			auto spec_id_value = GetOptInt(spec, "spec-id");
+			if (!spec_id_value) {
+				throw InvalidConfigurationException(
+				    "'spec-id' field is missing from a partition spec in the metadata.json file");
+			}
+			auto spec_id = static_cast<int32_t>(*spec_id_value);
 			metadata.partition_specs[spec_id] = ParsePartitionSpec(Get(spec, "fields"), spec_id);
 		}
 	} else if (auto spec = Get(root, "partition-spec")) {

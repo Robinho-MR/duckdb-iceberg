@@ -1,6 +1,7 @@
 #include "iceberg_v2.hpp"
 
 #include <cmath>
+#include <cstdlib>
 
 namespace iceberg_v2 {
 
@@ -129,7 +130,16 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 		}
 	}
 	auto format_version = keys.find("format-version");
-	if ((format_version != keys.end() && format_version->second != "1") || keys.count("partition-spec-id")) {
+	if (format_version != keys.end() && format_version->second != "1") {
+		if (std::atoll(format_version->second.c_str()) <= metadata.format_version) {
+			return;
+		}
+		// the entries are read by the table's format version, which lacks the fields of a newer manifest
+		throw InvalidConfigurationException("Manifest file has format-version " + format_version->second +
+		                                    ", which is newer than the table's format-version " +
+		                                    std::to_string(metadata.format_version));
+	}
+	if (keys.count("partition-spec-id")) {
 		return;
 	}
 	auto prefix = "Manifest '" + manifest.manifest_path + "'";
