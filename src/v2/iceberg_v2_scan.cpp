@@ -2583,11 +2583,25 @@ std::string PathArgument(FunctionBindInput &input) {
 	return value.ToText();
 }
 
+//! The file_row_number option adds the position of each row in its data file as a column, as read_parquet's does
+static void ForwardFileRowNumber(TableFunction::BindInput &input) {
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		if (Lower(input.GetArgName(i)) != "file_row_number") {
+			continue;
+		}
+		auto value = input.GetConstantArgument(i);
+		if (!value.IsNull() && value.Get<bool>()) {
+			input.SetReaderOption("file_row_number", value);
+		}
+	}
+}
+
 void IcebergScanBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
 	auto options = IcebergOptions::FromArguments(input);
 	auto table = ResolveTableMetadata(context, PathArgument(input), options);
 	BindScan(input, table, options);
+	ForwardFileRowNumber(input);
 }
 
 //===--------------------------------------------------------------------===//
@@ -3682,6 +3696,7 @@ void RegisterScanFunctions(Extension &extension, Factory &factory) {
 	scan.WithSignature([&](FunctionSignature &signature) {
 		signature.AddParameter(factory.ParseType("VARCHAR"));
 		AddIcebergOptions(signature, factory, true);
+		signature.AddTypedKwarg("options", "file_row_number", factory.ParseType("BOOLEAN"));
 	});
 	scan.SetBindCallback(IcebergScanBind);
 	extension.Register(scan);
