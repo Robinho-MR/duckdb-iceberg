@@ -194,7 +194,13 @@ IcebergSnapshotScan IcebergResolvedTable::GetSnapshot(const IcebergOptions &opti
 		}
 		break;
 	}
-	result.schema_id = result.snapshot->schema_id.value_or(metadata.current_schema_id);
+	// time travel reads with the schema the snapshot was written with
+	if (!result.snapshot->schema_id) {
+		throw InvalidConfigurationException("Snapshot " + std::to_string(result.snapshot->snapshot_id) +
+		                                    " doesn't record its 'schema-id', so the schema it was written with is "
+		                                    "unknown");
+	}
+	result.schema_id = *result.snapshot->schema_id;
 	return result;
 }
 
@@ -441,7 +447,7 @@ IcebergPartitionSpec ParsePartitionSpec(yyjson_val *fields, int32_t spec_id) {
 	return spec;
 }
 
-IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version, int32_t current_schema_id) {
+IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version) {
 	IcebergSnapshot snapshot;
 	snapshot.snapshot_id = GetRequiredInt(json, "snapshot-id", "Snapshot");
 	snapshot.parent_snapshot_id = GetOptInt(json, "parent-snapshot-id");
@@ -463,8 +469,11 @@ IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version, int32_t 
 	} else {
 		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
 	}
+	// optional in every format version: a snapshot may not record the schema it was written with
 	auto schema_id = GetOptInt(json, "schema-id");
-	snapshot.schema_id = static_cast<int32_t>(schema_id.value_or(current_schema_id));
+	if (schema_id) {
+		snapshot.schema_id = static_cast<int32_t>(*schema_id);
+	}
 	if (auto summary = Get(json, "summary")) {
 		size_t idx, max;
 		yyjson_val *key, *value;
@@ -486,6 +495,18 @@ IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version, int32_t 
 }
 
 } // namespace
+
+std::optional<IcebergPartitionSpec> ParsePartitionSpecFields(const std::string &json) {
+	try {
+		JsonDocument document(json);
+		if (!yyjson_is_arr(document.Root())) {
+			return std::nullopt;
+		}
+		return ParsePartitionSpec(document.Root(), 0);
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+}
 
 namespace {
 
@@ -839,7 +860,7 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		size_t idx, max;
 		yyjson_val *snapshot;
 		yyjson_arr_foreach(snapshots, idx, max, snapshot) {
-			metadata.snapshots.push_back(ParseSnapshot(snapshot, metadata.format_version, metadata.current_schema_id));
+			metadata.snapshots.push_back(ParseSnapshot(snapshot, metadata.format_version));
 		}
 	}
 	if (auto log = Get(root, "snapshot-log")) {

@@ -100,6 +100,70 @@ std::optional<int64_t> RowInt(const NamedRows &rows, idx_t row, const std::strin
 	return OptInt(rows.rows[row][*column]);
 }
 
+//! Whether two specs have the same fields, with the same partition field ids
+bool SamePartitionSpecFields(const IcebergPartitionSpec &a, const IcebergPartitionSpec &b) {
+	if (a.fields.size() != b.fields.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < a.fields.size(); i++) {
+		auto &left = a.fields[i];
+		auto &right = b.fields[i];
+		if (left.source_id != right.source_id || left.transform != right.transform || left.name != right.name ||
+		    left.field_id != right.field_id) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! A v1 manifest may lack 'format-version' and 'partition-spec-id': it is read with the spec of the table whose fields
+//! match its own 'partition-spec', normally the spec the manifest list records for it
+void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadata, const std::string &path,
+                           IcebergManifest &manifest) {
+	auto connection = context.ConnectInTransaction();
+	std::map<std::string, std::string> keys;
+	for (auto &row : FetchAll(
+	         connection.Execute("SELECT key::VARCHAR, value::VARCHAR FROM avro_metadata(" + SQLString(path) + ")"))) {
+		if (!row[0].IsNull() && !row[1].IsNull()) {
+			keys[row[0].ToText()] = row[1].ToText();
+		}
+	}
+	auto format_version = keys.find("format-version");
+	if ((format_version != keys.end() && format_version->second != "1") || keys.count("partition-spec-id")) {
+		return;
+	}
+	auto prefix = "Manifest '" + manifest.manifest_path + "'";
+	auto spec_json = keys.find("partition-spec");
+	if (spec_json == keys.end()) {
+		throw InvalidConfigurationException(prefix + " has invalid Avro key-value metadata, 'partition-spec' is missing");
+	}
+	auto manifest_spec = ParsePartitionSpecFields(spec_json->second);
+	if (!manifest_spec) {
+		throw InvalidConfigurationException(
+		    prefix + " has Avro key-value metadata field 'partition-spec' that is not a JSON array of partition fields");
+	}
+	auto listed = metadata.partition_specs.find(manifest.partition_spec_id);
+	if (listed != metadata.partition_specs.end() && SamePartitionSpecFields(*manifest_spec, listed->second)) {
+		return;
+	}
+	std::optional<int32_t> matching;
+	for (auto &entry : metadata.partition_specs) {
+		if (!SamePartitionSpecFields(*manifest_spec, entry.second)) {
+			continue;
+		}
+		if (matching) {
+			throw InvalidConfigurationException(prefix + " has no 'partition-spec-id', and its 'partition-spec' "
+			                                             "matches more than one partition spec of the table");
+		}
+		matching = entry.first;
+	}
+	if (!matching) {
+		throw InvalidConfigurationException(
+		    prefix + " has no 'partition-spec-id', and its 'partition-spec' doesn't match any partition spec of the table");
+	}
+	manifest.partition_spec_id = *matching;
+}
+
 std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergResolvedTable &table,
                                               const IcebergSnapshot &snapshot, const IcebergOptions &options) {
 	auto &metadata = table.metadata;
@@ -111,6 +175,7 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 			manifest.manifest_path = path;
 			manifest.partition_spec_id = metadata.default_spec_id;
 			manifest.added_snapshot_id = snapshot.snapshot_id;
+			ResolveV1ManifestSpec(context, metadata, options.ResolvePath(table.table_location, path), manifest);
 			result.push_back(std::move(manifest));
 		}
 		return result;
@@ -172,6 +237,11 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 				}
 				manifest.partitions.push_back(std::move(summary));
 			}
+		}
+		// only a v1 manifest list lists v1 manifests
+		if (!rows.Find("sequence_number")) {
+			ResolveV1ManifestSpec(context, metadata,
+			                      options.ResolvePath(table.table_location, manifest.manifest_path), manifest);
 		}
 		result.push_back(std::move(manifest));
 	}

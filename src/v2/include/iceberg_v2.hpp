@@ -262,6 +262,9 @@ struct IcebergResolvedTable {
 
 //! Parses table metadata JSON
 IcebergTableMetadata ParseTableMetadata(const std::string &json);
+//! The fields of a partition spec from the JSON array a v1 manifest stores as its 'partition-spec'; nullopt when it is
+//! not one. The spec id is 0.
+std::optional<IcebergPartitionSpec> ParsePartitionSpecFields(const std::string &json);
 //! The path of the metadata file of a table location
 std::string GetMetadataPath(Context &context, const std::string &path, const IcebergOptions &options);
 //! Reads the metadata of the table at a path (a table directory or a metadata
