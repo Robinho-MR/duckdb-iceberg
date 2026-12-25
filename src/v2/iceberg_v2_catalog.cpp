@@ -610,6 +610,8 @@ struct StagedSnapshot {
 	int64_t removed_data_files = 0;
 	int64_t removed_rows = 0;
 	int64_t removed_data_size = 0;
+	//! The operation of the snapshot, when it isn't the one its files imply
+	std::string operation;
 	//! The manifests of the parent that `manifests` holds rewritten copies of
 	std::set<std::string> replaced_manifests;
 	//! The manifest list, written for the parent the snapshot was last staged on
@@ -647,6 +649,10 @@ struct PendingTable {
 //! The rows one action of a statement changes: a DELETE or UPDATE, or an action of a MERGE INTO
 struct IcebergRowChangePart {
 	bool update = false;
+	//! The table's write mode for the statement is copy-on-write: the files the rows are in are rewritten without them
+	bool copy_on_write = false;
+	//! DELETE, UPDATE or MERGE, for the messages
+	std::string statement;
 	std::vector<std::string> names;
 	std::optional<ColumnDataCollection> rows;
 };
@@ -799,6 +805,8 @@ struct IcebergFileChanges {
 	//! The data sequence number of the data files, when it is not the snapshot's: a rewrite keeps the deletes
 	//! applying that applied to the rows before
 	std::optional<int64_t> data_sequence_number;
+	//! The operation of the snapshot, when it isn't the one its files imply
+	std::string operation;
 };
 
 //! The names of the row identity of a table among the columns of a DELETE or
@@ -806,6 +814,8 @@ struct IcebergFileChanges {
 constexpr const char *FILENAME_COLUMN = "__iceberg_filename";
 constexpr const char *POSITION_COLUMN = "__iceberg_position";
 constexpr const char *ROW_ID_IDENTITY_COLUMN = "__iceberg_row_id";
+//! The sequence number a row a copy-on-write rewrite keeps carries into the new file
+constexpr const char *SEQUENCE_NUMBER_KEEP_COLUMN = "__iceberg_sequence_number";
 
 struct IcebergFileChanges;
 //! Adds a snapshot with the files to a table, in the transaction
@@ -2502,12 +2512,19 @@ struct CopiedFile {
 
 //! Runs a COPY ... (RETURN_STATS) of a query over `rows`, named
 //! `__iceberg_rows` with the column names `names`, into `directory`
-std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql, const ColumnDataCollection *rows,
-                                 const std::vector<std::string> &names, const std::string &directory) {
+//! A collection a statement reads under a name, with the names of its columns
+struct NamedRows {
+	std::string name;
+	const ColumnDataCollection *rows;
+	const std::vector<std::string> *names;
+};
+
+std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql,
+                                 const std::vector<NamedRows> &collections, const std::string &directory) {
 	auto statements = connection.ParseSQL(sql);
 	auto statement = statements.Next();
-	if (rows) {
-		statement.AddCollection("__iceberg_rows", *rows, names);
+	for (auto &collection : collections) {
+		statement.AddCollection(collection.name, *collection.rows, *collection.names);
 	}
 	std::vector<CopiedFile> result;
 	for (auto &stats : FetchAll(connection.Execute(statement))) {
@@ -2532,23 +2549,49 @@ std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql,
 	return result;
 }
 
+std::vector<CopiedFile> CopyRows(Connection &connection, const std::string &sql, const ColumnDataCollection *rows,
+                                 const std::vector<std::string> &names, const std::string &directory) {
+	std::vector<NamedRows> collections;
+	if (rows) {
+		collections.push_back({"__iceberg_rows", rows, &names});
+	}
+	return CopyRows(connection, sql, collections, directory);
+}
+
 //! Writes the rows of `from` (or of the collection `__iceberg_rows`) to new data files of a table, with its default
 //! partition spec, sort order and write properties, `target_file_size` bytes each when set
 std::vector<IcebergDataFileWritten>
 WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, const std::string &directory,
                const std::string &from, const ColumnDataCollection *rows, const std::vector<std::string> &names,
-               std::optional<int64_t> target_file_size = std::nullopt, bool row_ids = false) {
+               std::optional<int64_t> target_file_size = std::nullopt, bool row_ids = false,
+               const std::vector<NamedRows> &collections = {}, bool sequence_numbers = false) {
 	auto write = TableWrite(metadata);
 	auto select = CastToSchema(write.schema);
 	auto copy_options = ParquetWriteOptions(write.schema, write.properties) + ", RETURN_STATS";
-	if (row_ids) {
-		select += ", CAST(" + std::string(ROW_ID_IDENTITY_COLUMN) + " AS BIGINT) AS " + ROW_ID_COLUMN_NAME;
+	// the row lineage of rows that keep it, which the reader then takes from the file
+	auto add_lineage_column = [&](const char *source, const char *column, int32_t field_id) {
+		select += ", CAST(" + std::string(source) + " AS BIGINT) AS " + column;
 		auto field_ids = copy_options.find("FIELD_IDS {");
 		if (field_ids == std::string::npos) {
 			throw InternalException("The data files of an Iceberg table are written without field ids");
 		}
-		copy_options.insert(field_ids + 11, SQLString(ROW_ID_COLUMN_NAME) + ": " + std::to_string(ROW_ID_FIELD_ID) +
-		                                        (write.schema.columns.empty() ? "" : ", "));
+		copy_options.insert(field_ids + 11, SQLString(column) + ": " + std::to_string(field_id) + ", ");
+	};
+	if (sequence_numbers) {
+		add_lineage_column(SEQUENCE_NUMBER_KEEP_COLUMN, LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME,
+		                   LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID);
+	}
+	if (row_ids) {
+		add_lineage_column(ROW_ID_IDENTITY_COLUMN, ROW_ID_COLUMN_NAME, ROW_ID_FIELD_ID);
+	}
+	if (row_ids || sequence_numbers) {
+		// the field ids of the table's columns follow: without any, the separator added last is dropped
+		if (write.schema.columns.empty()) {
+			auto end = copy_options.find(", }");
+			if (end != std::string::npos) {
+				copy_options.erase(end, 2);
+			}
+		}
 	}
 	std::string target;
 	if (write.spec.fields.empty() && !target_file_size) {
@@ -2583,7 +2626,11 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 	auto sql =
 	    "COPY (SELECT " + select + " FROM " + from + order_by + ") TO " + SQLString(target) + " (" + copy_options + ")";
 	std::vector<IcebergDataFileWritten> result;
-	for (auto &copied : CopyRows(connection, sql, rows, names, directory)) {
+	std::vector<NamedRows> named = collections;
+	if (rows) {
+		named.push_back({"__iceberg_rows", rows, &names});
+	}
+	for (auto &copied : CopyRows(connection, sql, named, directory)) {
 		copied.file.partition = PartitionValues(write.spec, write.schema, copied.statistics, copied.partition_keys,
 		                                        static_cast<idx_t>(copied.file.record_count));
 		result.push_back(std::move(copied.file));
@@ -2660,8 +2707,10 @@ private:
 //! for them, and data files with the new rows of an update
 class IcebergRestRowChange : public VirtualTableModification {
 public:
-	IcebergRestRowChange(IcebergRestTable &table, VirtualTableEntry::ModifyBeginInput &input)
-	    : table(table), update(input.GetKind() == VirtualTableEntry::Modification::UPDATE_ROWS) {
+	IcebergRestRowChange(IcebergRestTable &table, VirtualTableEntry::ModifyBeginInput &input, bool copy_on_write,
+	                     std::string statement)
+	    : table(table), update(input.GetKind() == VirtualTableEntry::Modification::UPDATE_ROWS),
+	      copy_on_write(copy_on_write), statement(std::move(statement)) {
 		// as the original's PlanDelete, which plans every delete and update this way, and logs when the optimizer
 		// removed the scan of the table
 		if (!input.SourceScansTarget()) {
@@ -2700,6 +2749,8 @@ public:
 		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 		IcebergRowChangePart part;
 		part.update = update;
+		part.copy_on_write = copy_on_write;
+		part.statement = statement;
 		part.names = std::move(names);
 		part.rows = std::move(rows);
 		table.EndStatementChange(input.GetContext(), transaction, std::move(part), {});
@@ -2708,6 +2759,8 @@ public:
 private:
 	IcebergRestTable &table;
 	bool update;
+	bool copy_on_write;
+	std::string statement;
 	std::vector<std::string> names;
 	std::vector<LogicalType> types;
 	std::mutex lock;
@@ -2736,13 +2789,22 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	if (input.GetKind() != Modification::INSERT_ROWS) {
 		auto &metadata = loaded->table.metadata;
 		CheckWritable(metadata, name);
-		// DuckDB writes positional delete files only, which a copy-on-write table refuses. The actions of a MERGE INTO
-		// follow write.merge.mode instead of the modes of the statements they are.
-		auto mode_property = input.GetStatementType() == StatementType::MERGE_INTO ? "write.merge.mode"
-		                     : input.GetKind() == Modification::DELETE_ROWS        ? "write.delete.mode"
-		                                                                           : "write.update.mode";
+		// The actions of a MERGE INTO follow write.merge.mode instead of the modes of the statements they are.
+		auto merge = input.GetStatementType() == StatementType::MERGE_INTO;
+		auto mode_property = merge                                          ? "write.merge.mode"
+		                     : input.GetKind() == Modification::DELETE_ROWS ? "write.delete.mode"
+		                                                                    : "write.update.mode";
+		std::string statement = merge ? "MERGE" : input.GetKind() == Modification::DELETE_ROWS ? "DELETE" : "UPDATE";
 		auto mode = metadata.properties.find(mode_property);
-		if (mode != metadata.properties.end() && !mode->second.empty() && mode->second != "merge-on-read") {
+		auto mode_value = mode == metadata.properties.end() ? std::string() : Lower(mode->second);
+		// copy-on-write rewrites the files the changed rows are in, merge-on-read writes delete files
+		auto copy_on_write = mode_value == "copy-on-write";
+		if (copy_on_write && metadata.format_version >= 4) {
+			throw NotImplementedException("Copy-on-write " + statement +
+			                              " is not supported for Iceberg format-version " +
+			                              std::to_string(metadata.format_version));
+		}
+		if (!copy_on_write && !mode_value.empty() && mode->second != "merge-on-read") {
 			throw NotImplementedException(std::string("Table property '") + mode_property + "' is set to '" +
 			                              mode->second + "' for table " + name +
 			                              ", and only merge-on-read is supported for deletes, updates and "
@@ -2750,7 +2812,7 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 			                              "it with ALTER TABLE " +
 			                              name + " SET ('" + mode_property + "' = 'merge-on-read')");
 		}
-		auto result = std::make_unique<IcebergRestRowChange>(*this, input);
+		auto result = std::make_unique<IcebergRestRowChange>(*this, input, copy_on_write, statement);
 		BeginStatementChange(input.GetContext(), input.GetTransaction().Cast<IcebergRestTransaction>());
 		return std::move(result);
 	}
@@ -2851,7 +2913,9 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	snapshot.timestamp_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	if (staged.removed_data_files > 0 && staged.data_files > 0 && staged.delete_files == 0) {
+	if (!staged.operation.empty()) {
+		snapshot.operation = staged.operation;
+	} else if (staged.removed_data_files > 0 && staged.data_files > 0 && staged.delete_files == 0) {
 		snapshot.operation = "replace";
 	} else if (staged.delete_files == 0 && staged.removed_data_files == 0) {
 		snapshot.operation = "append";
@@ -3175,6 +3239,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	transaction.AddWrittenFiles(TableKey(schema.encoded, name), written);
 	StagedSnapshot staged;
 	staged.snapshot_id = GenerateSnapshotId();
+	staged.operation = changes.operation;
 	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
 	for (auto &file : files) {
 		staged.added_rows += file.record_count;
@@ -3397,7 +3462,101 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		fs.CreateDirectory(directory);
 	}
 	IcebergFileChanges changes;
-	if (metadata.format_version >= 3) {
+	auto copy_on_write = !parts.empty() && parts.front().copy_on_write;
+	if (copy_on_write) {
+		// the files the rows are in are written again without them, read through the table, which applies the
+		// deletes the files have
+		auto &statement = parts.front().statement;
+		std::vector<NamedRows> collections;
+		std::string changed_sql;
+		idx_t changed_rows = 0;
+		for (idx_t i = 0; i < parts.size(); i++) {
+			collections.push_back({"__iceberg_rows_" + std::to_string(i), &*parts[i].rows, &parts[i].names});
+			changed_sql += std::string(i == 0 ? "" : " UNION ALL ") + "SELECT " + FILENAME_COLUMN + ", " +
+			               POSITION_COLUMN + " FROM " + collections.back().name;
+			changed_rows += parts[i].rows->GetRowCount();
+		}
+		auto run = [&](const std::string &sql) {
+			auto statements = connection.ParseSQL(sql);
+			auto query = statements.Next();
+			for (auto &collection : collections) {
+				query.AddCollection(collection.name, *collection.rows, *collection.names);
+			}
+			return FetchAll(connection.Execute(query));
+		};
+		if (statement != "DELETE" && !run("SELECT " + std::string(FILENAME_COLUMN) + ", " + POSITION_COLUMN +
+		                                  " FROM (" + changed_sql + ") GROUP BY ALL HAVING count(*) > 1 LIMIT 1")
+		                                 .empty()) {
+			throw NotImplementedException("The same row was updated multiple times - this is not (yet) supported in "
+			                              "Iceberg. Eliminate duplicate matches prior to running the " +
+			                              statement);
+		}
+		changes.manifests = manifests_ptr;
+		idx_t matched = 0;
+		std::string touched_paths;
+		for (auto &row : run("SELECT m.file_index, count(*) FROM (" + changed_sql + ") r JOIN (VALUES " + paths +
+		                     ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN +
+		                     " = m.scan_path GROUP BY 1 ORDER BY 1")) {
+			auto &data = data_files.at(static_cast<idx_t>(GetInt(row[0])));
+			matched += static_cast<idx_t>(GetInt(row[1]));
+			touched_paths += (touched_paths.empty() ? "" : ", ") +
+			                 SQLString(options.ResolvePath(loaded->table.table_location, data.file->file_path));
+			changes.removed_files[data.manifest->manifest_path].insert(data.file->file_path);
+			// SPEC: a removed data file takes its deletion vector along, and its file-scoped position delete files;
+			// partition-scoped ones may hold deletes of other files and stay
+			for (auto &applied : PositionalDeletesOf(metadata, manifests, *data.manifest, *data.entry)) {
+				auto &delete_file = applied.entry->data_file;
+				auto referenced = SingleReferencedDataFile(delete_file);
+				if (Lower(delete_file.file_format) == "puffin" || (referenced && *referenced == data.file->file_path)) {
+					changes.removed_files[applied.manifest->manifest_path].insert(delete_file.file_path);
+				}
+			}
+		}
+		if (matched != changed_rows) {
+			throw InternalException("The Iceberg table '" + name +
+			                        "' had rows changed in files its snapshot does not list");
+		}
+		// on v3 the kept rows keep their row lineage. A row added earlier in the transaction has none yet: written as
+		// NULL it would take the lineage of the new file, so it is refused
+		auto lineage = HasRowLineage(metadata, metadata.GetSchema(metadata.current_schema_id));
+		std::string lineage_select;
+		if (lineage) {
+			bool pending_snapshot = false;
+			{
+				std::lock_guard<std::mutex> guard(transaction.lock);
+				auto pending = transaction.pending.find(TableKey(GetRestSchema().encoded, name));
+				pending_snapshot = pending != transaction.pending.end() &&
+				                   (pending->second.main_snapshot_id || !pending->second.appends.empty());
+			}
+			auto keep = [&](const char *column) {
+				auto value = "t." + std::string(column);
+				if (!pending_snapshot) {
+					return value;
+				}
+				return "CASE WHEN t." + std::string(ROW_ID_COLUMN_NAME) + " IS NULL OR t." +
+				       LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME + " IS NULL THEN error(" +
+				       SQLString("Copy-on-write " + statement +
+				                 " cannot preserve uncommitted row lineage. Commit the earlier changes to this table "
+				                 "before running the " +
+				                 statement + ".") +
+				       ")::BIGINT ELSE " + value + " END";
+			};
+			lineage_select = ", " + keep(ROW_ID_COLUMN_NAME) + " AS " + ROW_ID_IDENTITY_COLUMN + ", " +
+			                 keep(LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME) + " AS " + SEQUENCE_NUMBER_KEEP_COLUMN;
+		}
+		auto &database = GetRestSchema().GetRestDatabase();
+		auto table_name = SQLIdentifier(database.database_name) + "." +
+		                  SQLIdentifier(std::string(GetRestSchema().GetName())) + "." + SQLIdentifier(name);
+		auto from = "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" +
+		            touched_paths + ") AND NOT EXISTS (SELECT 1 FROM (" + changed_sql + ") r WHERE r." +
+		            FILENAME_COLUMN + " = t.filename AND r." + POSITION_COLUMN + " = t.file_row_number))";
+		for (auto &file : WriteDataFiles(connection, metadata, directory, from, nullptr, {}, std::nullopt, lineage,
+		                                 collections, lineage)) {
+			if (file.record_count > 0) {
+				changes.data_files.push_back(std::move(file));
+			}
+		}
+	} else if (metadata.format_version >= 3) {
 		// one deletion vector for each data file rows are deleted from, with the positions deleted before: it
 		// replaces the deletion vector the file had
 		auto positions_sql =
@@ -3570,6 +3729,9 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 	}
 	for (auto &file : inserted) {
 		changes.data_files.push_back(std::move(file));
+	}
+	if (copy_on_write) {
+		changes.operation = changes.data_files.empty() ? "delete" : "overwrite";
 	}
 	StageChanges(context, transaction, changes);
 }
