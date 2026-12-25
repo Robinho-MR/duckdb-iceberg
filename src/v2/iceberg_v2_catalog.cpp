@@ -717,6 +717,8 @@ public:
 	//! When the transaction began, in milliseconds since the epoch
 	int64_t start_ms = 0;
 	std::mutex lock;
+	//! Held by a function that reads a table and stages a change of it, for calls on several threads of one statement
+	std::mutex update_lock;
 	//! The state of the tables the transaction used, by namespace and name; null when there is no such table
 	std::map<TableKey, std::shared_ptr<LoadedTable>> tables;
 	//! What the transaction changes: updates of tables, or the drop or rename of one table
@@ -6051,6 +6053,209 @@ void RollbackToSnapshotExec(TableFunction::ExecInput &input) {
 }
 
 //===--------------------------------------------------------------------===//
+// iceberg_move_column: moves a column, or a field of a struct, first or before or after a sibling, in a new schema
+//===--------------------------------------------------------------------===//
+enum class ColumnMove : uint8_t { FIRST, BEFORE, AFTER };
+
+struct MoveColumn {
+	std::string name;
+	std::vector<std::string> column_path;
+	ColumnMove move = ColumnMove::FIRST;
+	std::vector<std::string> reference_path;
+};
+
+struct MoveColumnState {
+	bool done = false;
+	int32_t previous_schema_id = 0;
+	int32_t current_schema_id = 0;
+};
+
+//! A column path as ALTER TABLE takes it: 'c', 's.f', 'l.element.f', with double quotes around a name with a dot
+std::vector<std::string> MoveColumnPath(const Value &value, const std::string &argument) {
+	if (value.IsNull()) {
+		throw InvalidInputException("iceberg_move_column: " + argument + " cannot be NULL");
+	}
+	auto text = value.ToText();
+	auto error = [&]() {
+		return InvalidInputException("iceberg_move_column: " + argument + " '" + text + "' is not a column name");
+	};
+	std::vector<std::string> result;
+	std::string current;
+	bool quoted = false;
+	for (idx_t i = 0; i < text.size(); i++) {
+		auto c = text[i];
+		if (c == '"') {
+			if (quoted && i + 1 < text.size() && text[i + 1] == '"') {
+				current += '"';
+				i++;
+			} else {
+				quoted = !quoted;
+			}
+		} else if (c == '.' && !quoted) {
+			if (current.empty()) {
+				throw error();
+			}
+			result.push_back(std::move(current));
+			current.clear();
+		} else {
+			current += c;
+		}
+	}
+	if (quoted || current.empty()) {
+		throw error();
+	}
+	result.push_back(std::move(current));
+	return result;
+}
+
+void MoveColumnBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	MoveColumn bind;
+	if (input.GetConstantArgument(0).IsNull()) {
+		throw InvalidInputException("iceberg_move_column: table_name cannot be NULL");
+	}
+	bind.name = input.GetConstantArgument(0).ToText();
+	bind.column_path = MoveColumnPath(input.GetConstantArgument(1), "column_name");
+	idx_t moves = 0;
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		auto option = Lower(input.GetArgName(i));
+		if (option.empty()) {
+			continue;
+		}
+		auto value = input.GetConstantArgument(i);
+		moves++;
+		if (option == "first") {
+			if (value.IsNull()) {
+				throw InvalidInputException("iceberg_move_column: 'first' cannot be NULL");
+			}
+			if (!value.Get<bool>()) {
+				throw InvalidInputException("iceberg_move_column: 'first' cannot be false");
+			}
+			bind.move = ColumnMove::FIRST;
+		} else if (option == "before" || option == "after") {
+			bind.move = option == "before" ? ColumnMove::BEFORE : ColumnMove::AFTER;
+			bind.reference_path = MoveColumnPath(value, "'" + option + "'");
+		} else {
+			throw InternalException("iceberg_move_column: unhandled named parameter '" + option + "'");
+		}
+	}
+	if (moves != 1) {
+		throw InvalidInputException("iceberg_move_column: exactly one of 'first', 'after' and 'before' must be given");
+	}
+	auto object = RequireCatalogTable(context, bind.name, "iceberg_move_column");
+	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
+	input.AddResultColumn("previous_schema_id", factory.ParseType("INTEGER"));
+	input.AddResultColumn("current_schema_id", factory.ParseType("INTEGER"));
+	input.SetBindData<MoveColumn>(std::move(bind));
+}
+
+//! The position of the field of an id among its siblings
+std::optional<idx_t> FieldIndex(const std::vector<IcebergColumn> &fields, int32_t id) {
+	for (idx_t i = 0; i < fields.size(); i++) {
+		if (fields[i].id == id) {
+			return i;
+		}
+	}
+	return std::nullopt;
+}
+
+//! Stages a schema with the column moved, unless it stands there already
+void MoveColumnInit(TableFunction::InitGlobalInput &input) {
+	auto &context = input.GetContext();
+	auto &bind = input.GetBindData<MoveColumn>();
+	auto object = FindCatalogObject(context, bind.name, true);
+	if (!object || !object->loaded) {
+		throw CatalogError("Table with name " + bind.name + " does not exist!");
+	}
+	auto &transaction = *object->transaction;
+	// several calls in one statement run on different threads: each one reads the schema the one before staged
+	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+	auto key = TableKey(object->schema->encoded, object->name);
+	auto current = transaction.GetState(key, object->loaded);
+	auto &metadata = current->table.metadata;
+	auto schema = metadata.GetSchema(metadata.current_schema_id);
+	MoveColumnState state;
+	state.previous_schema_id = metadata.current_schema_id;
+	state.current_schema_id = metadata.current_schema_id;
+	ThrowIfMapKey(schema, bind.column_path);
+	auto path_name = DottedPath(bind.column_path);
+	auto column = TryFindField(schema, bind.column_path);
+	if (!column) {
+		throw InvalidInputException("Cannot move missing column: " + path_name);
+	}
+	auto column_id = column->id;
+	std::optional<int32_t> reference_id;
+	if (bind.move != ColumnMove::FIRST) {
+		auto direction = bind.move == ColumnMove::BEFORE ? "before" : "after";
+		auto reference = TryFindField(schema, bind.reference_path);
+		if (!reference) {
+			throw InvalidInputException("Cannot move " + path_name + " " + direction +
+			                            " missing column: " + DottedPath(bind.reference_path));
+		}
+		if (reference->id == column_id) {
+			throw InvalidInputException("Cannot move " + path_name + " " + direction + " itself");
+		}
+		reference_id = reference->id;
+	}
+	// the siblings of the column: the fields of the struct it is in, or the columns of the table
+	auto *siblings = &schema.columns;
+	if (bind.column_path.size() > 1) {
+		auto parent = TryFindField(schema, std::vector<std::string>(bind.column_path.begin(), bind.column_path.end() - 1));
+		if (parent->type != "struct") {
+			throw InvalidInputException("Cannot move " + path_name + ": its parent is not a struct (type: " +
+			                            DuckDBType(context.GetFactory(), *parent).ToText() + ")");
+		}
+		siblings = &parent->children;
+	}
+	auto from = *FieldIndex(*siblings, column_id);
+	idx_t to = 0;
+	if (reference_id) {
+		auto reference_index = FieldIndex(*siblings, *reference_id);
+		if (!reference_index) {
+			throw InvalidInputException("Cannot move " + path_name + " to a different struct");
+		}
+		// where the reference stands once the column is taken out
+		auto position = *reference_index > from ? *reference_index - 1 : *reference_index;
+		to = bind.move == ColumnMove::BEFORE ? position : position + 1;
+	}
+	auto field = std::move((*siblings)[from]);
+	siblings->erase(siblings->begin() + static_cast<std::ptrdiff_t>(from));
+	siblings->insert(siblings->begin() + static_cast<std::ptrdiff_t>(to), std::move(field));
+	if (SchemaToJSON(schema) != SchemaToJSON(metadata.GetSchema(metadata.current_schema_id))) {
+		// a move back to an earlier order only sets the current schema: the commit asserts the schema it replaces,
+		// which a schema change another writer committed meanwhile would otherwise be undone by
+		auto updates = SchemaChangeUpdates(metadata, schema, metadata.last_column_id);
+		for (auto &update : SchemaPropertyUpdates(context, metadata, schema, object->name)) {
+			updates.push_back(std::move(update));
+		}
+		transaction.StageUpdates(*object->schema, object->name, object->loaded,
+		                         {"{\"type\": \"assert-current-schema-id\", \"current-schema-id\": " +
+		                          std::to_string(metadata.current_schema_id) + "}"},
+		                         updates);
+		state.current_schema_id = transaction.GetState(key, object->loaded)->table.metadata.current_schema_id;
+	}
+	input.SetGlobalState<MoveColumnState>(state);
+}
+
+void MoveColumnExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<MoveColumnState>();
+	auto chunk = input.GetOutputChunk();
+	if (state.done) {
+		chunk.GetVector(0).SetSize(0);
+		chunk.GetVector(1).SetSize(0);
+		return;
+	}
+	state.done = true;
+	auto &factory = input.GetContext().GetFactory();
+	for (idx_t i = 0; i < 2; i++) {
+		auto output = chunk.GetVector(i);
+		output.SetSize(1);
+		output.SetValue(0, Value::Create(factory, i == 0 ? state.previous_schema_id : state.current_schema_id));
+	}
+}
+
+//===--------------------------------------------------------------------===//
 // iceberg_rewrite_data_files: compacts small and large data files into files of the target size, in a `replace`
 // snapshot. The candidates are picked as Spark's SizeBasedFileRewriter picks them.
 //===--------------------------------------------------------------------===//
@@ -6551,6 +6756,20 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 	rollback.SetInitGlobalCallback(RollbackToSnapshotInit);
 	rollback.SetExecCallback(RollbackToSnapshotExec);
 	extension.Register(rollback);
+
+	auto move = TableFunction::Create(factory);
+	move.SetName("iceberg_move_column");
+	move.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddTypedKwarg("options", "first", factory.ParseType("BOOLEAN"));
+		signature.AddTypedKwarg("options", "after", factory.ParseType("VARCHAR"));
+		signature.AddTypedKwarg("options", "before", factory.ParseType("VARCHAR"));
+	});
+	move.SetBindCallback(MoveColumnBind);
+	move.SetInitGlobalCallback(MoveColumnInit);
+	move.SetExecCallback(MoveColumnExec);
+	extension.Register(move);
 
 	auto rewrite = TableFunction::Create(factory);
 	rewrite.SetName("iceberg_rewrite_data_files");
