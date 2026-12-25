@@ -583,6 +583,12 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 			throw InvalidConfigurationException("snapshot.sequence_number is not set");
 		}
 		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			// as Iceberg Java's ignoreDeleted: a manifest whose counts prove it holds only DELETED entries adds no
+			// file to the scan, and is not read
+			if (manifest.added_files_count && manifest.existing_files_count && *manifest.added_files_count == 0 &&
+			    *manifest.existing_files_count == 0) {
+				continue;
+			}
 			if (manifest.content == ManifestContent::DELETES) {
 				plan.delete_manifests.push_back(std::move(manifest));
 			} else {
