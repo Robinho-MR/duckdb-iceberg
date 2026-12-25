@@ -59,6 +59,19 @@ void CheckDefaultFormatVersion(CustomOption::UpdateInput &input) {
 	}
 }
 
+void CheckPartitionOverwriteMode(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	if (value.IsNull()) {
+		throw InvalidConfigurationException(
+		    "'iceberg_partition_overwrite_mode' must be 'static' or 'dynamic', got NULL");
+	}
+	auto mode = Lower(value.ToText());
+	if (mode != "static" && mode != "dynamic") {
+		throw InvalidConfigurationException("'iceberg_partition_overwrite_mode' must be 'static' or 'dynamic', got '" +
+		                                    value.ToText() + "'");
+	}
+}
+
 void RegisterOption(Extension &extension, Factory &factory, const std::string &name, const std::string &type,
                     const Value &default_value, const std::string &description, bool global_only = false,
                     CustomOption::UpdateCallback update = nullptr) {
@@ -132,6 +145,13 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "DANGEROUS TESTING-ONLY SETTING: interpret a null Iceberg STRUCT default as an empty struct whose "
 	               "fields use their own defaults. The only non-null value accepted is '{}'.",
 	               true, CheckStructNullDefaultInterpretation);
+	RegisterOption(
+	    extension, factory, "iceberg_partition_overwrite_mode", "VARCHAR",
+	    Value::Create(factory, varchar_t(std::string("static"))),
+	    "Which rows INSERT OVERWRITE replaces in an Iceberg table: 'static' replaces the rows that match the "
+	    "static values of its PARTITION clause, every row when there are none; 'dynamic' replaces the "
+	    "partitions that receive rows",
+	    false, CheckPartitionOverwriteMode);
 	RegisterOption(extension, factory, "iceberg_equality_delete_fast_filter", "BOOLEAN", boolean(true),
 	               "Apply byte-comparable equality deletes through a shared "
 	               "columnar flat hash filter instead of a "
