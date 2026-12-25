@@ -709,6 +709,20 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
                                        const IcebergManifestWithEntries &manifest, const std::string &path,
                                        const std::set<std::string> &removed, int64_t snapshot_id,
                                        std::optional<int64_t> first_row_id);
+//! The sequence numbers and row ids a commit retry moves: those above the last ones of the table the transaction
+//! started from, which its snapshots had assigned
+struct IcebergIdentityShift {
+	int64_t pending_sequence_number = 0;
+	int64_t sequence_delta = 0;
+	int64_t pending_row_id = 0;
+	int64_t row_id_delta = 0;
+};
+//! Writes a manifest a snapshot of the transaction rewrote again, with the sequence numbers and row ids of the
+//! files of earlier snapshots of the transaction moved by `shift`
+IcebergWrittenManifest ShiftManifestIdentities(Context &context, Connection &connection, const IcebergTableWrite &table,
+                                               const IcebergManifestWithEntries &manifest, const std::string &path,
+                                               const IcebergWrittenManifest &written,
+                                               const IcebergIdentityShift &shift);
 //! Writes the entries of `manifests`, which share the content, schema and spec of `table`, as one manifest of
 //! `snapshot_id`; nullopt when they have none. It takes the place of the first in the manifest list. `first_row_ids`
 //! are the row ids of the manifests in this commit.

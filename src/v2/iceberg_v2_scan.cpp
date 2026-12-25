@@ -666,8 +666,8 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 			}
 		}
 		// a file of a snapshot the transaction has not committed has no row ids or sequence number yet
-		bool pending = (data.entry->status == EntryStatus::ADDED &&
-		                table.pending_snapshot_ids.count(data.entry->snapshot_id) > 0) ||
+		// a manifest the transaction rewrote lists such a file as EXISTING, with the snapshot that added it
+		bool pending = table.pending_snapshot_ids.count(data.entry->snapshot_id) > 0 ||
 		               table.pending_row_id_manifests.count(data.manifest->manifest_path) > 0;
 		if (!pending) {
 			file.first_row_id = data_file.first_row_id;

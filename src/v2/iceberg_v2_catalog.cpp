@@ -662,6 +662,8 @@ struct StagedSnapshot {
 	std::set<std::string> row_id_manifests;
 	//! See IcebergFileChanges::partial_rewrite
 	bool partial_rewrite = false;
+	//! The format version of the table the snapshot was staged on: from v3 on, its commit assigns row lineage
+	int32_t format_version = 0;
 };
 
 //! The changes a transaction commits to a table: the requirements of the state it started from, and the updates
@@ -2972,6 +2974,14 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 		copy_options += ", FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
 		if (target_file_size) {
 			copy_options += ", FILE_SIZE_BYTES " + std::to_string(*target_file_size);
+			// files rotate at row group boundaries: as the original, a row group is at most the target
+			auto row_group_bytes = DEFAULT_ROW_GROUP_SIZE_BYTES;
+			auto row_group = write.properties.find("write.parquet.row-group-size-bytes");
+			if (row_group != write.properties.end() && PropertyBytes(row_group->second)) {
+				row_group_bytes = *PropertyBytes(row_group->second);
+			}
+			copy_options +=
+			    ", ROW_GROUP_SIZE_BYTES " + std::to_string(std::min<int64_t>(row_group_bytes, *target_file_size));
 		}
 	}
 	if (!write.spec.fields.empty()) {
@@ -3528,6 +3538,26 @@ std::optional<int64_t> CommitRowId(const IcebergManifest &manifest,
 	return found == upgrade_row_ids->end() ? std::nullopt : std::optional<int64_t>(found->second);
 }
 
+//! The manifest list entry of a manifest a snapshot staged
+IcebergManifest ManifestOfWritten(const IcebergWrittenManifest &written) {
+	IcebergManifest manifest;
+	manifest.manifest_path = written.path;
+	manifest.manifest_length = written.length;
+	manifest.partition_spec_id = written.partition_spec_id;
+	manifest.content = written.content == 1 ? ManifestContent::DELETES : ManifestContent::DATA;
+	manifest.sequence_number = written.sequence_number;
+	manifest.min_sequence_number = written.min_sequence_number;
+	manifest.added_snapshot_id = written.snapshot_id;
+	manifest.added_files_count = written.added_files;
+	manifest.existing_files_count = written.existing_files;
+	manifest.deleted_files_count = written.deleted_files;
+	manifest.added_rows_count = written.added_rows;
+	manifest.existing_rows_count = written.existing_rows;
+	manifest.partitions = written.partitions;
+	manifest.first_row_id = written.first_row_id;
+	return manifest;
+}
+
 //! Merges the manifests of the snapshot before that the commit leaves as they are, by content, schema and spec, in
 //! bins of at least commit.manifest.min-count-to-merge manifests
 void MergeBaseManifests(Context &context, Connection &connection, const IcebergResolvedTable &table,
@@ -3543,10 +3573,27 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 		return;
 	}
 	auto list = ReadSnapshotManifestList(context, table, *current, options);
+	// as the original, the manifests this snapshot rewrote to delete files are merged in place of the ones they
+	// replace, with the tombstones of this snapshot
+	std::map<std::string, idx_t> rewrites;
+	for (idx_t j = 0; j < staged.manifests.size(); j++) {
+		auto &written = staged.manifests[j];
+		if (written.rewritten && !written.replaces.empty()) {
+			rewrites[written.replaces] = j;
+		}
+	}
+	std::map<idx_t, idx_t> substituted;
 	std::vector<idx_t> candidates;
 	for (idx_t i = 0; i < list.size(); i++) {
 		auto &manifest = list[i];
 		if (staged.replaced_manifests.count(manifest.manifest_path)) {
+			auto rewrite = rewrites.find(manifest.manifest_path);
+			if (rewrite == rewrites.end()) {
+				continue;
+			}
+			substituted[i] = rewrite->second;
+			manifest = ManifestOfWritten(staged.manifests[rewrite->second]);
+			candidates.push_back(i);
 			continue;
 		}
 		// a manifest of tombstones alone is dropped from the list rather than merged
@@ -3597,6 +3644,7 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 	}
 	std::map<std::string, const IcebergManifestWithEntries *> entries;
 	std::vector<IcebergManifestWithEntries> loaded;
+	std::set<idx_t> consumed;
 	for (auto &group : groups) {
 		std::vector<int64_t> weights;
 		for (auto i : group.second) {
@@ -3608,6 +3656,9 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 			}
 			if (loaded.empty()) {
 				loaded = ReadSnapshotManifests(context, table, *current, options);
+				for (auto &entry : substituted) {
+					loaded.push_back(ReadManifestWithEntries(context, table, list[entry.first], options));
+				}
 				for (auto &manifest : loaded) {
 					entries[manifest.manifest.manifest_path] = &manifest;
 				}
@@ -3632,16 +3683,35 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 				}
 				sources.push_back(source->second);
 				paths.push_back(options.ResolvePath(table.table_location, path));
-				row_ids.push_back(CommitRowId(listed, upgrade_row_ids));
+				auto rewrite = substituted.find(group.second[local]);
+				if (rewrite != substituted.end()) {
+					row_ids.push_back(staged.manifests[rewrite->second].first_row_id);
+					consumed.insert(rewrite->second);
+				} else {
+					row_ids.push_back(CommitRowId(listed, upgrade_row_ids));
+				}
 			}
 			auto merged = MergeManifests(context, connection, bin_write, sources, paths, staged.snapshot_id, row_ids);
 			for (auto source : sources) {
 				staged.replaced_manifests.insert(source->manifest.manifest_path);
 			}
 			if (merged) {
+				auto first = substituted.find(group.second[bin[0]]);
+				if (first != substituted.end()) {
+					merged->replaces = staged.manifests[first->second].replaces;
+				}
 				staged.manifests.push_back(std::move(*merged));
 			}
 		}
+	}
+	// the rewritten manifests merged are not listed
+	auto fs = context.GetFileSystem();
+	for (auto j = consumed.rbegin(); j != consumed.rend(); ++j) {
+		try {
+			fs.Remove(staged.manifests[*j].path);
+		} catch (std::exception &) {
+		}
+		staged.manifests.erase(staged.manifests.begin() + static_cast<std::ptrdiff_t>(*j));
 	}
 }
 
@@ -3667,6 +3737,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	staged.snapshot_id = GenerateSnapshotId();
 	staged.operation = changes.operation;
 	staged.partial_rewrite = changes.partial_rewrite;
+	staged.format_version = write.format_version;
 	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
 	for (auto &file : files) {
 		staged.added_rows += file.record_count;
@@ -3952,8 +4023,13 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			{
 				std::lock_guard<std::mutex> guard(transaction.lock);
 				auto pending = transaction.pending.find(TableKey(GetRestSchema().encoded, name));
-				pending_snapshot = pending != transaction.pending.end() &&
-				                   (pending->second.main_snapshot_id || !pending->second.appends.empty());
+				// a snapshot staged before the upgrade to v3 assigns no lineage: its rows have none to keep
+				if (pending != transaction.pending.end()) {
+					pending_snapshot = pending->second.main_snapshot_id && pending->second.appends.empty();
+					for (auto &append : pending->second.appends) {
+						pending_snapshot = pending_snapshot || append.format_version >= 3;
+					}
+				}
 			}
 			auto keep = [&](const char *column) {
 				auto value = "t." + std::string(column);
@@ -4599,6 +4675,59 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 		VerifyDeletesReapply(table.name, base, now);
 	}
 	auto fs = context.GetFileSystem();
+	// the manifests the snapshots rewrote list the files of the earlier ones with the sequence numbers and row ids
+	// they had: the commits since move those
+	IcebergIdentityShift shift;
+	shift.pending_sequence_number = base.last_sequence_number;
+	shift.sequence_delta = now.last_sequence_number - base.last_sequence_number;
+	shift.pending_row_id = base.next_row_id.value_or(0);
+	shift.row_id_delta = now.next_row_id.value_or(0) - base.next_row_id.value_or(0);
+	if (shift.sequence_delta != 0 || shift.row_id_delta != 0) {
+		std::map<std::string, std::string> moved;
+		for (auto &append : table.appends) {
+			for (auto &written : append.manifests) {
+				if (!written.rewritten) {
+					continue;
+				}
+				IcebergManifest manifest;
+				manifest.manifest_path = written.path;
+				manifest.manifest_length = written.length;
+				manifest.partition_spec_id = written.partition_spec_id;
+				manifest.content = written.content == 1 ? ManifestContent::DELETES : ManifestContent::DATA;
+				manifest.sequence_number = written.sequence_number;
+				manifest.min_sequence_number = written.min_sequence_number;
+				manifest.added_snapshot_id = written.snapshot_id;
+				manifest.first_row_id = written.first_row_id;
+				auto entries = ReadManifestWithEntries(context, fresh->table, manifest, IcebergOptions());
+				auto write = TableWrite(now);
+				write.spec = now.GetPartitionSpec(written.partition_spec_id);
+				auto shifted =
+				    ShiftManifestIdentities(context, connection, write, entries, written.path, written, shift);
+				try {
+					fs.Remove(written.path);
+				} catch (std::exception &) {
+				}
+				moved[written.path] = shifted.path;
+				written = std::move(shifted);
+			}
+			auto rename = [&](std::set<std::string> &paths) {
+				std::set<std::string> result;
+				for (auto &path : paths) {
+					auto entry = moved.find(path);
+					result.insert(entry == moved.end() ? path : entry->second);
+				}
+				paths = std::move(result);
+			};
+			rename(append.replaced_manifests);
+			rename(append.row_id_manifests);
+			for (auto &written : append.manifests) {
+				auto entry = moved.find(written.replaces);
+				if (entry != moved.end()) {
+					written.replaces = entry->second;
+				}
+			}
+		}
+	}
 	auto state = fresh;
 	std::string requirement;
 	table.updates.clear();
@@ -6103,6 +6232,28 @@ void ThrowIfMapKey(const IcebergSchema &schema, const std::vector<std::string> &
 	}
 }
 
+//! Refuses a path into the fields of a variant column, which the schema doesn't have
+void ThrowIfVariantChild(const IcebergSchema &schema, const std::vector<std::string> &path) {
+	const auto *fields = &schema.columns;
+	for (idx_t i = 0; i + 1 < path.size(); i++) {
+		const IcebergColumn *next = nullptr;
+		for (auto &field : *fields) {
+			if (Lower(field.name) == Lower(path[i])) {
+				next = &field;
+			}
+		}
+		if (!next) {
+			return;
+		}
+		if (next->type == "variant") {
+			std::vector<std::string> prefix(path.begin(), path.begin() + static_cast<std::ptrdiff_t>(i + 1));
+			throw InvalidInputException("Column path " + DottedPath(path) + " points to child of variant column " +
+			                            DottedPath(prefix));
+		}
+		fields = &next->children;
+	}
+}
+
 //! The dotted column references of a partition or sort key, e.g. `bucket(4, m.key)` references `m.key`
 std::vector<std::vector<std::string>> KeyColumnPaths(const std::string &sql) {
 	std::vector<std::vector<std::string>> result;
@@ -6581,6 +6732,9 @@ std::optional<CatalogObject> FindCatalogObject(Context &context, const std::stri
 
 //! The table a function argument names, which has to exist
 CatalogObject RequireCatalogTable(Context &context, const std::string &name, const std::string &function) {
+	if (name.empty()) {
+		throw InvalidInputException("Table name is empty");
+	}
 	auto result = FindCatalogObject(context, name, true);
 	if (!result) {
 		// as the original, a URL is not looked up as a file: the table lookup fails
@@ -7104,6 +7258,10 @@ void MoveColumnInit(TableFunction::InitGlobalInput &input) {
 	state.previous_schema_id = metadata.current_schema_id;
 	state.current_schema_id = metadata.current_schema_id;
 	ThrowIfMapKey(schema, bind.column_path);
+	ThrowIfVariantChild(schema, bind.column_path);
+	if (bind.move != ColumnMove::FIRST) {
+		ThrowIfVariantChild(schema, bind.reference_path);
+	}
 	auto path_name = DottedPath(bind.column_path);
 	auto column = TryFindField(schema, bind.column_path);
 	if (!column) {
@@ -7307,6 +7465,32 @@ int64_t WholeNumberArgument(const Value &value, const std::string &what) {
 	return number;
 }
 
+//! The rewrite plans from the committed files, so it follows only a format-version upgrade of the transaction. When
+//! it stages, a rewrite of the same statement that staged first is a change after a rewrite.
+void ThrowIfRewriteFollowsChanges(const CatalogObject &object, bool staging) {
+	auto key = TableKey(object.schema->encoded, object.name);
+	std::lock_guard<std::mutex> guard(object.transaction->lock);
+	auto pending = object.transaction->pending.find(key);
+	if (pending == object.transaction->pending.end()) {
+		return;
+	}
+	auto &table = pending->second;
+	if (staging && table.rewrites) {
+		throw InvalidInputException("Cannot change table \"" + object.name +
+		                            "\" after rewriting its data files in the same transaction");
+	}
+	bool changed = table.assert_create || table.main_snapshot_id || !table.appends.empty() || table.replaces ||
+	               table.rolls_back || table.rewrites;
+	for (auto &update : table.updates) {
+		JsonDocument update_doc(update, "table update");
+		changed = changed || JsonString(update_doc.Root(), "action") != "upgrade-format-version";
+	}
+	if (changed) {
+		throw NotImplementedException("iceberg_rewrite_data_files: table '" + object.name +
+		                              "' has uncommitted changes in this transaction; commit them first");
+	}
+}
+
 void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
@@ -7404,6 +7588,7 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	}
 	auto object = RequireCatalogTable(context, rewrite.name, "iceberg_rewrite_data_files");
 	VerifyEncryption(*object.loaded, object.name, true);
+	ThrowIfRewriteFollowsChanges(object, false);
 	// the rewrite runs later, when the search path may name another table
 	rewrite.name = CanonicalTableName(object);
 	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
@@ -7473,24 +7658,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		                            std::to_string(target) + ") must be < 'max_file_size_bytes' (" +
 		                            std::to_string(max_size) + ")");
 	}
-	// the rewrite plans from the committed files, so it follows only a format-version upgrade of the transaction
-	{
-		std::lock_guard<std::mutex> guard(object->transaction->lock);
-		auto pending = object->transaction->pending.find(key);
-		if (pending != object->transaction->pending.end()) {
-			auto &table = pending->second;
-			bool changed = table.assert_create || table.main_snapshot_id || !table.appends.empty() || table.replaces ||
-			               table.rolls_back || table.rewrites;
-			for (auto &update : table.updates) {
-				JsonDocument update_doc(update, "table update");
-				changed = changed || JsonString(update_doc.Root(), "action") != "upgrade-format-version";
-			}
-			if (changed) {
-				throw NotImplementedException("iceberg_rewrite_data_files: table '" + object->name +
-				                              "' has uncommitted changes in this transaction; commit them first");
-			}
-		}
-	}
+	ThrowIfRewriteFollowsChanges(*object, true);
 	auto output_spec_id = rewrite.output_spec_id.value_or(metadata.default_spec_id);
 	if (!metadata.partition_specs.count(output_spec_id)) {
 		throw InvalidInputException("iceberg_rewrite_data_files: 'output_spec_id' " + std::to_string(output_spec_id) +
@@ -7573,7 +7741,9 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	auto consider = [&](RewriteBucket &bucket, const IcebergManifestWithEntries &manifest,
 	                    const IcebergManifestEntry &entry) {
 		auto size = entry.data_file.file_size_in_bytes;
-		auto deletes = !delete_files.empty() && too_many_deletes(manifest, entry);
+		// a threshold of 0 takes a file without deletes too
+		auto deletes =
+		    (!delete_files.empty() || rewrite.delete_file_threshold == 0) && too_many_deletes(manifest, entry);
 		if (!rewrite.rewrite_all && !deletes && size >= min_size && size <= max_size) {
 			return;
 		}
@@ -7819,6 +7989,19 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	auto from = "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" + paths + "))";
 	changes.data_files =
 	    WriteDataFiles(connection, metadata, directory, from, nullptr, {}, target, lineage, {}, lineage);
+	// files none of whose rows are live are only removed: no empty file replaces them
+	std::vector<IcebergDataFileWritten> kept;
+	for (auto &file : changes.data_files) {
+		if (file.record_count > 0) {
+			kept.push_back(std::move(file));
+			continue;
+		}
+		try {
+			fs.Remove(options.ResolvePath(state->table.table_location, file.path));
+		} catch (...) {
+		}
+	}
+	changes.data_files = std::move(kept);
 	int64_t written = 0;
 	for (auto &file : changes.data_files) {
 		written += file.record_count;
