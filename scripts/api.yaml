@@ -2979,6 +2979,14 @@ components:
         manifest-list:
           type: string
           description: Location of the snapshot's manifest list file
+        root-manifest:
+          type: string
+          description: Location of the V4 snapshot's Parquet root manifest
+        root-size-in-bytes:
+          type: integer
+          format: int64
+        key-id:
+          type: string
         manifests:
           type: array
           deprecated: true
@@ -3099,6 +3107,11 @@ components:
           type: integer
         last-column-id:
           type: integer
+        stats-fields:
+          description: V4 definitions of derived fields tracked by content_stats, including type-specific properties.
+          type: array
+          items:
+            type: object
         # partition spec tracking
         partition-specs:
           type: array

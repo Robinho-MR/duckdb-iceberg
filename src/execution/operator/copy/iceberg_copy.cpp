@@ -1,12 +1,14 @@
+#include "storage/metadata/iceberg_table_metadata_io.hpp"
 #include "execution/operator/copy/iceberg_copy.hpp"
 
 #include "duckdb/common/set.hpp"
 
 #include "function/copy/iceberg_copy_function.hpp"
-#include "execution/operator/iceberg_insert.hpp"
+#include "execution/operator/copy/iceberg_copy_result.hpp"
+#include "execution/operator/copy/iceberg_copy_to_file.hpp"
 #include "common/iceberg_utils.hpp"
-#include "core/expression/iceberg_value.hpp"
-#include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
+#include "common/iceberg_value.hpp"
+#include "storage/metadata/iceberg_snapshot_writer.hpp"
 
 namespace duckdb {
 
@@ -43,7 +45,7 @@ static void ThrowTableExists(const CopyIcebergBindData &bind_data) {
 //! location, and committing would silently replace it.
 static void CheckNoExistingTable(FileSystem &fs, const CopyIcebergBindData &bind_data) {
 	set<string> existing_files;
-	ListFilesRecursive(fs, bind_data.table_metadata->GetMetadataPath(fs), existing_files);
+	ListFilesRecursive(fs, IcebergTableMetadataIO::GetMetadataPath(*bind_data.table_metadata, fs), existing_files);
 	if (!existing_files.empty()) {
 		ThrowTableExists(bind_data);
 	}
@@ -74,16 +76,8 @@ PhysicalOperator &IcebergLogicalCopy::CreatePlan(ClientContext &context, Physica
 	// Create IcebergCopyInput with the metadata from bind data
 	IcebergCopyInput copy_input(context, *copy_bind_data.table_metadata, *copy_bind_data.table_schema);
 
-	if (!fs.IsRemoteFile(copy_input.data_path)) {
-		// create data path if it does not yet exist
-		try {
-			fs.CreateDirectoriesRecursive(copy_input.data_path);
-		} catch (...) {
-		}
-	}
-
 	// Create a parquet copy operator as the child
-	auto &physical_copy = IcebergInsert::PlanCopyForInsert(context, planner, copy_input, &child_plan);
+	auto &physical_copy = IcebergCopyToFile::Plan(context, planner, copy_input, &child_plan);
 
 	// Create the IcebergPhysicalCopy operator and move bind_data to keep metadata alive
 	auto &op = planner.Make<IcebergPhysicalCopy>(types, estimated_cardinality);
@@ -98,7 +92,7 @@ CopyIcebergLocalState::CopyIcebergLocalState(ClientContext &context) : LocalSink
 }
 
 unique_ptr<GlobalSinkState> IcebergPhysicalCopy::GetGlobalSinkState(ClientContext &context) const {
-	return make_uniq<IcebergInsertGlobalState>(context);
+	return make_uniq<IcebergCopyResultState>(context);
 }
 
 unique_ptr<LocalSinkState> IcebergPhysicalCopy::GetLocalSinkState(ExecutionContext &context) const {
@@ -106,7 +100,7 @@ unique_ptr<LocalSinkState> IcebergPhysicalCopy::GetLocalSinkState(ExecutionConte
 }
 
 SinkResultType IcebergPhysicalCopy::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
-	auto &gstate = input.global_state.Cast<IcebergInsertGlobalState>();
+	auto &gstate = input.global_state.Cast<IcebergCopyResultState>();
 	auto &copy_bind_data = bind_data->Cast<CopyIcebergBindData>();
 
 	gstate.AddFiles(chunk, "local_iceberg_table", *copy_bind_data.table_metadata);
@@ -122,7 +116,7 @@ static void WriteIcebergMetadata(ClientContext &context, CopyIcebergBindData &bi
 	table_metadata.last_updated_ms = last_updated_ms;
 
 	auto &fs = FileSystem::GetFileSystem(context);
-	auto metadata_path = table_metadata.GetMetadataPath(fs);
+	auto metadata_path = IcebergTableMetadataIO::GetMetadataPath(table_metadata, fs);
 
 	// Everything this COPY writes, so it can be removed again if another COPY commits a table here first
 	vector<string> files_written;
@@ -153,12 +147,13 @@ static void WriteIcebergMetadata(ClientContext &context, CopyIcebergBindData &bi
 		writer.WriteManifest(IcebergPendingManifest(
 		    IcebergManifestMetadata::FromTableMetadata(table_metadata, IcebergManifestContentType::DATA),
 		    std::move(written_files)));
-		auto written = IcebergWrittenSnapshot::Create(std::move(writer));
+		auto written = std::move(writer).Finish();
 		auto &snapshot = written.snapshot;
 
 		// Update table metadata with snapshot
 		table_metadata.last_updated_ms = snapshot.timestamp_ms;
 		table_metadata.current_snapshot_id = snapshot.snapshot_id;
+		table_metadata.snapshot_log.emplace_back(snapshot.snapshot_id, snapshot.timestamp_ms);
 		table_metadata.last_sequence_number = sequence_number;
 		table_metadata.snapshots.emplace(0, std::move(snapshot));
 	}
@@ -171,12 +166,12 @@ static void WriteIcebergMetadata(ClientContext &context, CopyIcebergBindData &bi
 	// Write metadata.json
 	auto metadata_file_path = fs.JoinPath(metadata_path, version_hint + ".metadata.json");
 	files_written.push_back(metadata_file_path);
-	table_metadata.WriteMetadata(context, metadata_file_path);
+	IcebergTableMetadataIO::WriteMetadata(table_metadata, context, metadata_file_path);
 
 	// Write version-hint.text pointing to the latest metadata. This commits the table: the hint must not exist yet,
 	// so if another COPY to this location committed in the meantime, this one fails.
 	auto version_hint_path = fs.JoinPath(metadata_path, "version-hint.text");
-	if (!table_metadata.WriteVersionHint(context, version_hint_path, version_hint)) {
+	if (!IcebergTableMetadataIO::WriteVersionHint(context, version_hint_path, version_hint)) {
 		RemoveFilesBestEffort(fs, files_written);
 		ThrowTableExists(bind_data);
 	}
@@ -184,14 +179,10 @@ static void WriteIcebergMetadata(ClientContext &context, CopyIcebergBindData &bi
 
 SinkFinalizeType IcebergPhysicalCopy::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                                OperatorSinkFinalizeInput &input) const {
-	auto &gstate = input.global_state.Cast<IcebergInsertGlobalState>();
+	auto &gstate = input.global_state.Cast<IcebergCopyResultState>();
 	auto &copy_bind_data = bind_data->Cast<CopyIcebergBindData>();
 
-	vector<IcebergManifestEntry> written_files;
-	{
-		lock_guard<mutex> guard(gstate.lock);
-		written_files = std::move(gstate.written_files);
-	}
+	auto written_files = gstate.TakeEntries();
 
 	// Write manifest files, manifest list, and metadata.json
 	// This is where we differ from IcebergInsert - we write a complete metadata.json
@@ -203,8 +194,8 @@ SinkFinalizeType IcebergPhysicalCopy::Finalize(Pipeline &pipeline, Event &event,
 
 SourceResultType IcebergPhysicalCopy::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                       OperatorSourceInput &input) const {
-	auto &gstate = sink_state->Cast<IcebergInsertGlobalState>();
-	auto value = Value::BIGINT(gstate.insert_count);
+	auto &gstate = sink_state->Cast<IcebergCopyResultState>();
+	auto value = Value::BIGINT(gstate.RowCount());
 	chunk.data[0].Append(value);
 	return SourceResultType::FINISHED;
 }

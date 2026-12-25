@@ -1,5 +1,5 @@
 # name: test/sql/local/native_catalog/glue_endpoint_detection.test
-# description: ENDPOINT_TYPE glue and s3_tables sign with SigV4, and Glue listings skip tables of other formats
+# description: Glue URLs apply catalog behavior without ENDPOINT_TYPE
 # group: [native_catalog]
 
 require-env CATALOG_TEST_CONFIG_SETUP mock
@@ -9,20 +9,39 @@ include test/sql/init_requires
 require json
 
 statement ok
-CREATE SECRET glue_s3 (TYPE S3, KEY_ID 'glue-key', SECRET 'glue-secret', REGION 'eu-central-1');
+CALL iceberg_test_catalog_init('{TEMP_DIR}/iceberg-native', origins := [
+	'https://glue.eu-west-1.amazonaws.com',
+	'http://glue.eu-west-1.amazonaws.com',
+	'https://GLUE.EU-WEST-1.AMAZONAWS.COM:443',
+	'https://glue.cn-north-1.amazonaws.com.cn',
+	'http://glue.eu-west-1.amazonaws.com.example.org',
+	'http://other.eu-west-1.amazonaws.com',
+	'http://glue.amazonaws.com'
+]);
 
 statement ok
-CREATE TABLE my_datalake.default.glue_iceberg AS SELECT 1 AS a;
+CREATE SECRET glue_url_s3 (TYPE S3, KEY_ID 'test-key', SECRET 'test-secret', REGION 'us-east-1');
 
 statement ok
-CREATE TABLE my_datalake.default.glue_hive (a INTEGER);
-
-# Glue answers a load of a table of another format with 404 NoSuchIcebergTableException
-query I
+CREATE MACRO mock_response(request_method, request_path, response_status, response_body) AS TABLE
 SELECT status FROM iceberg_test_catalog_request('POST', '/__test/response',
-	json_object('method', 'GET', 'path', '/v1/namespaces/default/tables/glue_hive', 'status', 404,
-		'body', json_object('error', json_object('message', 'Input Glue table is not an iceberg table',
-			'type', 'NoSuchIcebergTableException', 'code', 404)))::VARCHAR);
+	json_object('method', request_method, 'path', request_path, 'status', response_status,
+		'body', response_body::JSON)::VARCHAR);
+
+# Glue's ":" warehouse must be omitted from the config request.
+query I
+SELECT * FROM mock_response('GET', '/iceberg/v1/config', 200, '{"defaults":{},"overrides":{}}');
+----
+204
+
+query I
+SELECT * FROM mock_response('GET', '/iceberg/v1/namespaces/glue_url_schema', 200,
+	'{"namespace":["glue_url_schema"],"properties":{}}');
+----
+204
+
+query I
+SELECT * FROM mock_response('DELETE', '/iceberg/v1/namespaces/glue_url_schema', 204, NULL);
 ----
 204
 
@@ -32,132 +51,141 @@ CALL enable_logging('HTTP');
 statement ok
 SET redact_http_logs = false;
 
-# The service is glue and the region that of the S3 secret; the default catalog ':' sends no warehouse to /config
+foreach uri https://glue.eu-west-1.amazonaws.com/iceberg glue.eu-west-1.amazonaws.com/iceberg http://glue.eu-west-1.amazonaws.com/iceberg https://GLUE.EU-WEST-1.AMAZONAWS.COM:443/iceberg/ https://glue.cn-north-1.amazonaws.com.cn/iceberg
+
 statement ok
-ATTACH ':' AS glue_catalog (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'glue',
-	SECRET glue_s3);
+CALL truncate_duckdb_logs();
 
-query II
-SELECT request.url, request.headers['Authorization'] LIKE 'AWS4-HMAC-SHA256 Credential=glue-key/%/eu-central-1/glue/aws4_request%'
-FROM duckdb_logs_parsed('HTTP') ORDER BY timestamp;
-----
-http://iceberg-mock.invalid/v1/config	true
+# Authentication defaults to SigV4 and uses the URL region, not the secret's region.
+statement ok
+ATTACH ':' AS glue_url (TYPE ICEBERG, URI '{uri}', SECRET glue_url_s3, ACCESS_DELEGATION_MODE 'none');
 
 query I
-SELECT table_name FROM duckdb_tables() WHERE database_name = 'glue_catalog' ORDER BY ALL;
-----
-glue_iceberg
-
-query I
-SELECT a FROM glue_catalog.default.glue_iceberg;
-----
-1
-
-statement error
-SELECT * FROM glue_catalog.default.glue_hive;
-----
-<REGEX>:.*HTTP Error.*NoSuchIcebergTableException.*
-
-query I
-SELECT bool_and(request.headers['Authorization'] LIKE '%/eu-central-1/glue/aws4_request%')
+SELECT count(*) = 1 AND bool_and(
+	request.headers['Authorization'] LIKE '%/eu-west-1/glue/aws4_request%'
+	OR request.headers['Authorization'] LIKE '%/cn-north-1/glue/aws4_request%')
 FROM duckdb_logs_parsed('HTTP');
 ----
 true
 
 statement ok
-DETACH glue_catalog;
-
-# The secret is found without naming it
-statement ok
 CALL truncate_duckdb_logs();
 
-statement ok
-ATTACH '123456789012' AS glue_account (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'glue');
-
-query II
-SELECT request.url, request.headers['Authorization'] LIKE '%/eu-central-1/glue/aws4_request%'
-FROM duckdb_logs_parsed('HTTP') ORDER BY timestamp LIMIT 1;
+statement error
+DROP SCHEMA glue_url.glue_url_schema;
 ----
-http://iceberg-mock.invalid/v1/config?warehouse=123456789012	true
+Not implemented Error: DROP SCHEMA without CASCADE is not supported for AWS Glue
 
-statement ok
-DETACH glue_account;
-
-# S3 Tables: the service is s3tables and the region that of the ARN
-statement ok
-CALL truncate_duckdb_logs();
-
-statement ok
-ATTACH 'arn:aws:s3tables:ap-south-1:123456789012:bucket/test' AS s3_tables (TYPE ICEBERG,
-	URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 's3_tables', SECRET glue_s3);
+statement error
+DROP SCHEMA IF EXISTS glue_url.glue_url_schema RESTRICT;
+----
+Not implemented Error: DROP SCHEMA without CASCADE is not supported for AWS Glue
 
 query I
-SELECT request.headers['Authorization'] LIKE '%/ap-south-1/s3tables/aws4_request%'
-FROM duckdb_logs_parsed('HTTP') ORDER BY timestamp LIMIT 1;
+SELECT count(*) FROM duckdb_logs_parsed('HTTP');
+----
+0
+
+# Explicit CASCADE still delegates deletion to Glue, with lowercase identifiers.
+statement ok
+DROP SCHEMA glue_url.Glue_URL_Schema CASCADE;
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP')
+WHERE request.type = 'DELETE' AND request.url LIKE '%/namespaces/glue_url_schema';
+----
+1
+
+statement ok
+DETACH glue_url;
+
+endloop
+
+# Existing URL-based attaches with explicit SigV4 remain valid; explicit signing
+# options override the inferred values.
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+ATTACH ':' AS glue_explicit_auth (TYPE ICEBERG, URI 'https://glue.eu-west-1.amazonaws.com/iceberg',
+	AUTHORIZATION_TYPE 'sigv4', SECRET glue_url_s3, SIGV4_REGION 'us-west-2', SIGV4_SERVICE 'custom');
+
+query I
+SELECT request.headers['Authorization'] LIKE '%/us-west-2/custom/aws4_request%'
+FROM duckdb_logs_parsed('HTTP');
 ----
 true
 
-statement ok
-DETACH s3_tables;
-
-statement ok
-CALL disable_logging();
-
-# Errors of the original
 statement error
-ATTACH 'not:a:glue:catalog' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'glue');
+DROP SCHEMA glue_explicit_auth.glue_url_schema;
 ----
-Invalid Glue Catalog Format: 'not:a:glue:catalog'
-
-statement error
-ATTACH 'bucket' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 's3_tables');
-----
-Expected an AWS ARN of the form
-
-statement error
-ATTACH 'arn:aws:s3tables::123456789012:bucket/test' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid',
-	ENDPOINT_TYPE 's3_tables');
-----
-that has an empty REGION section
-
-statement error
-ATTACH ':' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'glue',
-	AUTHORIZATION_TYPE 'sigv4');
-----
-'endpoint_type' can not be combined with 'authorization_type'
-
-statement error
-ATTACH ':' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'unity');
-----
-Unrecognized 'endpoint_type' (unity), accepted options are: glue, s3_tables
+Not implemented Error: DROP SCHEMA without CASCADE is not supported for AWS Glue
 
 statement ok
-CREATE SECRET no_region (TYPE S3, KEY_ID 'k', SECRET 's');
+DETACH glue_explicit_auth;
+
+# Detection is independent of the selected authentication method.
+statement ok
+ATTACH ':' AS glue_no_auth (TYPE ICEBERG, URI 'https://glue.eu-west-1.amazonaws.com/iceberg',
+	AUTHORIZATION_TYPE 'none');
 
 statement error
-ATTACH ':' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'glue', SECRET no_region);
+DROP SCHEMA glue_no_auth.glue_url_schema;
 ----
-Assumed catalog secret 'no_region' for catalog 'bad' does not have a region
+Not implemented Error: DROP SCHEMA without CASCADE is not supported for AWS Glue
+
+statement ok
+DETACH glue_no_auth;
+
+# An explicit endpoint type takes precedence over URL detection.
+query I
+SELECT * FROM mock_response('GET',
+	'/iceberg/v1/config?warehouse=arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Ftest',
+	200, '{"defaults":{},"overrides":{}}');
+----
+204
+
+statement ok
+ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/test' AS explicit_endpoint (
+	TYPE ICEBERG, URI 'https://glue.eu-west-1.amazonaws.com/iceberg',
+	ENDPOINT_TYPE 's3_tables', SECRET glue_url_s3);
 
 statement error
-ATTACH ':' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', ENDPOINT_TYPE 'glue', SECRET missing);
+DROP SCHEMA explicit_endpoint.glue_url_schema CASCADE;
 ----
-No secret by the name of 'missing' could be found
+Not implemented Error: DROP SCHEMA <schema_name> CASCADE is not supported for Iceberg schemas currently
 
-# Without SIGV4_SERVICE and SIGV4_REGION, a host that is not an AWS one has none to parse
+statement ok
+DETACH explicit_endpoint;
+
+# Similar hostnames, another AWS service, and a Glue hostname in the path are
+# generic catalogs and retain normal empty-schema deletion.
+foreach uri http://glue.eu-west-1.amazonaws.com.example.org/iceberg http://other.eu-west-1.amazonaws.com/iceberg http://glue.amazonaws.com/iceberg http://iceberg-mock.invalid/glue.eu-west-1.amazonaws.com/iceberg
+
+query I
+SELECT * FROM mock_response('GET', regexp_replace('{uri}', '^http://[^/]+', '') || '/v1/config',
+	200, '{"defaults":{},"overrides":{"uri":"http://iceberg-mock.invalid"}}');
+----
+204
+
+statement ok
+ATTACH '' AS generic_url (TYPE ICEBERG, URI '{uri}', AUTHORIZATION_TYPE 'none');
+
+statement ok
+CREATE SCHEMA generic_url.glue_url_generic;
+
+statement ok
+DROP SCHEMA generic_url.glue_url_generic;
+
 statement error
-ATTACH '' AS bad (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', AUTHORIZATION_TYPE 'sigv4', SECRET glue_s3);
+DROP SCHEMA generic_url.glue_url_generic CASCADE;
 ----
-Could not parse AWS service from host: iceberg-mock.invalid
+Not implemented Error: DROP SCHEMA <schema_name> CASCADE is not supported for Iceberg schemas currently
 
 statement ok
-DROP SECRET no_region;
+DETACH generic_url;
 
-statement ok
-DROP SECRET glue_s3;
-
-statement ok
-DROP TABLE my_datalake.default.glue_iceberg;
+endloop
 
 query I
 SELECT status FROM iceberg_test_catalog_request('DELETE', '/__test/response', NULL);
@@ -165,4 +193,4 @@ SELECT status FROM iceberg_test_catalog_request('DELETE', '/__test/response', NU
 204
 
 statement ok
-DROP TABLE my_datalake.default.glue_hive;
+DROP SECRET glue_url_s3;

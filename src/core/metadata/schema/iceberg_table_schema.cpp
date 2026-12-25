@@ -1,10 +1,7 @@
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 
-#include "catalog/rest/api/iceberg_create_table_request.hpp"
 #include "duckdb/common/exception.hpp"
 #include "common/iceberg_utils.hpp"
-#include "rest_catalog/objects/list.hpp"
-#include "catalog/rest/api/iceberg_type.hpp"
 
 namespace duckdb {
 
@@ -26,28 +23,17 @@ static Value GetFieldIdValue(const IcebergColumnDefinition &column) {
 
 } // namespace
 
-shared_ptr<IcebergTableSchema> IcebergTableSchema::ParseSchema(const rest_api_objects::Schema &schema) {
-	auto res = make_shared_ptr<IcebergTableSchema>();
-	D_ASSERT(schema.object_1.schema_id);
-	res->schema_id = *schema.object_1.schema_id;
-	for (auto &field : schema.struct_type.fields) {
-		res->columns.push_back(IcebergColumnDefinition::ParseStructField(*field));
+static int32_t MaxFieldId(const vector<unique_ptr<IcebergColumnDefinition>> &columns) {
+	int32_t result = 0;
+	for (auto &column : columns) {
+		result = MaxValue(result, column->id);
+		result = MaxValue(result, MaxFieldId(column->GetChildren()));
 	}
-	if (auto &identifier_field_ids = schema.object_1.identifier_field_ids) {
-		res->identifier_field_ids = *identifier_field_ids;
-	}
-	return res;
+	return result;
 }
 
-rest_api_objects::Schema IcebergTableSchema::ToRESTObject() const {
-	JSONWriter writer;
-	auto root_object = writer.CreateObject();
-	writer.SetRoot(root_object);
-	IcebergCreateTableRequest::PopulateSchema(writer, root_object, *this);
-	auto schema_json = writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
-
-	auto parsed_doc = JSONDocument::Parse(schema_json.c_str(), schema_json.size());
-	return rest_api_objects::Schema::FromJSON(parsed_doc->GetRoot());
+int32_t IcebergTableSchema::GetMaxFieldId() const {
+	return MaxFieldId(columns);
 }
 
 void IcebergTableSchema::PopulateSourceIdMap(unordered_map<uint64_t, ColumnIndex> &source_to_column_id,
@@ -67,7 +53,9 @@ void IcebergTableSchema::PopulateSourceIdMap(unordered_map<uint64_t, ColumnIndex
 		}
 
 		PopulateSourceIdMap(source_to_column_id, column->GetChildren(), new_index);
-		source_to_column_id.emplace(static_cast<uint64_t>(column->id), std::move(new_index));
+		if (!source_to_column_id.emplace(static_cast<uint64_t>(column->id), std::move(new_index)).second) {
+			throw InvalidConfigurationException("Duplicate field id %d in Iceberg schema", column->id);
+		}
 	}
 }
 
@@ -126,6 +114,74 @@ const IcebergColumnDefinition &IcebergTableSchema::GetColumnByFieldId(idx_t fiel
 		throw InvalidInputException("Field id %d does not exist in schema with id %d", field_id, schema_id);
 	}
 	return *column;
+}
+
+static void CollectFullNames(const IcebergColumnDefinition &column, const string &parent_name,
+                             vector<pair<int32_t, string>> &result) {
+	auto full_name = parent_name.empty() ? column.name : parent_name + "." + column.name;
+	result.emplace_back(column.id, full_name);
+	for (auto &child : column.GetChildren()) {
+		CollectFullNames(*child, full_name, result);
+	}
+}
+
+vector<pair<int32_t, string>> IcebergTableSchema::GetFullNames() const {
+	vector<pair<int32_t, string>> result;
+	for (auto &column : columns) {
+		CollectFullNames(*column, string(), result);
+	}
+	return result;
+}
+
+string IcebergTableSchema::GetFullColumnName(idx_t field_id) const {
+	for (auto &field : GetFullNames()) {
+		if (static_cast<idx_t>(field.first) == field_id) {
+			return field.second;
+		}
+	}
+	throw InvalidInputException("Field id %d does not exist in schema with id %d", field_id, schema_id);
+}
+
+static constexpr const char *ROW_ID_NAME = "_row_id";
+static constexpr const char *SEQUENCE_NUMBER_NAME = "_last_updated_sequence_number";
+
+static void VerifyRowLineageNames(optional_ptr<const IcebergColumnDefinition> row_id,
+                                  optional_ptr<const IcebergColumnDefinition> sequence_number) {
+	if (row_id && sequence_number) {
+		throw BinderException("Table columns \"%s\" and \"%s\" conflict with Iceberg row lineage columns. "
+		                      "Rename them with ALTER TABLE ... RENAME COLUMN.",
+		                      row_id->name, sequence_number->name);
+	}
+	auto conflict = row_id ? row_id : sequence_number;
+	if (conflict) {
+		throw BinderException("Table column \"%s\" conflicts with an Iceberg row lineage column. "
+		                      "Rename it with ALTER TABLE ... RENAME COLUMN \"%s\" TO ...",
+		                      conflict->name, conflict->name);
+	}
+}
+
+void IcebergTableSchema::VerifyRowLineageRead(const vector<ColumnIndex> &column_ids) const {
+	optional_ptr<const IcebergColumnDefinition> row_id, sequence_number;
+	for (auto &column_id : column_ids) {
+		auto index = column_id.GetPrimaryIndex();
+		if (index >= columns.size()) {
+			continue;
+		}
+		// The schema gives the stored name even when SQL supplies a column alias.
+		auto &column = *columns[index];
+		if (StringUtil::CIEquals(column.name, ROW_ID_NAME)) {
+			row_id = column;
+		} else if (StringUtil::CIEquals(column.name, SEQUENCE_NUMBER_NAME)) {
+			sequence_number = column;
+		}
+	}
+	VerifyRowLineageNames(row_id, sequence_number);
+}
+
+void IcebergTableSchema::VerifyRowLineageWrite(bool writes_row_id, bool writes_sequence_number) const {
+	auto row_id = writes_row_id ? GetFromPath({ROW_ID_NAME}, nullptr) : nullptr;
+	auto sequence_number = writes_sequence_number ? GetFromPath({SEQUENCE_NUMBER_NAME}, nullptr) : nullptr;
+	VerifyRowLineageNames(row_id, sequence_number);
 }
 
 optional_ptr<const IcebergColumnDefinition>
@@ -205,6 +261,67 @@ shared_ptr<IcebergTableSchema> IcebergTableSchema::RemoveColumn(const string &na
 		res->columns.push_back(column->Copy());
 	}
 	return res;
+}
+
+//! The position of 'field' in 'fields'. Fields are matched on their field id, so 'field' can come from another copy of
+//! the schema
+static optional_idx FieldIndex(const vector<unique_ptr<IcebergColumnDefinition>> &fields,
+                               const IcebergColumnDefinition &field) {
+	for (idx_t i = 0; i < fields.size(); i++) {
+		if (fields[i]->id == field.id) {
+			return i;
+		}
+	}
+	return optional_idx();
+}
+
+void IcebergTableSchema::MoveColumn(const vector<Identifier> &path, IcebergColumnMove move,
+                                    const vector<Identifier> &reference_path) {
+	auto path_name = StringUtil::Join(IdentifiersToStrings(path), ".");
+	auto column = GetFromPath(path, nullptr);
+	if (!column) {
+		throw InvalidInputException("Cannot move missing column: %s", path_name);
+	}
+	optional_ptr<const IcebergColumnDefinition> reference;
+	if (move != IcebergColumnMove::FIRST) {
+		auto direction = move == IcebergColumnMove::BEFORE ? "before" : "after";
+		reference = GetFromPath(reference_path, nullptr);
+		if (!reference) {
+			throw InvalidInputException("Cannot move %s %s missing column: %s", path_name, direction,
+			                            StringUtil::Join(IdentifiersToStrings(reference_path), "."));
+		}
+		if (reference->id == column->id) {
+			throw InvalidInputException("Cannot move %s %s itself", path_name, direction);
+		}
+	}
+
+	//! The siblings of the column: the fields of the struct that holds it, or the columns of the table
+	optional_ptr<IcebergColumnDefinition> parent;
+	if (path.size() > 1) {
+		parent = GetMutableFromPath(vector<Identifier>(path.begin(), path.end() - 1), nullptr);
+		if (parent->type.id() != LogicalTypeId::STRUCT) {
+			throw InvalidInputException("Cannot move %s: its parent is not a struct (type: %s)", path_name,
+			                            parent->type.ToString());
+		}
+	}
+	auto &siblings = parent ? parent->GetChildren() : columns;
+	auto from = FieldIndex(siblings, *column).GetIndex();
+	idx_t to = 0;
+	if (reference) {
+		auto reference_index = FieldIndex(siblings, *reference);
+		if (!reference_index.IsValid()) {
+			throw InvalidInputException("Cannot move %s to a different struct", path_name);
+		}
+		//! Where the reference stands once the column is taken out
+		auto position = reference_index.GetIndex() > from ? reference_index.GetIndex() - 1 : reference_index.GetIndex();
+		to = move == IcebergColumnMove::BEFORE ? position : position + 1;
+	}
+	if (parent) {
+		parent->MoveChild(from, to);
+	} else {
+		IcebergColumnDefinition::MoveField(columns, from, to);
+	}
+	InvalidateSourceIdMap();
 }
 
 const LogicalType &IcebergTableSchema::GetColumnTypeFromFieldId(idx_t field_id) const {

@@ -1,3 +1,10 @@
+#include "iceberg_options.hpp"
+#include "storage/metadata/iceberg_snapshot_selection.hpp"
+#include "storage/metadata/iceberg_loaded_manifest.hpp"
+#include "storage/statistics/iceberg_bounds.hpp"
+#include "planning/snapshot/iceberg_snapshot_lookup.hpp"
+#include "catalog/iceberg_catalog_lookup.hpp"
+#include "planning/metadata_io/manifest_list/iceberg_manifest_list_scan.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/common/enums/join_type.hpp"
@@ -17,7 +24,6 @@
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
-#include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string.hpp"
 
@@ -33,10 +39,10 @@ namespace duckdb {
 
 struct IcebergPartitionStatsBindData : public TableFunctionData {
 	IcebergSnapshotScanInfo snapshot_to_scan;
-	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
+	shared_ptr<const IcebergTableMetadata> metadata;
 	optional_ptr<const IcebergTableSchema> schema;
 	unordered_map<uint64_t, ColumnIndex> source_to_column_id;
-	unique_ptr<IcebergManifestList> iceberg_table;
+	unique_ptr<IcebergLoadedManifestList> iceberg_table;
 };
 
 struct IcebergPartitionStatsGlobalTableFunctionState : public GlobalTableFunctionState {
@@ -61,15 +67,16 @@ static unique_ptr<FunctionData> IcebergPartitionStatsBind(ClientContext &context
 
 	auto input_string = input.inputs[0].ToString();
 	IcebergOptions options(input.named_parameters);
-	auto resolved_metadata = IcebergUtils::ResolveTableMetadata(context, input_string, options);
+	auto resolved_metadata = IcebergCatalogLookup::ResolveTableMetadata(context, input_string, options);
 	ret->metadata = std::move(resolved_metadata.metadata);
 
-	ret->snapshot_to_scan = ret->metadata.GetSnapshot(*options.snapshot_lookup);
+	ret->snapshot_to_scan = ResolveIcebergSnapshot(*ret->metadata, *options.snapshot_lookup);
 
 	if (ret->snapshot_to_scan.snapshot) {
-		ret->iceberg_table = IcebergManifestList::Load(resolved_metadata.table_location, ret->metadata,
-		                                               ret->snapshot_to_scan, context, options);
-		ret->schema = ret->metadata.GetSchemaFromId(ret->snapshot_to_scan.schema_id);
+		ret->iceberg_table =
+		    IcebergManifestListScan::Load(resolved_metadata.table_location, *ret->metadata, ret->snapshot_to_scan,
+		                                  context, options, resolved_metadata.file_secret);
+		ret->schema = ret->metadata->GetSchemaFromId(ret->snapshot_to_scan.schema_id);
 
 		ret->source_to_column_id = ret->schema->GetSourceIdMap();
 	}
@@ -129,7 +136,7 @@ static void IcebergPartitionStatsFunction(ClientContext &context, TableFunctionI
 	idx_t out = 0;
 	auto &schema = bind_data.schema->columns;
 	auto &table_entries = bind_data.iceberg_table->GetManifestFilesConst();
-	auto &metadata = bind_data.metadata;
+	auto &metadata = *bind_data.metadata;
 	for (; global_state.current_manifest_idx < table_entries.size(); global_state.current_manifest_idx++) {
 		auto &table_entry = table_entries[global_state.current_manifest_idx];
 		auto &manifest = table_entry.GetFile();
@@ -171,8 +178,8 @@ static void IcebergPartitionStatsFunction(ClientContext &context, TableFunctionI
 			//! partition_field_transform
 			AddString(output.data[col++], out, string_t(field.transform.RawType()));
 
-			auto stats = IcebergPredicateStats::DeserializeBounds(context, field_summary.lower_bound,
-			                                                      field_summary.upper_bound, column.name, result_type);
+			auto stats = IcebergBounds::DeserializeBounds(context, field_summary.lower_bound, field_summary.upper_bound,
+			                                              column.name, result_type);
 			//! partition_field_type
 			AddString(output.data[col++], out, string_t(result_type.ToString()));
 

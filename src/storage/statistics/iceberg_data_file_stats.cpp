@@ -1,15 +1,18 @@
+#include "storage/statistics/iceberg_bounds.hpp"
 #include "storage/statistics/iceberg_data_file_stats.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/types/geometry.hpp"
+#include "common/iceberg_type.hpp"
 
-#include "core/expression/iceberg_metrics.hpp"
-#include "core/expression/iceberg_value.hpp"
+#include "storage/statistics/iceberg_metrics.hpp"
+#include "common/iceberg_value.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 #include "storage/statistics/iceberg_statistics.hpp"
 #include "storage/statistics/iceberg_variant_statistics.hpp"
+
+#include <limits>
 
 namespace duckdb {
 
@@ -111,13 +114,16 @@ void IcebergDataFileStats::PopulateFromReturnStats(ClientContext &context, Icebe
 		auto &col_name = StringValue::Get(struct_children[0]);
 		auto &col_stats = MapValue::GetChildren(struct_children[1]);
 		auto column_names = ParseQuotedList(col_name, '.');
-		if (column_names[0] == "_row_id") {
-			continue;
-		}
-
 		optional_idx name_offset;
 		auto column_info_p = ic_schema.GetFromPath(StringsToIdentifiers(column_names), &name_offset);
 		if (!column_info_p) {
+			//! The row lineage columns written by a V3 rewrite are not part of the table schema, so no column metrics
+			//! are recorded for them. Look them up by name only after the schema: a V2 table may have a real column
+			//! with the same name, which must still be checked and get metrics.
+			if (column_names.size() == 1 &&
+			    (column_names[0] == "_row_id" || column_names[0] == "_last_updated_sequence_number")) {
+				continue;
+			}
 			auto normalized_col_name = StringUtil::Join(column_names, ".");
 			throw InternalException("Column '%s' can not be found in the schema, but returned by RETURN_STATS",
 			                        normalized_col_name);
@@ -146,7 +152,7 @@ void IcebergDataFileStats::PopulateFromReturnStats(ClientContext &context, Icebe
 
 		if (write_bounds && stats.min) {
 			auto serialized_value =
-			    IcebergValue::SerializeValue(*stats.min, column_info.type, SerializeBound::LOWER_BOUND, metrics);
+			    IcebergBounds::SerializeFileBound(*stats.min, column_info.type, SerializeBound::LOWER_BOUND, metrics);
 			if (serialized_value.HasError()) {
 				throw InvalidConfigurationException(serialized_value.GetError());
 			} else if (serialized_value.HasValue()) {
@@ -155,27 +161,26 @@ void IcebergDataFileStats::PopulateFromReturnStats(ClientContext &context, Icebe
 		}
 		if (write_bounds && stats.max) {
 			auto serialized_value =
-			    IcebergValue::SerializeValue(*stats.max, column_info.type, SerializeBound::UPPER_BOUND, metrics);
+			    IcebergBounds::SerializeFileBound(*stats.max, column_info.type, SerializeBound::UPPER_BOUND, metrics);
 			if (serialized_value.HasError()) {
 				throw InvalidConfigurationException(serialized_value.GetError());
 			} else if (serialized_value.HasValue()) {
 				data_file.upper_bounds[column_info.id] = serialized_value.GetValue();
 			}
 		}
-		//! Iceberg v3 Appendix D geometry bounding-box encoding.
-		if (write_bounds && column_info.type.id() == LogicalTypeId::GEOMETRY && stats.has_bbox_xy) {
+		//! Iceberg v3 Appendix D geometry and geography bounding-box encoding. A geography box that crosses the
+		//! antimeridian has x min > x max, which is how DuckDB's geography extents wrap too.
+		if (write_bounds && IcebergTypeHelper::IsSpatial(column_info.type) && stats.has_bbox_xy) {
 			vector<double> lower {stats.bbox_xmin, stats.bbox_ymin};
 			vector<double> upper {stats.bbox_xmax, stats.bbox_ymax};
 			if (stats.has_bbox_z) {
 				lower.push_back(stats.bbox_zmin);
 				upper.push_back(stats.bbox_zmax);
 			} else if (stats.has_bbox_m) {
-				//! Spark treats a 3-double bound as XYZ always; pad Z with
-				//! ±infinity so XYM encodes unambiguously as 4D.
-				const auto z_max = GeometryExtent::UNKNOWN_MAX;
-				const auto z_min = GeometryExtent::UNKNOWN_MIN;
-				lower.push_back(z_min);
-				upper.push_back(z_max);
+				//! Appendix D encodes XYM corners as X:Y:NaN:M.
+				auto missing_z = std::numeric_limits<double>::quiet_NaN();
+				lower.push_back(missing_z);
+				upper.push_back(missing_z);
 			}
 			if (stats.has_bbox_m) {
 				lower.push_back(stats.bbox_mmin);

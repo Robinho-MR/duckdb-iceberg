@@ -1,3 +1,4 @@
+#include "catalog/rest/storage/iceberg_secret_lookup.hpp"
 #include "catalog/rest/storage/authorization/oauth2.hpp"
 
 #include "duckdb/main/extension_helper.hpp"
@@ -11,7 +12,7 @@
 #include "iceberg_extension.hpp"
 #include "common/iceberg_utils.hpp"
 #include "iceberg_logging.hpp"
-#include "catalog/rest/iceberg_catalog.hpp"
+#include "catalog/iceberg_catalog.hpp"
 #include "catalog/rest/api/api_utils.hpp"
 
 #include "rest_catalog/objects/oauth_token_response.hpp"
@@ -125,9 +126,9 @@ static rest_api_objects::OAuthTokenResponse FetchOAuth2TokenResponse(ClientConte
 	// Forward user-supplied headers (e.g. `Polaris-Realm` for multi-tenant Polaris catalogs, see
 	// issue #978) before the service headers so the latter always take precedence.
 	for (auto &entry : credentials.extra_http_headers) {
-		headers.Insert(entry.first, entry.second);
+		headers.InsertIfAbsent(entry.first, entry.second);
 	}
-	headers.Insert("Content-Type", "application/x-www-form-urlencoded");
+	headers.InsertIfAbsent("Content-Type", "application/x-www-form-urlencoded");
 
 	switch (credentials.grant_type) {
 	case OAuth2GrantType::CLIENT_CREDENTIALS: {
@@ -136,7 +137,7 @@ static rest_api_objects::OAuthTokenResponse FetchOAuth2TokenResponse(ClientConte
 		parameters.push_back(StringUtil::Format("scope=%s", XWWWFormUrlEncode(scope)));
 		auto basic_auth = StringUtil::Format("%s:%s", client.client_id, client.client_secret);
 		string_t credentials_blob(basic_auth.data(), basic_auth.size());
-		headers.Insert("Authorization", StringUtil::Format("Basic %s", Blob::ToBase64(credentials_blob)));
+		headers.InsertIfAbsent("Authorization", StringUtil::Format("Basic %s", Blob::ToBase64(credentials_blob)));
 		break;
 	}
 	case OAuth2GrantType::REFRESH_TOKEN: {
@@ -230,7 +231,7 @@ string OAuth2Authorization::GetToken(ClientContext &context, const OAuth2Credent
 }
 
 unique_ptr<OAuth2Authorization>
-OAuth2Authorization::FromAttachOptions(AttachedDatabase &db, ClientContext &context, IcebergAttachOptions &input,
+OAuth2Authorization::FromAttachOptions(AttachedDatabase &db, ClientContext &context, IcebergRestOptions &input,
                                        optional_ptr<unordered_map<string, Value>> client_options) {
 	unordered_map<string, Value> remaining_options;
 	case_insensitive_map_t<Value> create_secret_options;
@@ -258,7 +259,7 @@ OAuth2Authorization::FromAttachOptions(AttachedDatabase &db, ClientContext &cont
 
 	if (create_secret_options.empty()) {
 		//! Look up an ICEBERG secret
-		iceberg_secret = IcebergCatalog::GetIcebergSecret(context, secret);
+		iceberg_secret = IcebergSecretLookup::GetIcebergSecret(context, secret);
 		if (!iceberg_secret) {
 			if (!secret.empty()) {
 				throw InvalidConfigurationException("No ICEBERG secret by the name of '%s' could be found", secret);
@@ -501,10 +502,10 @@ unique_ptr<HTTPResponse> OAuth2Authorization::Request(RequestType request_type, 
 
 	// --- Step 2: Build headers and make the catalog request ---
 	for (auto &entry : extra_http_headers) {
-		headers.Insert(entry.first, entry.second);
+		headers.InsertIfAbsent(entry.first, entry.second);
 	}
 	if (!bearer_token.empty()) {
-		headers["Authorization"] = StringUtil::Format("Bearer %s", bearer_token);
+		headers.Set("Authorization", StringUtil::Format("Bearer %s", bearer_token));
 	}
 
 	auto response = APIUtils::Request(request_type, context, endpoint_builder, headers, data);
@@ -524,7 +525,7 @@ unique_ptr<HTTPResponse> OAuth2Authorization::Request(RequestType request_type, 
 		}
 		// Lock released before retry -- avoid serializing catalog requests
 		if (should_retry) {
-			headers["Authorization"] = StringUtil::Format("Bearer %s", bearer_token);
+			headers.Set("Authorization", StringUtil::Format("Bearer %s", bearer_token));
 			response = APIUtils::Request(request_type, context, endpoint_builder, headers, data);
 		}
 	}

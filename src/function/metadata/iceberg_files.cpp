@@ -1,24 +1,22 @@
+#include "iceberg_options.hpp"
+#include "storage/metadata/iceberg_snapshot_selection.hpp"
+#include "storage/metadata/iceberg_loaded_manifest.hpp"
+#include "storage/statistics/iceberg_bounds.hpp"
+#include "planning/snapshot/iceberg_snapshot_lookup.hpp"
+#include "catalog/iceberg_catalog_lookup.hpp"
+#include "planning/metadata_io/manifest_list/iceberg_manifest_list_scan.hpp"
 #include "duckdb/common/string.hpp"
-#include "duckdb/common/string_util.hpp"
-#include "duckdb/common/types/date.hpp"
 
 #include "function/iceberg_functions.hpp"
+#include "function/metadata/iceberg_partition_struct.hpp"
 #include "common/iceberg_utils.hpp"
-#include "core/expression/iceberg_predicate_stats.hpp"
+#include "planning/pruning/iceberg_predicate_stats.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
-#include "planning/metadata_io/manifest/bound_iceberg_manifest_entry.hpp"
 #include "planning/metadata_io/manifest_list/bound_iceberg_manifest_list_entry.hpp"
 
 namespace duckdb {
-
-//! A field of the 'partition' struct
-struct IcebergFilesPartitionField {
-	string name;
-	LogicalType type;
-	reference<const IcebergPartitionSpecField> field;
-};
 
 //! A primitive column of the schema
 struct IcebergFilesMetricsField {
@@ -28,12 +26,13 @@ struct IcebergFilesMetricsField {
 
 struct IcebergFilesBindData : public TableFunctionData {
 	IcebergFilesBindData() {};
-	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
+	shared_ptr<const IcebergTableMetadata> metadata;
+	IcebergFileSecret file_secret;
 
 	IcebergOptions options;
 	string table_location;
 	IcebergSnapshotScanInfo snapshot_to_scan;
-	vector<IcebergFilesPartitionField> partition_fields;
+	vector<IcebergPartitionStructField> partition_fields;
 	vector<IcebergFilesMetricsField> metrics_fields;
 };
 
@@ -42,76 +41,19 @@ struct IcebergFilesGlobalState : public GlobalTableFunctionState {
 		auto &bind_data = input.bind_data->Cast<IcebergFilesBindData>();
 		auto global_state = make_uniq<IcebergFilesGlobalState>();
 		if (bind_data.snapshot_to_scan.snapshot) {
-			global_state->manifest_list = IcebergManifestList::Load(
-			    bind_data.table_location, bind_data.metadata, bind_data.snapshot_to_scan, context, bind_data.options);
+			global_state->manifest_list =
+			    IcebergManifestListScan::Load(bind_data.table_location, *bind_data.metadata, bind_data.snapshot_to_scan,
+			                                  context, bind_data.options, bind_data.file_secret);
 		}
 		return std::move(global_state);
 	}
 
-	unique_ptr<IcebergManifestList> manifest_list;
+	unique_ptr<IcebergLoadedManifestList> manifest_list;
 	idx_t manifest_idx = 0;
 	idx_t entry_idx = 0;
 	//! Assigns inherited first row ids to the entries of the current manifest
 	optional<BoundIcebergManifestListEntry> bound_manifest;
 };
-
-static LogicalType PartitionStructType(const vector<IcebergFilesPartitionField> &partition_fields) {
-	child_list_t<LogicalType> children;
-	for (auto &field : partition_fields) {
-		children.emplace_back(field.name, field.type);
-	}
-	return LogicalType::STRUCT(std::move(children));
-}
-
-//! All partition fields of all specs, matching Iceberg's Partitioning.partitionType
-static vector<IcebergFilesPartitionField> GetPartitionFields(const IcebergTableMetadata &metadata) {
-	auto &schema = metadata.GetLatestSchema();
-	auto &source_to_column_id = schema.GetSourceIdMap();
-
-	//! Newest spec first, so the most recent field names are used
-	vector<reference<const IcebergPartitionSpec>> specs;
-	for (auto &entry : metadata.partition_specs) {
-		specs.push_back(entry.second);
-	}
-	std::sort(specs.begin(), specs.end(),
-	          [](const IcebergPartitionSpec &a, const IcebergPartitionSpec &b) { return a.spec_id > b.spec_id; });
-
-	map<uint64_t, IcebergFilesPartitionField> fields;
-	for (auto &spec : specs) {
-		for (auto &field : spec.get().fields) {
-			//! Fields whose source column is no longer in the schema are left out
-			auto source_it = source_to_column_id.find(field.source_id);
-			if (source_it == source_to_column_id.end()) {
-				continue;
-			}
-			auto &column = IcebergTableSchema::GetFromColumnIndex(schema.columns, source_it->second, 0);
-			auto type = field.transform.GetResultType(column.type);
-			auto existing = fields.find(field.partition_field_id);
-			if (existing == fields.end()) {
-				fields.emplace(field.partition_field_id,
-				               IcebergFilesPartitionField {field.GetPartitionSpecFieldName(), type, field});
-			} else if (existing->second.field.get().transform.Type() == IcebergTransformType::VOID &&
-			           field.transform.Type() != IcebergTransformType::VOID) {
-				//! Fields dropped from v1 tables become void, use the field from before it was dropped
-				existing->second.field = field;
-				existing->second.type = type;
-			}
-		}
-	}
-
-	vector<IcebergFilesPartitionField> result;
-	case_insensitive_set_t names;
-	for (auto &entry : fields) {
-		auto field = std::move(entry.second);
-		//! Fields from different partition specs can share a name, but struct field names have to be unique.
-		if (!names.insert(field.name).second) {
-			field.name = StringUtil::Format("%s_%d", field.name, field.field.get().partition_field_id);
-			names.insert(field.name);
-		}
-		result.push_back(std::move(field));
-	}
-	return result;
-}
 
 static LogicalType ColumnMetricsType(const LogicalType &type) {
 	child_list_t<LogicalType> children;
@@ -158,12 +100,13 @@ static unique_ptr<FunctionData> IcebergFilesBind(ClientContext &context, TableFu
 
 	bind_data->options = IcebergOptions(input.named_parameters);
 	auto input_string = input.inputs[0].ToString();
-	auto resolved_metadata = IcebergUtils::ResolveTableMetadata(context, input_string, bind_data->options);
+	auto resolved_metadata = IcebergCatalogLookup::ResolveTableMetadata(context, input_string, bind_data->options);
 	bind_data->table_location = std::move(resolved_metadata.table_location);
 	bind_data->metadata = std::move(resolved_metadata.metadata);
-	bind_data->snapshot_to_scan = bind_data->metadata.GetSnapshot(*bind_data->options.snapshot_lookup);
-	bind_data->partition_fields = GetPartitionFields(bind_data->metadata);
-	for (auto &column : bind_data->metadata.GetLatestSchema().columns) {
+	bind_data->file_secret = std::move(resolved_metadata.file_secret);
+	bind_data->snapshot_to_scan = ResolveIcebergSnapshot(*bind_data->metadata, *bind_data->options.snapshot_lookup);
+	bind_data->partition_fields = IcebergPartitionStruct::GetFields(*bind_data->metadata);
+	for (auto &column : bind_data->metadata->GetLatestSchema().columns) {
 		GetMetricsFields(*column, "", bind_data->metrics_fields);
 	}
 	//! Sorted by name, as Iceberg does
@@ -187,7 +130,7 @@ static unique_ptr<FunctionData> IcebergFilesBind(ClientContext &context, TableFu
 
 	if (!bind_data->partition_fields.empty()) {
 		names.emplace_back("partition");
-		return_types.emplace_back(PartitionStructType(bind_data->partition_fields));
+		return_types.emplace_back(IcebergPartitionStruct::GetType(bind_data->partition_fields));
 	}
 
 	names.emplace_back("record_count");
@@ -242,28 +185,6 @@ static unique_ptr<FunctionData> IcebergFilesBind(ClientContext &context, TableFu
 	return_types.emplace_back(ReadableMetricsType(bind_data->metrics_fields));
 
 	return std::move(bind_data);
-}
-
-static Value PartitionValue(const vector<IcebergFilesPartitionField> &partition_fields,
-                            const IcebergDataFile &data_file) {
-	child_list_t<Value> children;
-	for (auto &field : partition_fields) {
-		auto &spec_field = field.field.get();
-		Value value(field.type);
-		for (auto &info : data_file.partition_info) {
-			if (info.field_id != spec_field.partition_field_id || info.value.IsNull()) {
-				continue;
-			}
-			if (spec_field.transform.Type() == IcebergTransformType::DAY) {
-				value = Value::DATE(date_t(info.value.GetValue<int32_t>()));
-			} else {
-				value = info.value.DefaultCastAs(field.type);
-			}
-			break;
-		}
-		children.emplace_back(field.name, std::move(value));
-	}
-	return Value::STRUCT(std::move(children));
 }
 
 //! Map of column id to value, NULL if the file has none
@@ -325,7 +246,7 @@ static Value ReadableMetricsValue(ClientContext &context, const vector<IcebergFi
 		//! Bounds that can't be decoded, such as geometry bounding boxes, are left NULL
 		auto lower = BoundValue(data_file.lower_bounds, column.id);
 		auto upper = BoundValue(data_file.upper_bounds, column.id);
-		auto stats = IcebergPredicateStats::DeserializeBounds(context, lower, upper, field.name, type);
+		auto stats = IcebergBounds::DeserializeBounds(context, lower, upper, field.name, type);
 		auto lower_bound = stats.lower_bound ? stats.lower_bound->DefaultCastAs(type) : Value(type);
 		auto upper_bound = stats.upper_bound ? stats.upper_bound->DefaultCastAs(type) : Value(type);
 
@@ -354,7 +275,6 @@ static void IcebergFilesFunction(ClientContext &context, TableFunctionInput &dat
 	idx_t out = 0;
 	while (global_state.manifest_idx < manifests.size() && out < STANDARD_VECTOR_SIZE) {
 		auto &manifest = manifests[global_state.manifest_idx];
-		auto &manifest_file = manifest.GetFile();
 		auto &entries = manifest.GetManifestEntries();
 		if (global_state.entry_idx >= entries.size()) {
 			global_state.manifest_idx++;
@@ -362,27 +282,26 @@ static void IcebergFilesFunction(ClientContext &context, TableFunctionInput &dat
 			continue;
 		}
 		if (global_state.entry_idx == 0) {
-			global_state.bound_manifest.emplace(global_state.manifest_idx, manifest);
+			global_state.bound_manifest.emplace(manifest);
 		}
-		auto &entry = entries[global_state.entry_idx++];
+		auto bound_entry = global_state.bound_manifest->BindEntry(global_state.entry_idx++);
 		//! Only files that are live in this snapshot
-		if (entry.status == IcebergManifestEntryStatusType::DELETED) {
+		if (!bound_entry.is_live) {
 			continue;
 		}
-		auto &data_file = entry.data_file;
+		auto &data_file = bound_entry.file;
 
 		//! A file without a first row id inherits the next one of its manifest
-		auto bound_entry = global_state.bound_manifest->BindEntry(entry);
 		auto first_row_id =
-		    bound_entry.HasFirstRowId() ? Value::BIGINT(bound_entry.GetFirstRowId()) : Value(LogicalType::BIGINT);
+		    bound_entry.first_row_id ? Value::BIGINT(*bound_entry.first_row_id) : Value(LogicalType::BIGINT);
 
 		idx_t col = 0;
 		output.data[col++].SetValue(out, Value::INTEGER(static_cast<int32_t>(data_file.content)));
 		output.data[col++].SetValue(out, Value(data_file.file_path));
 		output.data[col++].SetValue(out, Value(data_file.file_format));
-		output.data[col++].SetValue(out, Value::INTEGER(manifest_file.partition_spec_id));
+		output.data[col++].SetValue(out, Value::INTEGER(bound_entry.partition_spec_id));
 		if (!bind_data.partition_fields.empty()) {
-			output.data[col++].SetValue(out, PartitionValue(bind_data.partition_fields, data_file));
+			output.data[col++].SetValue(out, IcebergPartitionStruct::GetValue(bind_data.partition_fields, data_file));
 		}
 		output.data[col++].SetValue(out, Value::BIGINT(data_file.record_count));
 		output.data[col++].SetValue(out, Value::BIGINT(data_file.file_size_in_bytes));

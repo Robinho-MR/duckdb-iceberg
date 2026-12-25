@@ -11,11 +11,6 @@ on:
         required: false
         type: string
         default: ""
-      equality-delete-writes-enabled:
-        description: "Whether the downloaded artifact was built with ICEBERG_ENABLE_EQUALITY_DELETE_WRITES enabled (i.e. the Iceberg equality-delete write path is compiled in)."
-        required: false
-        type: number
-        default: 0
       build-path:
         description: "The path to the build artifact"
         required: true
@@ -68,13 +63,7 @@ jobs:
 
       - name: Install fixture catalog dependencies
         run: |
-          sudo apt update -y -qq
-          sudo apt install -y -qq python3-venv tar pkg-config llvm
-
-      - name: Install CMake 3.x
-        run: |
-          sudo apt-get remove -y cmake cmake-data
-          sudo apt-get install --allow-downgrades -y -qq 'cmake=3.*' 'cmake-data=3.*'
+          python3 duckdb/scripts/ci/retry.py -- sh -c 'sudo apt update -y -qq && sudo apt install -y -qq python3-venv tar pkg-config llvm'
 
       - uses: actions/setup-python@v6
         with:
@@ -83,6 +72,9 @@ jobs:
       - name: Setup fixture
         run: |
           make fixture-data
+
+      - name: Cross-check Apache reference snapshots with PyIceberg
+        run: .venv-spark4/bin/python -m pytest -q test/verification/test_reference_scans.py
 
       - name: Run mitmproxy
         shell: bash
@@ -109,17 +101,16 @@ jobs:
       #    grep -rl "require iceberg" test/sql/ | xargs sed -i '/^require iceberg$/d'
       #    # not sure why this is needed. Apparently tpch is also not linked
       #    grep -rl "require tpch" test/sql/ | xargs sed -i '/^require tpch$/d'
-      #    ./build/release/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" --list-test-names-only || true
-      #    ./build/release/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" --test-config test/configs/fixture.json --autoloading available
+      #    ./build/release/test/unittest "test/sql/local/catalog_test_config_setup/*" --list-tests
+      #    ./build/release/test/unittest "test/sql/local/catalog_test_config_setup/*" --test-config test/configs/fixture.json --autoloading available
 
       - name: Run Generic IRC tests
         if: inputs.local-extension-repo == ''
         env:
           FIXTURE_SERVER_AVAILABLE: 1
-          EQUALITY_DELETE_WRITES_ENABLED: ${{ inputs.equality-delete-writes-enabled }}
         run: |
-          ${{ inputs.build-path }}/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" --list-test-names-only || true
-          ${{ inputs.build-path }}/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" --test-config test/configs/fixture.json
+          ${{ inputs.build-path }}/test/unittest "test/sql/local/catalog_test_config_setup/*" --list-tests
+          ${{ inputs.build-path }}/test/unittest "test/sql/local/catalog_test_config_setup/*" --test-config test/configs/fixture.json
 
       - name: Run vended credential refresh tests
         if: inputs.local-extension-repo == ''
@@ -136,7 +127,7 @@ jobs:
 
           for i in {1..30}; do
             if curl -fsS --proxy "${VENDED_CREDENTIAL_REFRESH_PROXY}" http://127.0.0.1:8181/v1/config > /dev/null; then
-              ${{ inputs.build-path }}/test/unittest --order lex "$PWD/test/sql/local/catalog_custom_setup/fixture/vended_credentials_refresh*"
+              ${{ inputs.build-path }}/test/unittest "test/sql/local/catalog_custom_setup/fixture/vended_credentials_*"
               exit 0
             fi
             sleep 1
@@ -150,14 +141,13 @@ jobs:
         env:
           FIXTURE_SERVER_AVAILABLE: 1
         run: |
-          ${{ inputs.build-path }}/test/unittest --order lex "$PWD/test/*" --list-test-names-only || true
-          ${{ inputs.build-path }}/test/unittest --order lex "$PWD/test/*"
+          ${{ inputs.build-path }}/test/unittest "test/*" --list-tests
+          ${{ inputs.build-path }}/test/unittest "test/*"
 
       - name: Test reads with PyIceberg and Spark
         if: inputs.local-extension-repo == ''
         env:
           FIXTURE_SERVER_AVAILABLE: 1
-          EQUALITY_DELETE_WRITES_ENABLED: ${{ inputs.equality-delete-writes-enabled }}
         run: |
           # Only one SparkContext can live per JVM/process, so to genuinely test
           # multiple Iceberg runtimes we run the suite once per runtime, isolated

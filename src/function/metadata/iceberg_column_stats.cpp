@@ -1,6 +1,12 @@
+#include "iceberg_options.hpp"
+#include "storage/metadata/iceberg_snapshot_selection.hpp"
+#include "storage/metadata/iceberg_loaded_manifest.hpp"
+#include "storage/statistics/iceberg_bounds.hpp"
+#include "planning/snapshot/iceberg_snapshot_lookup.hpp"
+#include "catalog/iceberg_catalog_lookup.hpp"
+#include "planning/metadata_io/manifest_list/iceberg_manifest_list_scan.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
-#include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/storage/statistics/geometry_stats.hpp"
@@ -15,9 +21,9 @@
 namespace duckdb {
 
 struct IcebergColumnStatsBindData : public TableFunctionData {
-	unique_ptr<IcebergManifestList> iceberg_table;
+	unique_ptr<IcebergLoadedManifestList> iceberg_table;
 	IcebergSnapshotScanInfo snapshot_to_scan;
-	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
+	shared_ptr<const IcebergTableMetadata> metadata;
 	optional_ptr<const IcebergTableSchema> schema;
 	unordered_map<uint64_t, ColumnIndex> source_to_column_id;
 };
@@ -38,7 +44,7 @@ public:
 	unordered_map<uint64_t, ColumnIndex>::const_iterator column_it;
 };
 
-//! GEOMETRY columns don't have a single scalar lower/upper bound; instead Iceberg stores the
+//! GEOMETRY and GEOGRAPHY columns don't have a single scalar lower/upper bound; instead Iceberg stores the
 //! min/max corner of the file's bounding box per coordinate axis (x, y, optional z, optional m).
 //! There is no scalar string that represents this, so we serialize the corner as a JSON object
 //! into the lower_bound / upper_bound columns. Callers that want a specific axis can cast the
@@ -63,15 +69,16 @@ static unique_ptr<FunctionData> IcebergColumnStatsBind(ClientContext &context, T
 
 	auto input_string = input.inputs[0].ToString();
 	IcebergOptions options(input.named_parameters);
-	auto resolved_metadata = IcebergUtils::ResolveTableMetadata(context, input_string, options);
+	auto resolved_metadata = IcebergCatalogLookup::ResolveTableMetadata(context, input_string, options);
 	ret->metadata = std::move(resolved_metadata.metadata);
 
-	ret->snapshot_to_scan = ret->metadata.GetSnapshot(*options.snapshot_lookup);
+	ret->snapshot_to_scan = ResolveIcebergSnapshot(*ret->metadata, *options.snapshot_lookup);
 
 	if (ret->snapshot_to_scan.snapshot) {
-		ret->iceberg_table = IcebergManifestList::Load(resolved_metadata.table_location, ret->metadata,
-		                                               ret->snapshot_to_scan, context, options);
-		ret->schema = ret->metadata.GetSchemaFromId(ret->snapshot_to_scan.schema_id);
+		ret->iceberg_table =
+		    IcebergManifestListScan::Load(resolved_metadata.table_location, *ret->metadata, ret->snapshot_to_scan,
+		                                  context, options, resolved_metadata.file_secret);
+		ret->schema = ret->metadata->GetSchemaFromId(ret->snapshot_to_scan.schema_id);
 
 		ret->source_to_column_id = ret->schema->GetSourceIdMap();
 	}
@@ -225,12 +232,11 @@ static void IcebergColumnStatsFunction(ClientContext &context, TableFunctionInpu
 						upper_bound_str = Value().ToString();
 					}
 				} else {
-					auto stats = IcebergPredicateStats::DeserializeBounds(context, lower_bound, upper_bound,
-					                                                      column.name, column.type);
-					//! GEOMETRY bounds are a bounding box (no scalar min/max), so lower_bound /
+					auto stats =
+					    IcebergBounds::DeserializeBounds(context, lower_bound, upper_bound, column.name, column.type);
+					//! GEOMETRY and GEOGRAPHY bounds are a bounding box (no scalar min/max), so lower_bound /
 					//! upper_bound carry the box serialized as a JSON object instead of a scalar.
-					bool is_geometry = column.type.id() == LogicalTypeId::GEOMETRY && stats.geometry_stats;
-					if (is_geometry) {
+					if (stats.geometry_stats) {
 						auto &extent = GeometryStats::GetExtent(*stats.geometry_stats);
 						lower_bound_str = GeometryBoundJson(extent, true);
 						upper_bound_str = GeometryBoundJson(extent, false);
@@ -266,7 +272,9 @@ static void IcebergColumnStatsFunction(ClientContext &context, TableFunctionInpu
 				// nan_value_count
 				output.data[col++].SetValue(out, nan_value_count);
 				// file_sequence_number
-				output.data[col++].SetValue(out, manifest_entry.GetFileSequenceNumber(table_entry.GetFile()));
+				auto file_sequence_number = manifest_entry.TryGetFileSequenceNumber(table_entry.GetFile());
+				output.data[col++].SetValue(out, file_sequence_number ? Value::BIGINT(*file_sequence_number)
+				                                                      : Value(LogicalType::BIGINT));
 				out++;
 			}
 			global_state.column_it = bind_data.source_to_column_id.begin();

@@ -3,15 +3,14 @@
 #include "duckdb/common/types/value.hpp"
 
 #include "catalog/rest/api/api_utils.hpp"
-#include "catalog/rest/iceberg_catalog.hpp"
+#include "catalog/iceberg_catalog.hpp"
 
 namespace duckdb {
 
 NoneAuthorization::NoneAuthorization(AttachedDatabase &db) : IcebergAuthorization(db, IcebergAuthorizationType::NONE) {
 }
 
-unique_ptr<IcebergAuthorization> NoneAuthorization::FromAttachOptions(AttachedDatabase &db,
-                                                                      IcebergAttachOptions &input) {
+unique_ptr<IcebergAuthorization> NoneAuthorization::FromAttachOptions(AttachedDatabase &db, IcebergRestOptions &input) {
 	auto result = make_uniq<NoneAuthorization>(db);
 
 	// Parse extra_http_headers if provided directly in attach options
@@ -28,7 +27,7 @@ unique_ptr<HTTPResponse> NoneAuthorization::Request(RequestType request_type, Cl
                                                     const string &data) {
 	// Merge extra HTTP headers
 	for (auto &entry : extra_http_headers) {
-		headers.Insert(entry.first, entry.second);
+		headers.InsertIfAbsent(entry.first, entry.second);
 	}
 
 	return APIUtils::Request(request_type, context, endpoint_builder, headers, data);

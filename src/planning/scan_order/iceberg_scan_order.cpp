@@ -1,6 +1,6 @@
 #include "planning/scan_order/iceberg_scan_order.hpp"
 
-#include "core/expression/iceberg_predicate_stats.hpp"
+#include "planning/pruning/iceberg_predicate_stats.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -50,7 +50,7 @@ bool IcebergScanOrder::IsPending() const {
 }
 
 void IcebergScanOrder::Apply(ClientContext &context, const IcebergTableSchema &schema,
-                             bool has_matching_delete_manifests, vector<BoundIcebergManifestEntry> &manifest_entries) {
+                             bool has_matching_delete_manifests, vector<IcebergResolvedDataFile> &files) {
 	if (!options || applied) {
 		return;
 	}
@@ -60,7 +60,7 @@ void IcebergScanOrder::Apply(ClientContext &context, const IcebergTableSchema &s
 	if (opts.column_type != OrderByColumnType::NUMERIC || opts.column_idx.HasChildren()) {
 		return;
 	}
-	if (manifest_entries.size() <= 1) {
+	if (files.size() <= 1) {
 		return;
 	}
 
@@ -74,25 +74,34 @@ void IcebergScanOrder::Apply(ClientContext &context, const IcebergTableSchema &s
 
 	bool can_prune = opts.row_limit.IsValid();
 	vector<IcebergOrderEntry> order_entries;
-	order_entries.reserve(manifest_entries.size());
-	for (idx_t i = 0; i < manifest_entries.size(); i++) {
-		auto &data_file = manifest_entries[i].entry.data_file;
+	order_entries.reserve(files.size());
+	for (idx_t i = 0; i < files.size(); i++) {
+		auto &data_file = files[i].file;
 		auto lower_it = data_file.lower_bounds.find(field_id);
 		auto upper_it = data_file.upper_bounds.find(field_id);
 		if (lower_it == data_file.lower_bounds.end() || upper_it == data_file.upper_bounds.end()) {
 			return;
 		}
-		auto stats = IcebergPredicateStats::DeserializeBounds(context, lower_it->second, upper_it->second,
-		                                                      order_column.name, order_column.type);
+		auto stats = IcebergPredicateStats::DeserializeBoundsForPruning(context, lower_it->second, upper_it->second,
+		                                                                order_column.name, order_column.type);
 		if (!stats.lower_bound || !stats.upper_bound || stats.lower_bound->IsNull() || stats.upper_bound->IsNull()) {
 			return;
 		}
 		auto null_it = data_file.null_value_counts.find(field_id);
-		if (null_it == data_file.null_value_counts.end() || null_it->second > 0) {
+		// A file with a colocated vector cannot guarantee record_count surviving rows for the limit.
+		if (null_it == data_file.null_value_counts.end() || null_it->second > 0 || files[i].deletion_vector) {
 			can_prune = false;
 		}
+		auto upper_bound = *stats.upper_bound;
+		if (order_column.type.id() == LogicalTypeId::FLOAT || order_column.type.id() == LogicalTypeId::DOUBLE) {
+			// Iceberg bounds exclude NaN, which sorts last: a file that may hold NaN is unbounded above
+			auto nan_it = data_file.nan_value_counts.find(field_id);
+			if (nan_it == data_file.nan_value_counts.end() || nan_it->second != 0) {
+				upper_bound = Value("nan").DefaultCastAs(order_column.type);
+			}
+		}
 		order_entries.push_back(
-		    {i, *stats.lower_bound, *stats.upper_bound, NumericCast<idx_t>(data_file.record_count)});
+		    {i, *stats.lower_bound, std::move(upper_bound), NumericCast<idx_t>(data_file.record_count)});
 	}
 
 	if (has_matching_delete_manifests) {
@@ -121,7 +130,8 @@ void IcebergScanOrder::Apply(ClientContext &context, const IcebergTableSchema &s
 			const auto &frontier = primary(order_entries[k]);
 			idx_t guaranteed = 0;
 			for (idx_t j = 0; j < k; j++) {
-				if (!ScanOrderCompare(opposite(order_entries[j]), frontier, stat_type)) {
+				// a file that ties with the frontier is not guaranteed: later ORDER BY keys can rank its rows
+				if (ScanOrderCompare(frontier, opposite(order_entries[j]), stat_type)) {
 					guaranteed += order_entries[j].count;
 				}
 				if (guaranteed >= row_limit) {
@@ -141,12 +151,12 @@ void IcebergScanOrder::Apply(ClientContext &context, const IcebergTableSchema &s
 		           order_entries.size(), opts.row_limit.GetIndex());
 	}
 
-	vector<BoundIcebergManifestEntry> reordered;
+	vector<IcebergResolvedDataFile> reordered;
 	reordered.reserve(keep);
 	for (idx_t i = 0; i < keep; i++) {
-		reordered.push_back(manifest_entries[order_entries[i].entry_idx]);
+		reordered.push_back(files[order_entries[i].entry_idx]);
 	}
-	manifest_entries = std::move(reordered);
+	files = std::move(reordered);
 }
 
 } // namespace duckdb
