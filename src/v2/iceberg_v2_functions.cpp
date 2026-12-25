@@ -811,20 +811,28 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 				}
 				row.push_back(Literal(file.record_count));
 				row.push_back(Literal(file.file_size_in_bytes));
-				row.push_back(FieldIdMapLiteral(file.column_sizes, "MAP(INTEGER, BIGINT)"));
-				row.push_back(FieldIdMapLiteral(file.value_counts, "MAP(INTEGER, BIGINT)"));
-				row.push_back(FieldIdMapLiteral(file.null_value_counts, "MAP(INTEGER, BIGINT)"));
-				row.push_back(FieldIdMapLiteral(file.nan_value_counts, "MAP(INTEGER, BIGINT)"));
-				row.push_back(FieldIdMapLiteral(file.lower_bounds, "MAP(INTEGER, BLOB)"));
-				row.push_back(FieldIdMapLiteral(file.upper_bounds, "MAP(INTEGER, BLOB)"));
+				// as the original, a metric without entries is NULL
+				auto metric_map = [](const auto &metrics, const char *type) {
+					return metrics.empty() ? std::string("NULL") : FieldIdMapLiteral(metrics, type);
+				};
+				row.push_back(metric_map(file.column_sizes, "MAP(INTEGER, BIGINT)"));
+				row.push_back(metric_map(file.value_counts, "MAP(INTEGER, BIGINT)"));
+				row.push_back(metric_map(file.null_value_counts, "MAP(INTEGER, BIGINT)"));
+				row.push_back(metric_map(file.nan_value_counts, "MAP(INTEGER, BIGINT)"));
+				row.push_back(metric_map(file.lower_bounds, "MAP(INTEGER, BLOB)"));
+				row.push_back(metric_map(file.upper_bounds, "MAP(INTEGER, BLOB)"));
 				row.push_back("NULL");
-				row.push_back("NULL");
+				std::string split_offsets;
+				for (auto offset : file.split_offsets) {
+					split_offsets += (split_offsets.empty() ? "" : ", ") + std::to_string(offset);
+				}
+				row.push_back(file.split_offsets.empty() ? "NULL" : "[" + split_offsets + "]::BIGINT[]");
 				std::string equality;
 				for (auto id : file.equality_ids) {
 					equality += (equality.empty() ? "" : ", ") + std::to_string(id);
 				}
 				row.push_back(file.equality_ids.empty() ? "NULL" : "[" + equality + "]");
-				row.push_back("NULL");
+				row.push_back(file.sort_order_id ? std::to_string(*file.sort_order_id) : std::string("NULL"));
 				row.push_back(Literal(file.first_row_id));
 				row.push_back(file.referenced_data_file ? SQLString(*file.referenced_data_file) : "NULL");
 				row.push_back(Literal(file.content_offset));

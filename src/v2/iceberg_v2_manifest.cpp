@@ -369,6 +369,17 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 		file.content_offset = OptInt(StructGet(data_file, "content_offset"));
 		file.content_size_in_bytes = OptInt(StructGet(data_file, "content_size_in_bytes"));
 		file.first_row_id = OptInt(StructGet(data_file, "first_row_id"));
+		auto split_offsets = StructGet(data_file, "split_offsets");
+		if (split_offsets && !split_offsets->IsNull()) {
+			for (idx_t i = 0; i < split_offsets->GetChildCount(); i++) {
+				if (!split_offsets->GetChild(i).IsNull()) {
+					file.split_offsets.push_back(GetInt(split_offsets->GetChild(i)));
+				}
+			}
+		}
+		if (auto sort_order_id = OptInt(StructGet(data_file, "sort_order_id"))) {
+			file.sort_order_id = static_cast<int32_t>(*sort_order_id);
+		}
 		// tombstones never received row ids; the other files inherit theirs in manifest order
 		if (!file.first_row_id && next_row_id && entry.status != EntryStatus::DELETED) {
 			file.first_row_id = *next_row_id;

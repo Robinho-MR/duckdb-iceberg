@@ -352,6 +352,9 @@ struct IcebergDataFile {
 	std::map<int32_t, int64_t> nan_value_counts;
 	std::map<int32_t, std::string> lower_bounds;
 	std::map<int32_t, std::string> upper_bounds;
+	//! As recorded, for the metadata functions
+	std::vector<int64_t> split_offsets;
+	std::optional<int32_t> sort_order_id;
 };
 
 struct IcebergManifestEntry {

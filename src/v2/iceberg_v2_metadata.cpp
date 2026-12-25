@@ -865,6 +865,63 @@ std::string DuckDBTypeSQLWithoutCrs(const IcebergColumn &column) {
 	return *TypeSQL(column, false);
 }
 
+//! Collects the field ids of a column and its nested fields, failing on a negative or repeated one
+void CollectFieldIds(const IcebergColumn &column, int32_t schema_id, std::set<int32_t> &ids) {
+	if (column.id < 0 || !ids.insert(column.id).second) {
+		throw InvalidConfigurationException("Iceberg schema " + std::to_string(schema_id) +
+		                                    " has a negative or duplicate field id " + std::to_string(column.id));
+	}
+	for (auto &child : column.children) {
+		CollectFieldIds(child, schema_id, ids);
+	}
+}
+
+//! As the original: the ids the metadata refers to by are never negative, and unique where they name something
+void ValidateIds(const IcebergTableMetadata &metadata) {
+	for (auto &schema : metadata.schemas) {
+		if (schema.first < 0) {
+			throw InvalidConfigurationException("Iceberg metadata has a negative schema-id");
+		}
+		std::set<int32_t> ids;
+		for (auto &column : schema.second.columns) {
+			CollectFieldIds(column, schema.first, ids);
+		}
+	}
+	auto current = metadata.schemas.find(metadata.current_schema_id);
+	if (current != metadata.schemas.end() && current->second.columns.empty()) {
+		throw InvalidConfigurationException("Iceberg schema " + std::to_string(metadata.current_schema_id) +
+		                                    " contains no fields");
+	}
+	for (auto &spec : metadata.partition_specs) {
+		if (spec.first < 0) {
+			throw InvalidConfigurationException("Iceberg metadata has a negative spec-id");
+		}
+		std::set<int32_t> field_ids;
+		for (auto &field : spec.second.fields) {
+			if (field.source_id < 0 || field.field_id < 0 || !field_ids.insert(field.field_id).second) {
+				throw InvalidConfigurationException("Iceberg partition spec " + std::to_string(spec.first) +
+				                                    " has a negative or duplicate field id");
+			}
+		}
+	}
+	for (auto &order : metadata.sort_orders) {
+		if (order.order_id < 0) {
+			throw InvalidConfigurationException("Iceberg metadata has a negative order-id");
+		}
+	}
+	for (auto &snapshot : metadata.snapshots) {
+		if (metadata.format_version >= 2 && !snapshot.sequence_number) {
+			throw InvalidConfigurationException("Iceberg snapshot " + std::to_string(snapshot.snapshot_id) +
+			                                    " has no sequence-number");
+		}
+		if ((snapshot.sequence_number && *snapshot.sequence_number < 0) ||
+		    (snapshot.schema_id && *snapshot.schema_id < 0)) {
+			throw InvalidConfigurationException("Iceberg snapshot " + std::to_string(snapshot.snapshot_id) +
+			                                    " has a negative sequence-number or schema-id");
+		}
+	}
+}
+
 IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	JsonDocument doc(json);
 	auto root = doc.Root();
@@ -877,6 +934,13 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	if (metadata.format_version < 1) {
 		throw InvalidConfigurationException("'format-version' " + std::to_string(metadata.format_version) +
 		                                    " in the metadata.json file is not a valid Iceberg format version");
+	}
+	for (auto key : {"last-column-id", "last-partition-id", "last-sequence-number", "default-sort-order-id",
+	                 "current-schema-id", "default-spec-id"}) {
+		auto value = GetOptInt(root, key);
+		if (value && *value < 0) {
+			throw InvalidConfigurationException(std::string("Iceberg metadata has a negative ") + key);
+		}
 	}
 	if (metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
 		throw NotImplementedException("Iceberg format-version " + std::to_string(metadata.format_version) +
@@ -989,7 +1053,12 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 				size_t field_idx, field_max;
 				yyjson_val *field;
 				yyjson_arr_foreach(fields, field_idx, field_max, field) {
-					sort_order.source_ids.push_back(static_cast<int32_t>(GetOptInt(field, "source-id").value_or(-1)));
+					auto source_id = GetOptInt(field, "source-id");
+					if (source_id && *source_id < 0) {
+						throw InvalidConfigurationException(
+						    "Iceberg sort order " + std::to_string(sort_order.order_id) + " has a negative source-id");
+					}
+					sort_order.source_ids.push_back(static_cast<int32_t>(source_id.value_or(-1)));
 					auto text = [&](const char *key, const char *fallback) {
 						auto value = Get(field, key);
 						return value && yyjson_is_str(value) ? std::string(yyjson_get_str(value))
@@ -1053,6 +1122,7 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 			                 return a.second < b.second;
 		                 });
 	}
+	ValidateIds(metadata);
 	return metadata;
 }
 
