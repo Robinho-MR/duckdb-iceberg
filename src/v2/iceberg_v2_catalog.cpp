@@ -2191,6 +2191,9 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 
 //! What CREATE TABLE ... WITH (...) sets: the format version, the location and
 //! the other table properties
+//! Throws for a table property Iceberg derives from the state of the table, which `function` cannot change
+void VerifyNotReservedProperty(const std::string &key, const std::string &function);
+
 struct CreateOptions {
 	int32_t format_version = 2;
 	std::string location;
@@ -2198,14 +2201,6 @@ struct CreateOptions {
 };
 
 CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<std::string, Value>> &options) {
-	static constexpr const char *RESERVED[] = {"uuid",
-	                                           "snapshot-count",
-	                                           "current-snapshot-id",
-	                                           "current-snapshot-summary",
-	                                           "current-snapshot-timestamp-ms",
-	                                           "current-schema",
-	                                           "default-partition-spec",
-	                                           "default-sort-order"};
 	auto &factory = context.GetFactory();
 	CreateOptions result;
 	result.format_version = DefaultFormatVersion(context);
@@ -2230,13 +2225,7 @@ CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<s
 			result.location = option.second.ToText();
 			continue;
 		}
-		for (auto reserved : RESERVED) {
-			if (name == reserved) {
-				throw InvalidInputException("'" + option.first +
-				                            "' is a reserved Iceberg table property and can't be changed with "
-				                            "CREATE TABLE ... WITH");
-			}
-		}
+		VerifyNotReservedProperty(option.first, "CREATE TABLE ... WITH");
 		result.properties[option.first] = option.second.ToText();
 	}
 	// new tables shred their variants unless the statement says otherwise
@@ -4126,14 +4115,6 @@ struct ReplaceOptions {
 
 ReplaceOptions ParseReplaceOptions(Context &context, const IcebergTableMetadata &metadata, const std::string &name,
                                    const std::vector<std::pair<std::string, Value>> &options) {
-	static constexpr const char *RESERVED[] = {"uuid",
-	                                           "snapshot-count",
-	                                           "current-snapshot-id",
-	                                           "current-snapshot-summary",
-	                                           "current-snapshot-timestamp-ms",
-	                                           "current-schema",
-	                                           "default-partition-spec",
-	                                           "default-sort-order"};
 	auto &factory = context.GetFactory();
 	ReplaceOptions result;
 	result.format_version = metadata.format_version;
@@ -4177,13 +4158,7 @@ ReplaceOptions ParseReplaceOptions(Context &context, const IcebergTableMetadata 
 		if (lower == "format-version" || lower == "location") {
 			continue;
 		}
-		for (auto reserved : RESERVED) {
-			if (lower == reserved) {
-				throw InvalidInputException("'" + option.first +
-				                            "' is a reserved Iceberg table property and can't be changed with "
-				                            "CREATE OR REPLACE TABLE ... WITH");
-			}
-		}
+		VerifyNotReservedProperty(option.first, "CREATE OR REPLACE TABLE ... WITH");
 		result.properties[option.first] = option.second.ToText();
 	}
 	return result;
@@ -4833,8 +4808,6 @@ void VerifyPromotion(Factory &factory, const IcebergTableMetadata &metadata, con
 	}
 }
 
-void VerifyNotReservedProperty(const std::string &key, const std::string &function);
-
 //! `ALTER TABLE ... SET (...)` upgrades the format version and sets properties, `RESET (...)` removes properties
 void AlterTableOptions(VirtualSchemaEntry::TableAlterInput &input, IcebergRestTransaction &transaction,
                        IcebergRestTable &rest_table, const IcebergTableMetadata &metadata) {
@@ -5444,11 +5417,11 @@ void VerifyNotReservedProperty(const std::string &key, const std::string &functi
 		}
 		if (Lower(key) == "format-version") {
 			throw InvalidInputException("Cannot change 'format-version' with " + function +
-			                            "(), use ALTER TABLE ... SET ('format-version' = ...) to upgrade the "
+			                            ", use ALTER TABLE ... SET ('format-version' = ...) to upgrade the "
 			                            "table");
 		}
 		throw InvalidInputException("'" + key + "' is a reserved Iceberg table property and can't be changed with " +
-		                            function + "()");
+		                            function);
 	}
 }
 
@@ -5511,14 +5484,14 @@ void PropertyChangeBind(TableFunction::BindInput &input, bool table, bool set) {
 	}
 	if (table) {
 		for (auto &update : change.updates) {
-			VerifyNotReservedProperty(update.first, function);
+			VerifyNotReservedProperty(update.first, function + "()");
 			if (Lower(update.first) == "encryption.key-id") {
 				throw NotImplementedException("Iceberg table encryption is not "
 				                              "supported (encryption.key-id is set)");
 			}
 		}
 		for (auto &removal : change.removals) {
-			VerifyNotReservedProperty(removal, function);
+			VerifyNotReservedProperty(removal, function + "()");
 		}
 	}
 	input.AddResultColumn("Success", context.GetFactory().ParseType("BIGINT"));
