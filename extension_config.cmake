@@ -3,8 +3,8 @@ if (NOT EMSCRIPTEN)
   duckdb_extension_load(avro
   LOAD_TESTS
   GIT_URL https://github.com/duckdb/duckdb-avro
-  # The first avro on the V2 C++ API: the scans read manifests with its read_avro
-  GIT_TAG 4d95356ce9433a14165156dbc6f59dcc91bd4889
+  # On the V2 C++ API, with the fixed-decimal sign bit: the scans read manifests with its read_avro
+  GIT_TAG b7b157f50dd0a3e6cfd30d9dd273a388fc2b9939
   SUBMODULES "third_party/avro-c"
   APPLY_PATCHES
 )
