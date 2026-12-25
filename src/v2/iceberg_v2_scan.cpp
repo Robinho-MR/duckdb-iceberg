@@ -2739,7 +2739,8 @@ constexpr const char *TASK_COLUMNS[][2] = {{"file_path", "VARCHAR"},
                                            {"schema_id", "INTEGER"},
                                            {"metadata", "VARIANT"},
                                            {"schema", nullptr},
-                                           {"row_filter", "VARCHAR"}};
+                                           {"row_filter", "VARCHAR"},
+                                           {"partition_values", nullptr}};
 constexpr idx_t NO_TASK_FIELD = static_cast<idx_t>(-1);
 
 enum TaskColumn : idx_t {
@@ -2757,6 +2758,7 @@ enum TaskColumn : idx_t {
 	TASK_METADATA,
 	TASK_SCHEMA,
 	TASK_ROW_FILTER,
+	TASK_PARTITION_VALUES,
 	TASK_COLUMN_COUNT
 };
 
@@ -2993,6 +2995,57 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 			}
 		}
 	}
+	// the partition tuple by partition field id, as the scan reads it: one type per field id over every spec, the
+	// live field's over a void one, and none where specs disagree
+	struct PartitionValueField {
+		std::string type;
+		bool is_void = false;
+		bool conflict = false;
+	};
+	std::map<int32_t, PartitionValueField> value_fields;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			auto source = PartitionSource(metadata, schema, field.source_id);
+			if (!source) {
+				continue;
+			}
+			bool is_void = field.transform == "void";
+			bool keeps_type = field.transform == "identity" || StartsWith(field.transform, "truncate") || is_void;
+			PartitionValueField value_field {keeps_type ? DuckDBTypeSQLWithoutCrs(*source) : "INTEGER", is_void};
+			auto entry = value_fields.emplace(field.field_id, value_field);
+			auto &existing = entry.first->second;
+			if (existing.is_void && !is_void) {
+				existing = value_field;
+			} else if (existing.is_void == is_void && existing.type != value_field.type) {
+				existing.conflict = true;
+			}
+		}
+	}
+	auto partition_values = [&](const IcebergDataFile *data_file, int32_t spec_id) {
+		auto spec = metadata.partition_specs.find(spec_id);
+		std::string result;
+		for (auto &value_field : value_fields) {
+			if (value_field.second.conflict) {
+				continue;
+			}
+			std::optional<std::string> value;
+			if (data_file && spec != metadata.partition_specs.end()) {
+				for (auto &field : spec->second.fields) {
+					if (field.field_id != value_field.first) {
+						continue;
+					}
+					for (auto &partition_value : data_file->partition) {
+						if (partition_value.first == field.name) {
+							value = partition_value.second;
+						}
+					}
+				}
+			}
+			result += (result.empty() ? "" : ", ") + SQLString(std::to_string(value_field.first)) + ": CAST(" +
+			          OptionalLiteral(value) + " AS " + value_field.second.type + ")";
+		}
+		return "{" + result + "}";
+	};
 	auto snapshot_id = scan.snapshot ? std::to_string(scan.snapshot->snapshot_id) : std::string("NULL");
 	std::vector<std::string> rows;
 	for (auto &file : plan.files) {
@@ -3029,7 +3082,8 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		               (produce_sequence_number ? std::to_string(file.sequence_number) : std::string("NULL")) +
 		               "::BIGINT, " + OptionalLiteral(file.first_row_id) + "::BIGINT, " + std::to_string(file.spec_id) +
 		               "::INTEGER, {" + constants + "}, CAST([" + deletes + "] AS " + DELETE_FILE_TYPE + "[]), " +
-		               snapshot_id + "::BIGINT, " + std::to_string(scan.schema_id) + "::INTEGER)");
+		               snapshot_id + "::BIGINT, " + std::to_string(scan.schema_id) + "::INTEGER, " +
+		               partition_values(&data_file, file.spec_id) + ")");
 	}
 	std::string where;
 	if (rows.empty()) {
@@ -3041,7 +3095,8 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		}
 		rows.push_back("(NULL::VARCHAR, NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, "
 		               "NULL::INTEGER, {" +
-		               constants + "}, CAST([] AS " + DELETE_FILE_TYPE + "[]), NULL::BIGINT, NULL::INTEGER)");
+		               constants + "}, CAST([] AS " + DELETE_FILE_TYPE + "[]), NULL::BIGINT, NULL::INTEGER, " +
+		               partition_values(nullptr, -1) + ")");
 		where = " WHERE false";
 	}
 	std::string values;
@@ -3049,10 +3104,12 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		values += (values.empty() ? "" : ", ") + row;
 	}
 	input.ReplaceWithQuery(
-	    "SELECT t.*, m.metadata, CAST(NULL AS " + SchemaStructSQL(schema) + ") AS \"schema\", CAST(" +
-	    OptionalLiteral(row_filter) + " AS VARCHAR) AS row_filter FROM (VALUES " + values +
+	    "SELECT t.* EXCLUDE (partition_values), m.metadata, CAST(NULL AS " + SchemaStructSQL(schema) +
+	    ") AS \"schema\", CAST(" + OptionalLiteral(row_filter) +
+	    " AS VARCHAR) AS row_filter, t.partition_values FROM (VALUES " + values +
 	    ") t(file_path, file_format, file_size_in_bytes, record_count, sequence_number, first_row_id, "
-	    "partition_spec_id, partition_constants, delete_files, snapshot_id, schema_id), (SELECT CAST(CAST(" +
+	    "partition_spec_id, partition_constants, delete_files, snapshot_id, schema_id, partition_values), "
+	    "(SELECT CAST(CAST(" +
 	    SQLString(metadata.metadata_json) + " AS JSON) AS VARIANT) AS metadata) m" + where);
 }
 
@@ -3079,7 +3136,7 @@ TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type) {
 		std::string name = TASK_COLUMNS[c][0];
 		auto entry = indexes.find(name);
 		if (entry == indexes.end()) {
-			if (c == TASK_ROW_FILTER) {
+			if (c == TASK_ROW_FILTER || c == TASK_PARTITION_VALUES) {
 				result.fields.push_back(NO_TASK_FIELD);
 				continue;
 			}
