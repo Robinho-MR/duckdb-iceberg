@@ -805,6 +805,24 @@ bool ResolveFilterColumn(const ScanData &data, const TableFunction::FilterPushdo
 	return true;
 }
 
+//! As the original fixes inclusive time projections: older writers put the values of a negative period into the
+//! next partition, so the period after a negative one may also hold them
+bool LegacyTimeProjection(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	auto &transform = field.transform;
+	if (transform == "year" || transform == "month" || transform == "hour") {
+		return true;
+	}
+	auto source = schema.FindColumn(field.source_id);
+	return transform == "day" && source && source->type != "date";
+}
+
+//! `transformed`, the partition value of a constant, moved to the next period when it is negative
+std::string NextPeriodIfNegative(const IcebergPartitionField &field, const std::string &transformed) {
+	auto zero = field.transform == "day" ? std::string("DATE '1970-01-01'") : std::string("0");
+	return "(CASE WHEN " + transformed + " < " + zero + " THEN " + transformed + " + 1 ELSE " + transformed +
+	       " END)";
+}
+
 struct ManifestPruner {
 	Context &context;
 	const ScanData &data;
@@ -903,6 +921,27 @@ struct ManifestPruner {
 			auto column = Column(expression.GetChild(0));
 			return column ? IsNull(manifest, *column) : std::string();
 		}
+		case ExpressionType::COMPARE_NOTEQUAL: {
+			auto left = expression.GetChild(0);
+			auto right = expression.GetChild(1);
+			if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+				std::swap(left, right);
+			}
+			auto column = right.GetType() == ExpressionType::VALUE_CONSTANT ? Column(left) : nullptr;
+			if (!column) {
+				return std::string();
+			}
+			std::vector<Value> constants;
+			constants.push_back(right.GetConstantValue());
+			return Excludes(manifest, *column, constants);
+		}
+		case ExpressionType::OPERATOR_NOT:
+			if (expression.GetChildCount() != 1 || expression.GetChild(0).GetType() != ExpressionType::COMPARE_IN) {
+				return std::string();
+			}
+			return NotIn(manifest, expression.GetChild(0));
+		case ExpressionType::COMPARE_NOT_IN:
+			return NotIn(manifest, expression);
 		case ExpressionType::COMPARE_NOT_DISTINCT_FROM: {
 			auto left = expression.GetChild(0);
 			auto right = expression.GetChild(1);
@@ -920,6 +959,71 @@ struct ManifestPruner {
 		default:
 			return std::string();
 		}
+	}
+
+	//! As Excludes, for the candidates of an IN that a NOT negates
+	std::string NotIn(const IcebergManifest &manifest, const Expression &in) const {
+		auto column = in.GetChildCount() >= 2 ? Column(in.GetChild(0)) : nullptr;
+		if (!column) {
+			return std::string();
+		}
+		std::vector<Value> constants;
+		for (idx_t i = 1; i < in.GetChildCount(); i++) {
+			auto candidate = in.GetChild(i);
+			if (candidate.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return std::string();
+			}
+			constants.push_back(candidate.GetConstantValue());
+		}
+		return Excludes(manifest, *column, constants);
+	}
+
+	//! SQL that is false only when every file of the manifest holds only one of `constants` in `column`, as an
+	//! identity partition with equal bounds and no NULL or NaN says
+	std::string Excludes(const IcebergManifest &manifest, const IcebergColumn &column,
+	                     const std::vector<Value> &constants) const {
+		if (!column.children.empty()) {
+			return std::string();
+		}
+		for (auto &constant : constants) {
+			if (constant.IsNull()) {
+				// no row is unequal to NULL
+				return "false";
+			}
+		}
+		auto &spec = data.specs.at(manifest.partition_spec_id);
+		std::string result;
+		for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
+			auto &field = spec.fields[i];
+			auto &summary = manifest.partitions[i];
+			if (field.source_id != column.id || field.transform != "identity" || summary.contains_null ||
+			    !summary.lower_bound || !summary.upper_bound) {
+				continue;
+			}
+			auto result_type = PartitionResultIcebergType(field, data.schema);
+			auto floating = result_type == "float" || result_type == "double";
+			if (result_type == "uuid" || (floating && (!summary.contains_nan || *summary.contains_nan))) {
+				continue;
+			}
+			IcebergColumn bound_column;
+			bound_column.type = result_type;
+			auto lower = DecodeIcebergPruningBound(context.GetFactory(), bound_column, *summary.lower_bound, false);
+			auto upper = DecodeIcebergPruningBound(context.GetFactory(), bound_column, *summary.upper_bound, true);
+			if (!lower || !upper) {
+				continue;
+			}
+			auto sql_type = PartitionResultType(field, data.schema);
+			auto low = "CAST(" + SQLString(*lower) + " AS " + sql_type + ")";
+			auto high = "CAST(" + SQLString(*upper) + " AS " + sql_type + ")";
+			std::string excluded;
+			for (auto &constant : constants) {
+				auto value = "CAST(" + constant.ToSQLString() + " AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
+				excluded += (excluded.empty() ? "" : " OR ") + std::string("(") + low + " = " + value + " AND " + high +
+				            " = " + value + ")";
+			}
+			result += (result.empty() ? "" : " AND ") + std::string("coalesce(NOT (") + excluded + "), true)";
+		}
+		return result.empty() ? result : "(" + result + ")";
 	}
 
 	//! "false" when no file of the manifest holds a NULL `column`
@@ -990,16 +1094,23 @@ struct ManifestPruner {
 			                                          "CAST(" + constant.ToSQLString() + " AS " +
 			                                              DuckDBTypeSQLWithoutCrs(column) + ")") +
 			             ")";
+			// as the original fixes inclusive time projections, the period after a negative one may hold its values
+			auto next = LegacyTimeProjection(field, data.schema)
+			                ? NextPeriodIfNegative(field, value)
+			                : value;
 			std::string check;
 			switch (type) {
 			case ExpressionType::COMPARE_EQUAL:
 				check = low + " <= " + value + " AND " + value + " <= " + high;
+				if (next != value) {
+					check = "(" + check + ") OR (" + low + " <= " + next + " AND " + next + " <= " + high + ")";
+				}
 				break;
 			case ExpressionType::COMPARE_LESSTHAN:
-				check = low + (identity ? " < " : " <= ") + value;
+				check = low + (identity ? " < " : " <= ") + next;
 				break;
 			case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-				check = low + " <= " + value;
+				check = low + " <= " + next;
 				break;
 			case ExpressionType::COMPARE_GREATERTHAN:
 				check = high + (identity ? " > " : " >= ") + value;
@@ -1021,13 +1132,16 @@ struct ManifestPruner {
 // may rule it out, as the IcebergFilePruner of the original extension does
 //===--------------------------------------------------------------------===//
 
-//! A comparison, IN, IS NULL or IS NOT NULL of a column or struct field that a filter requires
+//! A comparison, IN, NOT IN, IS NULL or IS NOT NULL of a column or struct field that a filter requires, or an OR of
+//! such conjunctions of one column
 struct FilterAtom {
 	ExpressionType type;
 	FilterColumn column;
-	//! The constant of a comparison, the candidates of an IN
+	//! The constant of a comparison, the candidates of an IN or NOT IN
 	std::vector<Value> constants;
 	std::string text;
+	//! Of an OR: the conjuncts of each alternative
+	std::vector<std::vector<FilterAtom>> alternatives;
 	//! A comparison of the variant_comparator key of a VARIANT column, or of the fields `variant_path` extracts
 	bool variant = false;
 	std::vector<Value> variant_path;
@@ -1056,6 +1170,8 @@ const char *ComparisonOperator(ExpressionType type) {
 	switch (type) {
 	case ExpressionType::COMPARE_EQUAL:
 		return "=";
+	case ExpressionType::COMPARE_NOTEQUAL:
+		return "!=";
 	case ExpressionType::COMPARE_LESSTHAN:
 		return "<";
 	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
@@ -1183,7 +1299,63 @@ std::string FilterText(const Expression &expression, const std::string &column) 
 	}
 }
 
-//! The conjuncts of a filter the pruner understands. An OR rules nothing out, as in the original.
+void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdownInput &input, Expression expression,
+                        std::vector<FilterAtom> &result);
+
+//! A NOT IN of a column or struct field and constants
+void CollectNotIn(const ScanData &data, const TableFunction::FilterPushdownInput &input, const Expression &in,
+                  std::vector<FilterAtom> &result) {
+	FilterAtom atom {ExpressionType::COMPARE_NOT_IN, {}, {}, {}};
+	if (in.GetChildCount() < 2 || !ResolveFilterColumn(data, input, in.GetChild(0), atom.column)) {
+		return;
+	}
+	std::string candidates;
+	for (idx_t i = 1; i < in.GetChildCount(); i++) {
+		auto candidate = in.GetChild(i);
+		if (candidate.GetType() != ExpressionType::VALUE_CONSTANT) {
+			return;
+		}
+		atom.constants.push_back(candidate.GetConstantValue());
+		candidates += (candidates.empty() ? "" : ", ") + atom.constants.back().ToSQLString();
+	}
+	atom.text = atom.column.name + " NOT IN (" + candidates + ")";
+	result.push_back(std::move(atom));
+}
+
+//! An OR whose alternatives are conjunctions of atoms of one column, as the original prunes the filter of a column
+void CollectDisjunction(const ScanData &data, const TableFunction::FilterPushdownInput &input,
+                        const Expression &expression, std::vector<FilterAtom> &result) {
+	FilterAtom atom {ExpressionType::CONJUNCTION_OR, {}, {}, {}};
+	for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+		std::vector<FilterAtom> conjuncts;
+		CollectFilterAtoms(data, input, expression.GetChild(i), conjuncts);
+		if (conjuncts.empty()) {
+			// an alternative the pruner cannot judge may hold for any file
+			return;
+		}
+		std::string text;
+		for (auto &conjunct : conjuncts) {
+			if (!atom.column.column) {
+				atom.column = conjunct.column;
+			} else if (atom.column.column != conjunct.column.column) {
+				return;
+			}
+			text += (text.empty() ? "" : " AND ") + conjunct.text;
+		}
+		if (conjuncts.size() > 1) {
+			text = "(" + text + ")";
+		}
+		atom.text += (atom.text.empty() ? "" : " OR ") + text;
+		atom.alternatives.push_back(std::move(conjuncts));
+	}
+	if (!atom.column.column) {
+		return;
+	}
+	atom.text = "(" + atom.text + ")";
+	result.push_back(std::move(atom));
+}
+
+//! The conjuncts of a filter the pruner understands
 void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdownInput &input, Expression expression,
                         std::vector<FilterAtom> &result) {
 	auto type = expression.GetType();
@@ -1193,6 +1365,19 @@ void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdow
 			CollectFilterAtoms(data, input, expression.GetChild(i), result);
 		}
 		return;
+	case ExpressionType::CONJUNCTION_OR:
+		CollectDisjunction(data, input, expression, result);
+		return;
+	case ExpressionType::COMPARE_NOT_IN:
+		CollectNotIn(data, input, expression, result);
+		return;
+	case ExpressionType::OPERATOR_NOT: {
+		if (expression.GetChildCount() == 1 && expression.GetChild(0).GetType() == ExpressionType::COMPARE_IN) {
+			CollectNotIn(data, input, expression.GetChild(0), result);
+		}
+		return;
+	}
+	case ExpressionType::COMPARE_NOTEQUAL:
 	case ExpressionType::COMPARE_EQUAL:
 	case ExpressionType::COMPARE_LESSTHAN:
 	case ExpressionType::COMPARE_GREATERTHAN:
@@ -1210,7 +1395,8 @@ void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdow
 		}
 		if (ResolveVariantReference(data, input, left, atom)) {
 			// the bounds of a scalar also bound the elements of an array, which sorts after every primitive
-			if (type == ExpressionType::COMPARE_GREATERTHAN || type == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+			if (type == ExpressionType::COMPARE_GREATERTHAN || type == ExpressionType::COMPARE_GREATERTHANOREQUALTO ||
+			    type == ExpressionType::COMPARE_NOTEQUAL) {
 				return;
 			}
 			atom.constants.push_back(right.GetConstantValue());
@@ -1598,11 +1784,49 @@ struct DataFilePruner {
 		return nan_count->second != 0;
 	}
 
+	//! Whether an OR rules a file out, from what `check` says of each conjunct of its alternatives
+	template <class CHECK>
+	static std::optional<std::string> DisjunctionCheck(const FilterAtom &atom, CHECK &&check) {
+		std::string result;
+		for (auto &alternative : atom.alternatives) {
+			std::string conjunction;
+			bool known = false;
+			bool ruled_out = false;
+			for (auto &conjunct : alternative) {
+				auto sql = check(conjunct);
+				if (!sql) {
+					continue;
+				}
+				known = true;
+				if (*sql == "false") {
+					ruled_out = true;
+					break;
+				}
+				conjunction += (conjunction.empty() ? "" : " AND ") + std::string("coalesce(") + *sql + ", true)";
+			}
+			if (!known) {
+				return std::nullopt;
+			}
+			if (!ruled_out) {
+				result += (result.empty() ? "" : " OR ") + std::string("(") + conjunction + ")";
+			}
+		}
+		return result.empty() ? std::string("false") : "(" + result + ")";
+	}
+
 	//! Whether the partition value of the file rules it out for `atom`: false
 	//! when it does, SQL when a query decides it, nullopt when it does not
 	std::optional<std::string> PartitionCheck(const FilterAtom &atom, const IcebergPartitionField &field,
 	                                          const std::optional<std::string> &value,
 	                                          const IcebergDataFile &file) const {
+		if (atom.type == ExpressionType::CONJUNCTION_OR) {
+			return DisjunctionCheck(atom, [&](const FilterAtom &conjunct) {
+				return PartitionCheck(conjunct, field, value, file);
+			});
+		}
+		if (atom.geometry || atom.variant) {
+			return std::nullopt;
+		}
 		auto &transform = field.transform;
 		if (atom.type == ExpressionType::OPERATOR_IS_NULL) {
 			// every transform but void maps NULL to NULL, and only NULL to NULL
@@ -1616,6 +1840,24 @@ struct DataFilePruner {
 			return std::string("false");
 		}
 		auto identity = transform == "identity";
+		auto &column = *atom.column.column;
+		auto partition = "TRY_CAST(" + SQLString(*value) + " AS " + PartitionResultType(field, data.schema) + ")";
+		if (atom.type == ExpressionType::COMPARE_NOTEQUAL || atom.type == ExpressionType::COMPARE_NOT_IN) {
+			// every row of an identity partition holds its value, which may be an excluded one
+			if (!identity) {
+				return std::nullopt;
+			}
+			std::string excluded;
+			for (auto &constant : atom.constants) {
+				if (constant.IsNull()) {
+					// no row is unequal to NULL
+					return std::string("false");
+				}
+				excluded += (excluded.empty() ? "" : " OR ") + partition + " = CAST(" + constant.ToSQLString() +
+				            " AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
+			}
+			return "NOT (" + excluded + ")";
+		}
 		auto monotonic = identity || transform == "year" || transform == "month" || transform == "day" ||
 		                 transform == "hour" || StartsWith(transform, "truncate");
 		auto bucket = StartsWith(transform, "bucket");
@@ -1623,9 +1865,8 @@ struct DataFilePruner {
 		if (!monotonic && !(bucket && equality)) {
 			return std::nullopt;
 		}
-		auto &column = *atom.column.column;
 		auto has_nan = HasNaN(file, field.source_id);
-		auto partition = "TRY_CAST(" + SQLString(*value) + " AS " + PartitionResultType(field, data.schema) + ")";
+		auto legacy = LegacyTimeProjection(field, data.schema);
 		std::string result;
 		for (auto &constant : atom.constants) {
 			if (constant.IsNull()) {
@@ -1640,7 +1881,15 @@ struct DataFilePruner {
 			                                                "CAST(" + constant.ToSQLString() + " AS " +
 			                                                    DuckDBTypeSQLWithoutCrs(column) + ")") +
 			                   ")";
-			result += (result.empty() ? "" : " OR ") + CompareBounds(type, identity, partition, partition, transformed);
+			auto check = CompareBounds(type, identity, partition, partition, transformed);
+			if (legacy && type == ExpressionType::COMPARE_EQUAL) {
+				auto next = NextPeriodIfNegative(field, transformed);
+				check = "(" + check + " OR " + CompareBounds(type, identity, partition, partition, next) + ")";
+			} else if (legacy && (type == ExpressionType::COMPARE_LESSTHAN ||
+			                      type == ExpressionType::COMPARE_LESSTHANOREQUALTO)) {
+				check = CompareBounds(type, identity, partition, partition, NextPeriodIfNegative(field, transformed));
+			}
+			result += (result.empty() ? "" : " OR ") + check;
 		}
 		return result.empty() ? std::string("false") : "(" + result + ")";
 	}
@@ -1687,6 +1936,11 @@ struct DataFilePruner {
 	//! Whether the metrics of the file rule it out for `atom`, as PartitionCheck
 	std::optional<std::string> BoundsCheck(const FilterAtom &atom, const IcebergDataFile &file, std::string &lower_text,
 	                                       std::string &upper_text) const {
+		if (atom.type == ExpressionType::CONJUNCTION_OR) {
+			return DisjunctionCheck(atom, [&](const FilterAtom &conjunct) {
+				return BoundsCheck(conjunct, file, lower_text, upper_text);
+			});
+		}
 		auto &column = *atom.column.column;
 		auto &type = column.type;
 		if (mapped_ids && !mapped_ids->count(column.id)) {
@@ -1738,6 +1992,22 @@ struct DataFilePruner {
 		auto sql_type = DuckDBTypeSQLWithoutCrs(column);
 		auto low_sql = "TRY_CAST(" + SQLString(*low) + " AS " + sql_type + ")";
 		auto high_sql = "TRY_CAST(" + SQLString(*high) + " AS " + sql_type + ")";
+		if (atom.type == ExpressionType::COMPARE_NOTEQUAL || atom.type == ExpressionType::COMPARE_NOT_IN) {
+			// equal bounds without NULLs or NaNs mean that every row holds that value
+			if (has_null || !has_nan || *has_nan) {
+				return std::nullopt;
+			}
+			std::string excluded;
+			for (auto &constant : atom.constants) {
+				if (constant.IsNull()) {
+					return std::string("false");
+				}
+				auto value = "CAST(" + constant.ToSQLString() + " AS " + sql_type + ")";
+				excluded += (excluded.empty() ? "" : " OR ") + std::string("(") + low_sql + " = " + value + " AND " +
+				            high_sql + " = " + value + ")";
+			}
+			return "NOT (" + excluded + ")";
+		}
 		std::string result;
 		for (auto &constant : atom.constants) {
 			if (constant.IsNull()) {
