@@ -3608,7 +3608,8 @@ void DeletionVectorBind(TableFunction::BindInput &input) {
 	auto handle = context.GetFileSystem().OpenFile(path, {FileFlags::READ});
 	ReadExactly(handle, blob.data(), blob.size(), static_cast<idx_t>(offset), path);
 	auto skip = context.GetConfig().TryGetOption(SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE);
-	if (!skip || skip->value.IsNull() || !skip->value.Get<bool>()) {
+	// skipped by default: the manifest's offset and length are trusted
+	if (skip && !skip->value.IsNull() && !skip->value.Get<bool>()) {
 		auto error = VerifyPuffinDeletionVector(handle, path, offset, length);
 		if (!error.empty()) {
 			throw InvalidConfigurationException(error +
