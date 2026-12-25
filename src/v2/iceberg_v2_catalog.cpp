@@ -985,7 +985,10 @@ public:
 
 class IcebergRestSchema : public VirtualSchemaEntry {
 public:
-	IcebergRestSchema(IcebergRestDatabase &database, std::vector<std::string> levels, const std::string &name);
+	//! A schema of the database itself, named `key`
+	IcebergRestSchema(IcebergRestDatabase &database, std::vector<std::string> levels, const std::string &key);
+	//! A schema nested in `parent`, named by its last level
+	IcebergRestSchema(IcebergRestSchema &parent, std::vector<std::string> levels, const std::string &key);
 
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override;
 	void ListTables(TableListInput &input) override;
@@ -1010,6 +1013,8 @@ public:
 	                                const std::vector<LogicalType> &types);
 
 	std::vector<std::string> levels;
+	//! The levels joined with '.': the name of the namespace in transaction and schema state
+	std::string key;
 	std::string encoded;
 
 private:
@@ -1058,13 +1063,16 @@ public:
 	//! Makes the transaction see the table as it is now, or as missing for null
 	void CacheTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema, const std::string &name,
 	                std::shared_ptr<LoadedTable> table);
+	//! The schema of the database itself for these levels, whatever their number
 	IcebergRestSchema &GetSchemaEntry(const std::vector<std::string> &levels);
+	//! The schema for these levels as a nested path reaches it: each level nested in the schema of the one before
+	IcebergRestSchema &GetNestedSchemaEntry(const std::vector<std::string> &levels);
 	//! What the catalog knows of a schema, which the original hands out without asking the catalog
 	enum class SchemaState { ASSUMED, EXISTS, MISSING };
 	SchemaState GetSchemaState(const std::string &name);
 	void SetSchemaState(const std::string &name, SchemaState state);
 	//! Asks the catalog whether a schema exists, and records the answer
-	bool VerifySchema(Context &context, const std::string &name);
+	bool VerifySchema(Context &context, const std::string &name, const std::vector<std::string> &levels);
 	//! The levels of a schema name
 	std::vector<std::string> SchemaLevels(const std::string &name) const;
 	//! Sends the changes of a transaction to the catalog
@@ -1102,6 +1110,8 @@ public:
 private:
 	std::mutex lock;
 	std::map<std::string, std::unique_ptr<IcebergRestSchema>> schemas;
+	//! The schemas of more than one level that nested paths and listings reach, by key
+	std::map<std::string, std::unique_ptr<IcebergRestSchema>> nested_schemas;
 	//! What the catalog said of the schemas it was asked about, for every transaction
 	std::map<std::string, SchemaState> schema_states;
 	//! The last LoadTable response of a table that came with an ETag, to revalidate in later transactions
@@ -1957,17 +1967,58 @@ void IcebergRestDatabase::CacheTable(IcebergRestTransaction &transaction, Iceber
 	transaction.tables[std::make_pair(schema.encoded, name)] = std::move(table);
 }
 
-IcebergRestSchema &IcebergRestDatabase::GetSchemaEntry(const std::vector<std::string> &levels) {
-	std::string name;
+//! The levels of a namespace joined with '.'
+std::string JoinLevels(const std::vector<std::string> &levels) {
+	std::string result;
 	for (idx_t i = 0; i < levels.size(); i++) {
-		name += (i ? "." : "") + levels[i];
+		result += (i ? "." : "") + levels[i];
 	}
+	return result;
+}
+
+IcebergRestSchema &IcebergRestDatabase::GetSchemaEntry(const std::vector<std::string> &levels) {
+	auto name = JoinLevels(levels);
 	std::lock_guard<std::mutex> guard(lock);
 	auto &entry = schemas[name];
 	if (!entry) {
 		entry = std::make_unique<IcebergRestSchema>(*this, levels, name);
 	}
 	return *entry;
+}
+
+IcebergRestSchema &IcebergRestDatabase::GetNestedSchemaEntry(const std::vector<std::string> &levels) {
+	if (levels.size() <= 1) {
+		return GetSchemaEntry(levels);
+	}
+	// as the original, the ancestors of a namespace get entries without asking the catalog whether they exist
+	auto &parent = GetNestedSchemaEntry(std::vector<std::string>(levels.begin(), levels.end() - 1));
+	auto name = JoinLevels(levels);
+	std::lock_guard<std::mutex> guard(lock);
+	auto &entry = nested_schemas[name];
+	if (!entry) {
+		entry = std::make_unique<IcebergRestSchema>(parent, levels, name);
+	}
+	return *entry;
+}
+
+//! The schema in SQL: one identifier, or the nested path of its levels
+std::string SchemaSQL(const IcebergRestSchema &schema) {
+	std::string result;
+	for (auto &level : schema.levels) {
+		result += (result.empty() ? "" : ".") + SQLIdentifier(level);
+	}
+	return result;
+}
+
+//! The levels of the schema a find or create names: in the parent schema with nested schemas
+std::vector<std::string> SchemaInputLevels(const IcebergRestDatabase &database, VirtualSchemaEntry *parent,
+                                           const std::string &name) {
+	if (!parent) {
+		return database.SchemaLevels(name);
+	}
+	auto levels = parent->Cast<IcebergRestSchema>().levels;
+	levels.push_back(name);
+	return levels;
 }
 
 IcebergRestDatabase::SchemaState IcebergRestDatabase::GetSchemaState(const std::string &name) {
@@ -1985,25 +2036,30 @@ void IcebergRestDatabase::SetSchemaState(const std::string &name, SchemaState st
 	}
 }
 
-bool IcebergRestDatabase::VerifySchema(Context &context, const std::string &name) {
+bool IcebergRestDatabase::VerifySchema(Context &context, const std::string &name,
+                                       const std::vector<std::string> &levels) {
 	auto missing =
-	    Request(context, options, Url("namespaces/" + EncodeNamespace(options, SchemaLevels(name))), false, true)
-	        .missing;
+	    Request(context, options, Url("namespaces/" + EncodeNamespace(options, levels)), false, true).missing;
 	SetSchemaState(name, missing ? SchemaState::MISSING : SchemaState::EXISTS);
 	return !missing;
 }
 
 VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-	auto name = FoldIdentifier(std::string(input.GetName()));
-	auto levels = SchemaLevels(name);
+	auto parent = input.GetParent();
+	auto levels = SchemaInputLevels(*this, parent, FoldIdentifier(std::string(input.GetName())));
+	auto name = JoinLevels(levels);
+	// a nested path reaches a nested entry, a single name (also "a.b") a schema of the database itself
+	auto entry = [&]() -> VirtualSchemaEntry * {
+		return parent ? &GetNestedSchemaEntry(levels) : &GetSchemaEntry(levels);
+	};
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		if (transaction.dropped_schemas.count(name)) {
 			return nullptr;
 		}
 		if (transaction.created_schemas.count(name)) {
-			return &GetSchemaEntry(levels);
+			return entry();
 		}
 		if (!input.IsDDL() && transaction.missing_schemas.count(name)) {
 			return nullptr;
@@ -2012,15 +2068,15 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 	// as the original, CREATE SCHEMA and DROP SCHEMA ask the catalog; other lookups assume the schema exists until
 	// a table lookup in it finds that it does not
 	if (input.IsDDL()) {
-		if (VerifySchema(input.GetContext(), name)) {
-			return &GetSchemaEntry(levels);
+		if (VerifySchema(input.GetContext(), name, levels)) {
+			return entry();
 		}
 		// as the original, a DDL miss is not remembered: the next lookup assumes the schema again
 		SetSchemaState(name, SchemaState::ASSUMED);
 		return nullptr;
 	}
 	if (!unenforced_default_schema.empty() && name == unenforced_default_schema &&
-	    GetSchemaState(name) == SchemaState::ASSUMED && !VerifySchema(input.GetContext(), name)) {
+	    GetSchemaState(name) == SchemaState::ASSUMED && !VerifySchema(input.GetContext(), name, levels)) {
 		throw CatalogError("default namespace '" + name +
 		                   "' does not exist in this Iceberg catalog - create it, or attach with DEFAULT_SCHEMA "
 		                   "'<namespace>'");
@@ -2028,7 +2084,7 @@ VirtualSchemaEntry *IcebergRestDatabase::FindSchema(SchemaFindInput &input) {
 	if (GetSchemaState(name) == SchemaState::MISSING) {
 		return nullptr;
 	}
-	return &GetSchemaEntry(levels);
+	return entry();
 }
 
 void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
@@ -2042,8 +2098,8 @@ void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
 		missing = transaction.missing_schemas;
 	}
 	for (auto &levels : ListNamespaces(input.GetContext(), {})) {
-		auto &schema = GetSchemaEntry(levels);
-		auto name = std::string(schema.GetName());
+		auto &schema = GetNestedSchemaEntry(levels);
+		auto &name = schema.key;
 		SetSchemaState(name, SchemaState::EXISTS);
 		if (!dropped.count(name) && !missing.count(name)) {
 			created.erase(name);
@@ -2051,7 +2107,7 @@ void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
 		}
 	}
 	for (auto &schema : created) {
-		input.Add(GetSchemaEntry(schema.second));
+		input.Add(GetNestedSchemaEntry(schema.second));
 	}
 }
 
@@ -2059,9 +2115,15 @@ void IcebergRestDatabase::ListSchemas(SchemaListInput &input) {
 // Schemas and tables
 //===--------------------------------------------------------------------===//
 IcebergRestSchema::IcebergRestSchema(IcebergRestDatabase &database, std::vector<std::string> levels_p,
-                                     const std::string &name)
-    : VirtualSchemaEntry(database, name), levels(std::move(levels_p)),
+                                     const std::string &key_p)
+    : VirtualSchemaEntry(database, key_p), levels(std::move(levels_p)), key(key_p),
       encoded(EncodeNamespace(database.options, levels)) {
+}
+
+IcebergRestSchema::IcebergRestSchema(IcebergRestSchema &parent, std::vector<std::string> levels_p,
+                                     const std::string &key_p)
+    : VirtualSchemaEntry(parent, levels_p.back()), levels(std::move(levels_p)), key(key_p),
+      encoded(EncodeNamespace(parent.GetRestDatabase().options, levels)) {
 }
 
 IcebergRestDatabase &IcebergRestSchema::GetRestDatabase() {
@@ -2195,8 +2257,8 @@ VirtualTableEntry &IcebergRestSchema::GetTableEntry(Context &context, IcebergRes
 		}
 		entry = std::make_unique<IcebergRestTable>(*this, info, name, loaded, pinned, schema.columns);
 		context.Log(LogLevel::LOG_DEBUG,
-		            "Iceberg catalog entries: " + std::to_string(entries.size()) + " cached in schema '" +
-		                std::string(GetName()) + "' after creating the entry of table '" + name + "'",
+		            "Iceberg catalog entries: " + std::to_string(entries.size()) + " cached in schema '" + key +
+		                "' after creating the entry of table '" + name + "'",
 		            "Iceberg");
 	}
 	return *entry;
@@ -2249,14 +2311,14 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 	auto loaded = database.LoadTable(context, transaction, *this, name);
 	if (!loaded) {
 		// as the original, a table that is not found has the catalog asked whether its schema exists
-		auto schema_name = std::string(GetName());
+		auto schema_name = key;
 		bool created;
 		{
 			std::lock_guard<std::mutex> guard(transaction.lock);
 			created = transaction.created_schemas.count(schema_name) > 0;
 		}
 		if (!created && database.GetSchemaState(schema_name) == IcebergRestDatabase::SchemaState::ASSUMED) {
-			database.VerifySchema(context, schema_name);
+			database.VerifySchema(context, schema_name, levels);
 		}
 		if (!created && database.GetSchemaState(schema_name) == IcebergRestDatabase::SchemaState::MISSING) {
 			std::lock_guard<std::mutex> guard(transaction.lock);
@@ -2279,7 +2341,7 @@ void IcebergRestSchema::ListTables(TableListInput &input) {
 	bool created;
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
-		created = transaction.created_schemas.count(std::string(GetName())) > 0;
+		created = transaction.created_schemas.count(key) > 0;
 		for (auto &table : transaction.tables) {
 			if (table.first.first == encoded) {
 				names.insert(table.first.second);
@@ -2298,8 +2360,7 @@ void IcebergRestSchema::ListTables(TableListInput &input) {
 		} catch (HTTPException &error) {
 			// e.g. a table of another format in a Glue catalog
 			context.Log(LogLevel::LOG_WARNING,
-			            "Could not resolve the columns of Iceberg table '" + std::string(GetName()) + "." + name +
-			                "' while listing: " +
+			            "Could not resolve the columns of Iceberg table '" + key + "." + name + "' while listing: " +
 			                (error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage()));
 			continue;
 		}
@@ -3828,8 +3889,8 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			                 keep(LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME) + " AS " + SEQUENCE_NUMBER_KEEP_COLUMN;
 		}
 		auto &database = GetRestSchema().GetRestDatabase();
-		auto table_name = SQLIdentifier(database.database_name) + "." +
-		                  SQLIdentifier(std::string(GetRestSchema().GetName())) + "." + SQLIdentifier(name);
+		auto table_name =
+		    SQLIdentifier(database.database_name) + "." + SchemaSQL(GetRestSchema()) + "." + SQLIdentifier(name);
 		auto from = "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" +
 		            touched_paths + ") AND NOT EXISTS (SELECT 1 FROM (" + changed_sql + ") r WHERE r." +
 		            FILENAME_COLUMN + " = t.filename AND r." + POSITION_COLUMN + " = t.file_row_number))";
@@ -4047,8 +4108,9 @@ VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) 
 		    "CREATE OR REPLACE not supported in DuckDB-Iceberg. Please use separate Drop and Create Statements");
 	}
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
-	auto name = FoldIdentifier(std::string(input.GetName()));
-	auto levels = SchemaLevels(name);
+	auto parent = input.GetParent();
+	auto levels = SchemaInputLevels(*this, parent, FoldIdentifier(std::string(input.GetName())));
+	auto name = JoinLevels(levels);
 	{
 		// each namespace change is a request of its own, which the commit could not apply atomically with another
 		std::lock_guard<std::mutex> guard(transaction.lock);
@@ -4057,13 +4119,14 @@ VirtualSchemaEntry &IcebergRestDatabase::CreateSchema(SchemaCreateInput &input) 
 		transaction.created_schemas[name] = levels;
 	}
 	SetSchemaState(name, SchemaState::ASSUMED);
-	return GetSchemaEntry(levels);
+	// the engine checks that the schema is created in the parent it passed
+	return parent ? GetNestedSchemaEntry(levels) : GetSchemaEntry(levels);
 }
 
 void IcebergRestDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) {
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto &rest_schema = schema.Cast<IcebergRestSchema>();
-	auto name = std::string(rest_schema.GetName());
+	auto &name = rest_schema.key;
 	// Glue deletes the tables of a namespace with it, so it takes CASCADE, and only Glue does
 	if (input.IsCascade() && !glue) {
 		throw NotImplementedException(
@@ -4799,7 +4862,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 		types.push_back(input.GetColumnType(i));
 	}
 	{
-		auto schema_name = std::string(GetName());
+		auto schema_name = key;
 		bool created;
 		{
 			std::lock_guard<std::mutex> guard(transaction.lock);
@@ -6284,13 +6347,7 @@ std::vector<std::string> NameLevels(const IcebergRestDatabase &database, const s
 	if (levels.size() == 1) {
 		return database.SchemaLevels(levels[0]);
 	}
-	if (!database.options.support_nested_namespaces) {
-		std::string joined;
-		for (auto &level : levels) {
-			joined += (joined.empty() ? "" : ".") + level;
-		}
-		levels = {joined};
-	}
+	// as a nested schema path, the components are the levels: SUPPORT_NESTED_NAMESPACES only changes listings
 	return levels;
 }
 
@@ -6378,15 +6435,18 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 
 //! The `database.schema.table` name of a table, which names the same table whatever the search path is later
 std::string CanonicalTableName(const CatalogObject &object) {
-	return SQLIdentifier(object.database->database_name) + "." + SQLIdentifier(std::string(object.schema->GetName())) +
-	       "." + SQLIdentifier(object.name);
+	return SQLIdentifier(object.database->database_name) + "." + SchemaSQL(*object.schema) + "." +
+	       SQLIdentifier(object.name);
 }
 
 //! A table name for a function: 'table', 'schema.table' or 'catalog.schema.table', resolved through the search path
 //! as a query resolves it
-void CheckTableName(const std::string &name) {
+void CheckTableName(Context &context, const std::string &name) {
 	auto parts = ParseQualifiedName(name);
-	if (parts.size() > 3) {
+	// file names have dots too: a longer name is a nested schema path only when it starts with an Iceberg catalog
+	auto nested = parts.size() > 3 && name.find_first_of("/\\") == std::string::npos &&
+	              VirtualCatalog::FindDatabase(context, "iceberg", parts[0]);
+	if (parts.size() > 3 && !nested) {
 		throw InvalidInputException("Too many identifiers in table name " + name);
 	}
 	for (auto &part : parts) {
@@ -6421,7 +6481,7 @@ std::string MapLiteral(yyjson_val *object) {
 void LoadTableResponseBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto name = ArgumentText(input, 0);
-	CheckTableName(name);
+	CheckTableName(context, name);
 	auto table = RequireCatalogTable(context, name, "iceberg_load_table_response");
 	auto &database = *table.database;
 	auto url = database.Url("namespaces/" + table.schema->encoded + "/tables/" + UrlEncode(table.name));
@@ -6596,10 +6656,10 @@ void PropertyChangeInit(TableFunction::InitGlobalInput &input) {
 	} else {
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		// the property changes of one namespace share a request
-		if (!transaction.schema_properties.count(std::string(object->schema->GetName()))) {
+		if (!transaction.schema_properties.count(object->schema->key)) {
 			transaction.CheckNamespaceChange();
 		}
-		auto &pending = transaction.schema_properties[std::string(object->schema->GetName())];
+		auto &pending = transaction.schema_properties[object->schema->key];
 		pending.first = object->schema->levels;
 		for (auto &update : change.updates) {
 			pending.second[update.first] = update.second;
@@ -6653,7 +6713,7 @@ void RollbackToSnapshotBind(TableFunction::BindInput &input) {
 	if (parts.size() == 1 && context.GetFileSystem().Exists(rollback.name)) {
 		throw InvalidInputException("Cannot call iceberg_rollback_to_snapshot() on a file/directory");
 	}
-	CheckTableName(rollback.name);
+	CheckTableName(context, rollback.name);
 	auto object = RequireCatalogTable(context, rollback.name, "iceberg_rollback_to_snapshot");
 	// the function runs later, when the search path may name another table
 	rollback.name = CanonicalTableName(object);
@@ -7045,7 +7105,7 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	auto &factory = context.GetFactory();
 	RewriteDataFiles rewrite;
 	rewrite.name = ArgumentText(input, 0);
-	CheckTableName(rewrite.name);
+	CheckTableName(context, rewrite.name);
 	for (idx_t i = 0; i < input.GetArgCount(); i++) {
 		auto option = Lower(input.GetArgName(i));
 		if (option.empty()) {
@@ -7540,8 +7600,8 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	if (!fs.Exists(directory)) {
 		fs.CreateDirectory(directory);
 	}
-	auto table_name = SQLIdentifier(object->database->database_name) + "." +
-	                  SQLIdentifier(std::string(object->schema->GetName())) + "." + SQLIdentifier(object->name);
+	auto table_name = SQLIdentifier(object->database->database_name) + "." + SchemaSQL(*object->schema) + "." +
+	                  SQLIdentifier(object->name);
 	// on v3 the rows keep their row lineage
 	auto lineage = HasRowLineage(metadata, metadata.GetSchema(metadata.current_schema_id));
 	std::string lineage_select;
@@ -7610,7 +7670,7 @@ std::map<std::string, std::string> SchemaProperties(Context &context, const Cata
 	auto response =
 	    Request(context, database.options, database.Url("namespaces/" + object.schema->encoded), false, true);
 	if (response.missing) {
-		throw CatalogError("Schema with name " + std::string(object.schema->GetName()) + " does not exist!");
+		throw CatalogError("Schema with name " + object.schema->key + " does not exist!");
 	}
 	std::map<std::string, std::string> properties;
 	JsonDocument doc(response.body, "namespace");
@@ -7621,7 +7681,7 @@ std::map<std::string, std::string> SchemaProperties(Context &context, const Cata
 	}
 	auto &transaction = *object.transaction;
 	std::lock_guard<std::mutex> guard(transaction.lock);
-	auto pending = transaction.schema_properties.find(std::string(object.schema->GetName()));
+	auto pending = transaction.schema_properties.find(object.schema->key);
 	if (pending != transaction.schema_properties.end()) {
 		for (auto &change : pending->second.second) {
 			if (change.second) {
@@ -7772,6 +7832,8 @@ void RegisterCatalog(Extension &extension, Factory &factory) {
 
 	auto catalog = VirtualCatalog::Create<IcebergRestDatabase>(factory, "iceberg");
 	catalog.SetTimeTravel(true);
+	// a namespace of several levels is a nested schema path, as `my_lake.parent.child.t`
+	catalog.SetNestedSchemas(true);
 	// the alter and comment callbacks report the original's messages for alterations that do not apply
 	catalog.SetValidatesAlterations(true);
 	catalog.SetTableClauseSupported(TableClause::PARTITIONED_BY)
