@@ -658,16 +658,12 @@ void MetricsFields(const IcebergColumn &column, const std::string &prefix,
 }
 
 //! iceberg_files: the live files of a snapshot with their metrics, as the manifests record them
-void FilesBindReplace(TableFunction::BindReplaceInput &input) {
-	auto &context = input.GetContext();
-	auto &factory = context.GetFactory();
-	auto options = IcebergOptions::FromArguments(input);
-	auto table = ResolveTableMetadata(context, PathArgument(input), options);
-	auto scan = table.GetSnapshot(options);
-	auto &metadata = table.metadata;
-	auto &schema = metadata.GetSchema(scan.schema_id);
-	// the partition fields of every spec, by field id; a name two specs use for other fields gets the field id
-	std::map<int32_t, std::pair<std::string, std::string>> partition_fields;
+//! The fields of the `partition` struct: those of every spec, by field id, with their names and types; a name two
+//! specs use for other fields gets the field id
+using PartitionStructFields = std::map<int32_t, std::pair<std::string, std::string>>;
+
+PartitionStructFields GetPartitionStructFields(const IcebergTableMetadata &metadata, const IcebergSchema &schema) {
+	PartitionStructFields partition_fields;
 	std::set<std::string> partition_names;
 	for (auto &spec : metadata.partition_specs) {
 		for (auto &field : spec.second.fields) {
@@ -688,14 +684,52 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 			partition_fields.emplace(field.field_id, std::make_pair(name, type));
 		}
 	}
-	std::vector<std::pair<std::string, const IcebergColumn *>> metrics_fields;
-	for (auto &column : schema.columns) {
-		MetricsFields(column, "", metrics_fields);
-	}
+	return partition_fields;
+}
+
+std::string PartitionStructType(const PartitionStructFields &partition_fields) {
 	std::string partition_type;
 	for (auto &field : partition_fields) {
 		partition_type +=
 		    (partition_type.empty() ? "" : ", ") + SQLIdentifier(field.second.first) + " " + field.second.second;
+	}
+	return "STRUCT(" + partition_type + ")";
+}
+
+//! The `partition` struct of a file of a spec, as SQL
+std::string PartitionStructLiteral(const PartitionStructFields &partition_fields, const IcebergPartitionSpec &spec,
+                                   const IcebergDataFile &file) {
+	std::string values;
+	for (auto &field : partition_fields) {
+		std::string value = "NULL";
+		for (auto &spec_field : spec.fields) {
+			if (spec_field.field_id != field.first) {
+				continue;
+			}
+			for (auto &partition : file.partition) {
+				if (partition.first == spec_field.name && partition.second) {
+					value = SQLString(*partition.second);
+				}
+			}
+		}
+		values += (values.empty() ? "" : ", ") + SQLString(field.second.first) + ": CAST(" + value + " AS " +
+		          field.second.second + ")";
+	}
+	return "{" + values + "}";
+}
+
+void FilesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto scan = table.GetSnapshot(options);
+	auto &metadata = table.metadata;
+	auto &schema = metadata.GetSchema(scan.schema_id);
+	auto partition_fields = GetPartitionStructFields(metadata, schema);
+	std::vector<std::pair<std::string, const IcebergColumn *>> metrics_fields;
+	for (auto &column : schema.columns) {
+		MetricsFields(column, "", metrics_fields);
 	}
 	std::string metrics_type;
 	for (auto &field : metrics_fields) {
@@ -708,7 +742,7 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 	std::vector<std::pair<std::string, std::string>> columns {
 	    {"content", "INTEGER"}, {"file_path", "VARCHAR"}, {"file_format", "VARCHAR"}, {"spec_id", "INTEGER"}};
 	if (!partition_fields.empty()) {
-		columns.emplace_back("partition", "STRUCT(" + partition_type + ")");
+		columns.emplace_back("partition", PartitionStructType(partition_fields));
 	}
 	std::vector<std::pair<std::string, std::string>> rest {{"record_count", "BIGINT"},
 	                                                       {"file_size_in_bytes", "BIGINT"},
@@ -743,23 +777,7 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 				                              SQLString(file.file_format),
 				                              std::to_string(manifest.manifest.partition_spec_id)};
 				if (!partition_fields.empty()) {
-					std::string values;
-					for (auto &field : partition_fields) {
-						std::string value = "NULL";
-						for (auto &spec_field : spec.fields) {
-							if (spec_field.field_id != field.first) {
-								continue;
-							}
-							for (auto &partition : file.partition) {
-								if (partition.first == spec_field.name && partition.second) {
-									value = SQLString(*partition.second);
-								}
-							}
-						}
-						values += (values.empty() ? "" : ", ") + SQLString(field.second.first) + ": CAST(" + value +
-						          " AS " + field.second.second + ")";
-					}
-					row.push_back("{" + values + "}");
+					row.push_back(PartitionStructLiteral(partition_fields, spec, file));
 				}
 				row.push_back(Literal(file.record_count));
 				row.push_back(Literal(file.file_size_in_bytes));
@@ -823,6 +841,139 @@ void FilesBindReplace(TableFunction::BindReplaceInput &input) {
 		query = "SELECT " + select + ", {} AS readable_metrics FROM (" + query + ")";
 	}
 	input.ReplaceWithQuery(query);
+}
+
+//! The top-level fields of every schema, by schema id and field order; the type is the DuckDB type the field is read
+//! as, which keeps nested types whole, as DESCRIBE shows it
+void SchemasBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto &metadata = table.metadata;
+	std::vector<std::vector<std::string>> rows;
+	for (auto &schema : metadata.schemas) {
+		auto current = schema.first == metadata.current_schema_id ? "true" : "false";
+		for (auto &column : schema.second.columns) {
+			rows.push_back({Literal(schema.first), SQLString(column.name), Literal(column.id),
+			                SQLString(DuckDBType(factory, column).ToText()), column.required ? "true" : "false",
+			                column.doc ? SQLString(*column.doc) : std::string("NULL"), current});
+		}
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"schema_id", "INTEGER"},
+	                                    {"name", "VARCHAR"},
+	                                    {"field_id", "INTEGER"},
+	                                    {"type", "VARCHAR"},
+	                                    {"required", "BOOLEAN"},
+	                                    {"doc", "VARCHAR"},
+	                                    {"is_current", "BOOLEAN"}},
+	                                   rows));
+}
+
+//! The totals of the live files of each partition, as Iceberg's PartitionsTable has them
+void PartitionsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto scan = table.GetSnapshot(options);
+	auto &metadata = table.metadata;
+	auto partition_fields = GetPartitionStructFields(metadata, metadata.GetSchema(scan.schema_id));
+	struct PartitionRow {
+		std::string partition;
+		int32_t spec_id = 0;
+		int64_t record_count = 0;
+		int64_t file_count = 0;
+		int64_t total_data_file_size_in_bytes = 0;
+		int64_t position_delete_record_count = 0;
+		int64_t position_delete_file_count = 0;
+		int64_t equality_delete_record_count = 0;
+		int64_t equality_delete_file_count = 0;
+		const IcebergSnapshot *last_updated_snapshot = nullptr;
+	};
+	std::vector<PartitionRow> partitions;
+	// files of specs with other fields are other partitions, even with the same values
+	std::map<std::pair<idx_t, std::string>, idx_t> partition_index;
+	if (scan.snapshot) {
+		for (auto &manifest : ReadSnapshotManifests(context, table, *scan.snapshot, options)) {
+			auto &spec = ManifestSpec(metadata, manifest.manifest);
+			idx_t field_count = 0;
+			for (auto &field : spec.fields) {
+				field_count += partition_fields.count(field.field_id);
+			}
+			for (auto &entry : manifest.entries) {
+				if (entry.status == EntryStatus::DELETED) {
+					continue;
+				}
+				auto &file = entry.data_file;
+				auto partition = partition_fields.empty() ? std::string()
+				                                          : PartitionStructLiteral(partition_fields, spec, file);
+				auto key = std::make_pair(field_count, partition);
+				auto found = partition_index.find(key);
+				if (found == partition_index.end()) {
+					found = partition_index.emplace(std::move(key), partitions.size()).first;
+					partitions.emplace_back();
+					partitions.back().partition = std::move(partition);
+				}
+				auto &row = partitions[found->second];
+				// the spec and snapshot of the newest file; an expired snapshot is not found
+				auto snapshot = metadata.FindSnapshot(entry.snapshot_id);
+				if (snapshot &&
+				    (!row.last_updated_snapshot || snapshot->timestamp_ms > row.last_updated_snapshot->timestamp_ms)) {
+					row.spec_id = manifest.manifest.partition_spec_id;
+					row.last_updated_snapshot = snapshot;
+				}
+				switch (file.content) {
+				case FileContent::DATA:
+					row.record_count += file.record_count;
+					row.file_count++;
+					row.total_data_file_size_in_bytes += file.file_size_in_bytes;
+					break;
+				case FileContent::POSITION_DELETES:
+					row.position_delete_record_count += file.record_count;
+					row.position_delete_file_count++;
+					break;
+				case FileContent::EQUALITY_DELETES:
+					row.equality_delete_record_count += file.record_count;
+					row.equality_delete_file_count++;
+					break;
+				}
+			}
+		}
+	}
+	// an unpartitioned table has no `partition` and `spec_id`, as in Iceberg
+	std::vector<std::pair<std::string, std::string>> columns;
+	if (!partition_fields.empty()) {
+		columns.emplace_back("partition", PartitionStructType(partition_fields));
+		columns.emplace_back("spec_id", "INTEGER");
+	}
+	std::vector<std::pair<std::string, std::string>> rest {{"record_count", "BIGINT"},
+	                                                       {"file_count", "INTEGER"},
+	                                                       {"total_data_file_size_in_bytes", "BIGINT"},
+	                                                       {"position_delete_record_count", "BIGINT"},
+	                                                       {"position_delete_file_count", "INTEGER"},
+	                                                       {"equality_delete_record_count", "BIGINT"},
+	                                                       {"equality_delete_file_count", "INTEGER"},
+	                                                       {"last_updated_at", "TIMESTAMP_MS"},
+	                                                       {"last_updated_snapshot_id", "BIGINT"}};
+	columns.insert(columns.end(), rest.begin(), rest.end());
+	std::vector<std::vector<std::string>> rows;
+	for (auto &partition : partitions) {
+		std::vector<std::string> row;
+		if (!partition_fields.empty()) {
+			row.push_back(partition.partition);
+			row.push_back(Literal(partition.spec_id));
+		}
+		auto snapshot = partition.last_updated_snapshot;
+		for (auto value : {partition.record_count, partition.file_count, partition.total_data_file_size_in_bytes,
+		                   partition.position_delete_record_count, partition.position_delete_file_count,
+		                   partition.equality_delete_record_count, partition.equality_delete_file_count}) {
+			row.push_back(Literal(value));
+		}
+		row.push_back(snapshot ? "epoch_ms(" + Literal(snapshot->timestamp_ms) + ")" : std::string("NULL"));
+		row.push_back(snapshot ? Literal(snapshot->snapshot_id) : std::string("NULL"));
+		rows.push_back(std::move(row));
+	}
+	input.ReplaceWithQuery(ValuesQuery(columns, rows));
 }
 
 void RegisterBindReplace(Extension &extension, Factory &factory, const std::string &name,
@@ -937,6 +1088,8 @@ void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_manifests", ManifestsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_partition_stats", PartitionStatsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_files", FilesBindReplace, true);
+	RegisterBindReplace(extension, factory, "iceberg_partitions", PartitionsBindReplace, true);
+	RegisterBindReplace(extension, factory, "iceberg_schemas", SchemasBindReplace, false);
 }
 
 } // namespace iceberg_v2

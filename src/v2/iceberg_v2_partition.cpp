@@ -584,6 +584,62 @@ std::string PartitionDirectoryExpression(const IcebergPartitionField &field, con
 	return expression;
 }
 
+//! The human readable form of a temporal partition value, as Iceberg's Transform::toHumanString writes it into
+//! partition paths: year `2026`, month `2026-11`, day `2026-11-12`, hour `2026-11-12-10`
+std::string TemporalPartitionValueSQL(const std::string &transform, const std::string &value) {
+	auto v = "CAST(" + value + " AS BIGINT)";
+	// the remainder and quotient rounded towards negative infinity, so that values before the epoch count back
+	auto remainder = [&](int64_t divisor) {
+		auto d = std::to_string(divisor);
+		return "((" + v + " % " + d + " + " + d + ") % " + d + ")";
+	};
+	auto quotient = [&](int64_t divisor) {
+		return "((" + v + " - " + remainder(divisor) + ") // " + std::to_string(divisor) + ")";
+	};
+	auto date = [&](const std::string &days) {
+		return "(DATE '1970-01-01' + CAST(" + days + " AS INTEGER))";
+	};
+	std::string result;
+	if (transform == "year") {
+		result = "format('{:04d}', 1970 + " + v + ")";
+	} else if (transform == "month") {
+		result = "format('{:04d}-{:02d}', 1970 + " + quotient(12) + ", " + remainder(12) + " + 1)";
+	} else if (transform == "day") {
+		auto d = date(v);
+		result = "format('{:04d}-{:02d}-{:02d}', year(" + d + "), month(" + d + "), day(" + d + "))";
+	} else if (transform == "hour") {
+		auto d = date(quotient(24));
+		result = "format('{:04d}-{:02d}-{:02d}-{:02d}', year(" + d + "), month(" + d + "), day(" + d + "), " +
+		         remainder(24) + ")";
+	} else {
+		throw InternalException("Partition transform " + transform + " has no temporal partition value");
+	}
+	return "CASE WHEN " + v + " IS NULL THEN NULL ELSE " + result + " END";
+}
+
+std::optional<std::string> PartitionPathExpression(const IcebergPartitionSpec &spec, const IcebergSchema &schema) {
+	if (IdentityPartitionsOnly(spec, schema)) {
+		return std::nullopt;
+	}
+	bool temporal = false;
+	std::string components;
+	for (auto &field : spec.fields) {
+		auto name = PartitionColumnName(field, schema, false);
+		auto value = SQLIdentifier(name);
+		if (field.transform == "year" || field.transform == "month" || field.transform == "day" ||
+		    field.transform == "hour") {
+			temporal = true;
+			value = TemporalPartitionValueSQL(field.transform, value);
+		}
+		components += (components.empty() ? "" : ", ") + std::string("hive_partition_component(") + SQLString(name) +
+		              ", " + value + ")";
+	}
+	if (!temporal) {
+		return std::nullopt;
+	}
+	return "path_join(" + components + ")";
+}
+
 std::string FloatPartitionText(float value) {
 	if (std::isnan(value)) {
 		return "nan";

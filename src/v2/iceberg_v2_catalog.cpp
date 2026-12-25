@@ -2417,11 +2417,17 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 	// files rotate at row group boundaries, so a row group is never larger than the target size
 	input.SetWriteOption("ROW_GROUP_SIZE_BYTES", RowGroupSizeOption(factory, properties));
 	auto partitioned_paths = properties.find("write.object-storage.partitioned-paths");
+	bool hive_paths = true;
 	if (partitioned && partitioned_paths != properties.end()) {
 		// without partitioned paths the files of every partition are written flat into the data directory
-		input.SetWriteOption(
-		    "HIVE_FILE_PATTERN",
-		    Value::Create(factory, varchar_t(partitioned_paths->second)).Cast(factory, factory.ParseType("BOOLEAN")));
+		auto pattern =
+		    Value::Create(factory, varchar_t(partitioned_paths->second)).Cast(factory, factory.ParseType("BOOLEAN"));
+		hive_paths = !pattern.IsNull() && pattern.Get<bool>();
+		input.SetWriteOption("HIVE_FILE_PATTERN", pattern);
+	}
+	auto partition_path = partitioned && hive_paths ? PartitionPathExpression(spec, schema) : std::nullopt;
+	if (partition_path) {
+		input.SetWriteOption("PARTITION_PATH", Value::Create(factory, varchar_t(*partition_path)));
 	}
 	for (auto &option : ParquetPropertyOptions(schema, properties)) {
 		if (option.first == "row_group_size_bytes") {
@@ -2623,6 +2629,10 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 		if (!partition_by.empty()) {
 			copy_options +=
 			    ", PARTITION_BY (" + partition_by + "), WRITE_PARTITION_COLUMNS " + (identity_only ? "true" : "false");
+			auto partition_path = PartitionPathExpression(write.spec, write.schema);
+			if (partition_path) {
+				copy_options += ", PARTITION_PATH " + *partition_path;
+			}
 		}
 	}
 	auto order_by = write.order_by.empty() ? std::string() : " ORDER BY " + write.order_by;

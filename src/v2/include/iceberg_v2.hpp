@@ -510,6 +510,9 @@ std::string PartitionExpression(const IcebergPartitionField &field, const Iceber
 //! SQL computing the value a partitioned write names the directory of a field by: the partition value, with a day
 //! as the days since the epoch
 std::string PartitionDirectoryExpression(const IcebergPartitionField &field, const IcebergSchema &schema);
+//! The PARTITION_PATH of a partitioned write that names temporal values as other Iceberg writers do, e.g.
+//! `year_ts=2026` instead of `year_ts=56`; unset when the hive directories of the partition columns already match
+std::optional<std::string> PartitionPathExpression(const IcebergPartitionSpec &spec, const IcebergSchema &schema);
 //! The partition value of a field from the value its directory is named by
 std::string PartitionValueOfDirectory(const IcebergPartitionField &field, const std::string &directory_value);
 //! The text of a FLOAT partition value: the digits of its exact DOUBLE widening, so that the value stays the same
