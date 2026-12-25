@@ -594,9 +594,9 @@ IcebergPrimitive ParseIcebergPrimitive(const std::string &type) {
 			                                    "\" - precision and scale must be numbers");
 		}
 		if (width < 1 || width > static_cast<int64_t>(ICEBERG_DECIMAL_MAX_PRECISION) || scale < 0 || scale > width) {
-			throw InvalidConfigurationException("Invalid decimal type \"" + type + "\" - precision must be between 1 and " +
-			                                    std::to_string(ICEBERG_DECIMAL_MAX_PRECISION) +
-			                                    " and scale between 0 and the precision");
+			throw InvalidConfigurationException(
+			    "Invalid decimal type \"" + type + "\" - precision must be between 1 and " +
+			    std::to_string(ICEBERG_DECIMAL_MAX_PRECISION) + " and scale between 0 and the precision");
 		}
 		result.sql = "DECIMAL(" + std::to_string(width) + ", " + std::to_string(scale) + ")";
 		result.id = LogicalTypeId::DECIMAL;

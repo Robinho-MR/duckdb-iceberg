@@ -1879,8 +1879,9 @@ std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection 
 
 //! The entries of `manifest` as a query of manifest entries, as the original rewrites them: the live entries of the
 //! `removed` paths DELETED by `snapshot_id` and the other live ones EXISTING with their sequence numbers and row ids.
-//! Earlier DELETED entries are dropped: a tombstone belongs to the snapshot that deleted the file alone. A data file without a row id inherits it from `first_row_id`, the row id of
-//! the manifest, if given. Adds them to the counts of `result`.
+//! Earlier DELETED entries are dropped: a tombstone belongs to the snapshot that deleted the file alone. A data file
+//! without a row id inherits it from `first_row_id`, the row id of the manifest, if given. Adds them to the counts of
+//! `result`.
 static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const IcebergManifestWithEntries &manifest,
                                          const std::string &path, const std::set<std::string> &removed,
                                          int64_t snapshot_id, std::optional<int64_t> first_row_id,

@@ -145,12 +145,14 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 	auto prefix = "Manifest '" + manifest.manifest_path + "'";
 	auto spec_json = keys.find("partition-spec");
 	if (spec_json == keys.end()) {
-		throw InvalidConfigurationException(prefix + " has invalid Avro key-value metadata, 'partition-spec' is missing");
+		throw InvalidConfigurationException(prefix +
+		                                    " has invalid Avro key-value metadata, 'partition-spec' is missing");
 	}
 	auto manifest_spec = ParsePartitionSpecFields(spec_json->second);
 	if (!manifest_spec) {
 		throw InvalidConfigurationException(
-		    prefix + " has Avro key-value metadata field 'partition-spec' that is not a JSON array of partition fields");
+		    prefix +
+		    " has Avro key-value metadata field 'partition-spec' that is not a JSON array of partition fields");
 	}
 	auto listed = metadata.partition_specs.find(manifest.partition_spec_id);
 	if (listed != metadata.partition_specs.end() && SamePartitionSpecFields(*manifest_spec, listed->second)) {
@@ -169,7 +171,8 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 	}
 	if (!matching) {
 		throw InvalidConfigurationException(
-		    prefix + " has no 'partition-spec-id', and its 'partition-spec' doesn't match any partition spec of the table");
+		    prefix +
+		    " has no 'partition-spec-id', and its 'partition-spec' doesn't match any partition spec of the table");
 	}
 	manifest.partition_spec_id = *matching;
 }
@@ -250,8 +253,8 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		}
 		// only a v1 manifest list lists v1 manifests
 		if (!rows.Find("sequence_number")) {
-			ResolveV1ManifestSpec(context, metadata,
-			                      options.ResolvePath(table.table_location, manifest.manifest_path), manifest);
+			ResolveV1ManifestSpec(context, metadata, options.ResolvePath(table.table_location, manifest.manifest_path),
+			                      manifest);
 		}
 		result.push_back(std::move(manifest));
 	}

@@ -353,9 +353,8 @@ bool FieldChain(const std::vector<IcebergColumn> &columns, int32_t field_id, std
 
 //! The struct fields from a top-level column down to an equality field, in the first schema of the scan's or the
 //! table's that has it. Empty when no schema has it.
-std::vector<const IcebergColumn *> EqualityFieldChain(const IcebergTableMetadata &metadata,
-                                                      const IcebergSchema &schema, const IcebergDataFile &delete_file,
-                                                      int32_t field_id) {
+std::vector<const IcebergColumn *> EqualityFieldChain(const IcebergTableMetadata &metadata, const IcebergSchema &schema,
+                                                      const IcebergDataFile &delete_file, int32_t field_id) {
 	std::vector<const IcebergColumn *> chain;
 	bool nested_in_collection = false;
 	auto found = FieldChain(schema.columns, field_id, chain, nested_in_collection);
@@ -960,8 +959,7 @@ bool LegacyTimeProjection(const IcebergPartitionField &field, const IcebergSchem
 //! `transformed`, the partition value of a constant, moved to the next period when it is negative
 std::string NextPeriodIfNegative(const IcebergPartitionField &field, const std::string &transformed) {
 	auto zero = field.transform == "day" ? std::string("DATE '1970-01-01'") : std::string("0");
-	return "(CASE WHEN " + transformed + " < " + zero + " THEN " + transformed + " + 1 ELSE " + transformed +
-	       " END)";
+	return "(CASE WHEN " + transformed + " < " + zero + " THEN " + transformed + " + 1 ELSE " + transformed + " END)";
 }
 
 struct ManifestPruner {
@@ -1236,9 +1234,7 @@ struct ManifestPruner {
 			                                              DuckDBTypeSQLWithoutCrs(column) + ")") +
 			             ")";
 			// as the original fixes inclusive time projections, the period after a negative one may hold its values
-			auto next = LegacyTimeProjection(field, data.schema)
-			                ? NextPeriodIfNegative(field, value)
-			                : value;
+			auto next = LegacyTimeProjection(field, data.schema) ? NextPeriodIfNegative(field, value) : value;
 			std::string check;
 			switch (type) {
 			case ExpressionType::COMPARE_EQUAL:
@@ -1561,14 +1557,13 @@ void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdow
 			std::swap(left, right);
 		}
 		FilterAtom atom {type, {}, {}, {}};
-		if (right.GetType() != ExpressionType::VALUE_CONSTANT ||
-		    !ResolveFilterColumn(data, input, left, atom.column)) {
+		if (right.GetType() != ExpressionType::VALUE_CONSTANT || !ResolveFilterColumn(data, input, left, atom.column)) {
 			return;
 		}
 		auto constant = right.GetConstantValue();
 		auto distinct = type == ExpressionType::COMPARE_DISTINCT_FROM;
-		atom.text = atom.column.name + (distinct ? " IS DISTINCT FROM " : " IS NOT DISTINCT FROM ") +
-		            constant.ToSQLString();
+		atom.text =
+		    atom.column.name + (distinct ? " IS DISTINCT FROM " : " IS NOT DISTINCT FROM ") + constant.ToSQLString();
 		if (constant.IsNull()) {
 			// a NULL test: IS DISTINCT FROM NULL keeps the values, IS NOT DISTINCT FROM NULL the NULLs
 			atom.type = distinct ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL;
@@ -1961,9 +1956,8 @@ struct DataFilePruner {
 	                                          const std::optional<std::string> &value,
 	                                          const IcebergDataFile &file) const {
 		if (atom.type == ExpressionType::CONJUNCTION_OR) {
-			return DisjunctionCheck(atom, [&](const FilterAtom &conjunct) {
-				return PartitionCheck(conjunct, field, value, file);
-			});
+			return DisjunctionCheck(
+			    atom, [&](const FilterAtom &conjunct) { return PartitionCheck(conjunct, field, value, file); });
 		}
 		if (atom.geometry || atom.variant) {
 			return std::nullopt;
@@ -2078,9 +2072,8 @@ struct DataFilePruner {
 	std::optional<std::string> BoundsCheck(const FilterAtom &atom, const IcebergDataFile &file, std::string &lower_text,
 	                                       std::string &upper_text) const {
 		if (atom.type == ExpressionType::CONJUNCTION_OR) {
-			return DisjunctionCheck(atom, [&](const FilterAtom &conjunct) {
-				return BoundsCheck(conjunct, file, lower_text, upper_text);
-			});
+			return DisjunctionCheck(
+			    atom, [&](const FilterAtom &conjunct) { return BoundsCheck(conjunct, file, lower_text, upper_text); });
 		}
 		auto &column = *atom.column.column;
 		auto &type = column.type;
@@ -3510,7 +3503,8 @@ std::vector<int64_t> DecodeDeletionVector(const std::vector<uint8_t> &blob) {
 			throw InvalidInputException("Invalid bitmap in deletion vector, the DeletionVector is corrupted");
 		}
 		// readSafe throws a plain std::runtime_error, the C function returns NULL
-		auto bitmap_p = roaring::api::roaring_bitmap_portable_deserialize_safe(reinterpret_cast<const char *>(pos), size);
+		auto bitmap_p =
+		    roaring::api::roaring_bitmap_portable_deserialize_safe(reinterpret_cast<const char *>(pos), size);
 		if (!bitmap_p) {
 			throw InvalidInputException("Invalid bitmap in deletion vector, the DeletionVector is corrupted");
 		}

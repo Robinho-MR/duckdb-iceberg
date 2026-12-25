@@ -39,8 +39,8 @@ void CheckStructNullDefaultInterpretation(CustomOption::UpdateInput &input) {
 	}
 	auto interpretation = value.ToText();
 	if (interpretation != "{}") {
-		throw InvalidConfigurationException("'__iceberg_unsafe_struct_null_default_interp' must be NULL or '{}', got '" +
-		                                    interpretation + "'");
+		throw InvalidConfigurationException(
+		    "'__iceberg_unsafe_struct_null_default_interp' must be NULL or '{}', got '" + interpretation + "'");
 	}
 }
 

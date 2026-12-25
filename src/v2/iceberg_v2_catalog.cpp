@@ -844,7 +844,8 @@ std::optional<std::string> StructWriteSql(const IcebergColumn &column, const Log
 class IcebergRestTable : public VirtualTableEntry {
 public:
 	IcebergRestTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::string name_p,
-	                 std::shared_ptr<LoadedTable> loaded_p, IcebergOptions options_p, std::vector<IcebergColumn> columns_p)
+	                 std::shared_ptr<LoadedTable> loaded_p, IcebergOptions options_p,
+	                 std::vector<IcebergColumn> columns_p)
 	    : VirtualTableEntry(schema, info), name(std::move(name_p)), loaded(std::move(loaded_p)),
 	      options(std::move(options_p)), columns(std::move(columns_p)) {
 	}

@@ -390,9 +390,9 @@ std::string SortOrderBy(const IcebergSortOrder &order, const IcebergSchema &sche
 		if (type == "float" || type == "double") {
 			// Iceberg orders -NaN before -Infinity, -0 before +0 and NaN after Infinity; SQL ties the zeros and puts
 			// every NaN last. The keys: the NaN sign, the value, then the sign of a zero.
-			result += (result.empty() ? "" : ", ") + std::string("CASE WHEN isnan(") + key + ") THEN CASE WHEN signbit(" +
-			          key + ") THEN 0 ELSE 2 END WHEN " + key + " IS NOT NULL THEN 1 END" + suffix + ", " + key +
-			          suffix + ", NOT signbit(" + key + ")" + suffix;
+			result += (result.empty() ? "" : ", ") + std::string("CASE WHEN isnan(") + key +
+			          ") THEN CASE WHEN signbit(" + key + ") THEN 0 ELSE 2 END WHEN " + key +
+			          " IS NOT NULL THEN 1 END" + suffix + ", " + key + suffix + ", NOT signbit(" + key + ")" + suffix;
 			continue;
 		}
 		result += (result.empty() ? "" : ", ") + key + suffix;
