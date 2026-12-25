@@ -3666,6 +3666,13 @@ std::vector<IcebergAppliedDelete> PositionalDeletesOf(const IcebergTableMetadata
 	return result;
 }
 
+bool DeleteFileAppliesTo(const IcebergTableMetadata &metadata, const IcebergManifest &delete_manifest,
+                         const IcebergManifestEntry &delete_entry, const IcebergManifest &data_manifest,
+                         const IcebergManifestEntry &data_entry) {
+	return DeleteApplies(metadata, BoundEntry {&delete_manifest, &delete_entry},
+	                     BoundEntry {&data_manifest, &data_entry});
+}
+
 std::string DeletedPositionsSQL(const IcebergOptions &options, const std::string &table_location,
                                 const IcebergDataFile &data_file, const std::vector<const IcebergDataFile *> &deletes) {
 	return DeletedPositionsQuery(options, table_location, data_file, deletes);

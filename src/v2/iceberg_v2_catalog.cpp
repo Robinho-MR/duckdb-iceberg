@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -643,6 +644,8 @@ struct PendingTable {
 	std::optional<int64_t> replaced_snapshot_id;
 	//! Rolled back by iceberg_rollback_to_snapshot: a snapshot added later would undo the rollback
 	bool rolls_back = false;
+	//! Compacted by iceberg_rewrite_data_files, which plans from the committed files: a later snapshot is refused
+	bool rewrites = false;
 };
 
 //! A transaction stages its changes and commits them to the catalog at once, as one request
@@ -3855,6 +3858,10 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 		throw InvalidInputException("Cannot change table \"" + name +
 		                            "\" after rolling it back in the same transaction");
 	}
+	if (append && table.rewrites) {
+		throw InvalidInputException("Cannot change table \"" + name +
+		                            "\" after rewriting its data files in the same transaction");
+	}
 	change = Change::UPDATE;
 	if (table.name.empty()) {
 		table.levels = schema.levels;
@@ -6676,9 +6683,10 @@ int64_t ByteSizeArgument(const Value &value, const std::string &what) {
 	} else {
 		bytes = GetInt(value);
 	}
-	if (bytes < MIN_TARGET_FILE_SIZE_BYTES) {
-		throw InvalidInputException("iceberg_rewrite_data_files: '" + what +
-		                            "' must be >= " + std::to_string(MIN_TARGET_FILE_SIZE_BYTES) + " bytes, got " +
+	// a minimum may be 0, a target or maximum must be positive
+	if (what == "min_file_size_bytes" ? bytes < 0 : bytes <= 0) {
+		throw InvalidInputException("iceberg_rewrite_data_files: '" + what + "' must be " +
+		                            (what == "min_file_size_bytes" ? ">= 0" : "> 0") + " bytes, got " +
 		                            std::to_string(bytes));
 	}
 	return bytes;
@@ -6691,6 +6699,11 @@ struct RewriteDataFiles {
 	std::optional<int64_t> max_file_size_bytes;
 	int64_t min_input_files = 5;
 	std::optional<int64_t> max_files_to_rewrite;
+	//! A file with at least this many applicable delete files is rewritten whatever its size; Iceberg Java's
+	//! default, Integer.MAX_VALUE, leaves it off
+	int64_t delete_file_threshold = std::numeric_limits<int32_t>::max();
+	//! A file whose file-scoped deletes remove at least this share of its rows is rewritten whatever its size
+	double delete_ratio_threshold = 0.3;
 	bool rewrite_all = false;
 	std::optional<int32_t> output_spec_id;
 };
@@ -6700,7 +6713,19 @@ struct RewriteDataFilesState {
 	int64_t rewritten_data_files = 0;
 	int64_t added_data_files = 0;
 	int64_t rewritten_bytes = 0;
+	int64_t removed_delete_files = 0;
 };
+
+//! A count bound as BIGINT would round a fractional argument, so the value is checked for a whole number first
+int64_t WholeNumberArgument(const Value &value, const std::string &what) {
+	auto text = value.ToText();
+	char *end = nullptr;
+	auto number = std::strtod(text.c_str(), &end);
+	if (text.empty() || end != text.c_str() + text.size() || !std::isfinite(number) || std::floor(number) != number) {
+		throw InvalidInputException("iceberg_rewrite_data_files: '" + what + "' must be a whole number, got " + text);
+	}
+	return static_cast<int64_t>(number);
+}
 
 void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
@@ -6746,6 +6771,27 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 				                            std::to_string(count));
 			}
 			rewrite.max_files_to_rewrite = count;
+		} else if (option == "delete_file_threshold") {
+			if (value.IsNull()) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'delete_file_threshold' cannot be NULL");
+			}
+			auto threshold = WholeNumberArgument(value, option);
+			if (threshold < 0) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'delete_file_threshold' must be >= 0, got " +
+				                            std::to_string(threshold));
+			}
+			rewrite.delete_file_threshold = threshold;
+		} else if (option == "delete_ratio_threshold") {
+			if (value.IsNull()) {
+				throw InvalidInputException("iceberg_rewrite_data_files: 'delete_ratio_threshold' cannot be NULL");
+			}
+			auto ratio = value.Get<double>();
+			// also refuses NaN
+			if (!(ratio > 0 && ratio <= 1)) {
+				throw InvalidInputException(
+				    "iceberg_rewrite_data_files: 'delete_ratio_threshold' must be > 0 and <= 1, got " + value.ToText());
+			}
+			rewrite.delete_ratio_threshold = ratio;
 		} else if (option == "rewrite_all") {
 			rewrite.rewrite_all = !value.IsNull() && value.Get<bool>();
 		} else if (option == "output_spec_id") {
@@ -6761,6 +6807,22 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 		    "iceberg_rewrite_data_files: 'min_file_size_bytes' (" + std::to_string(*rewrite.min_file_size_bytes) +
 		    ") must be <= 'max_file_size_bytes' (" + std::to_string(*rewrite.max_file_size_bytes) + ")");
 	}
+	// a target given here is checked against the thresholds now, which default to 75% and 180% of it
+	if (rewrite.target_file_size_bytes) {
+		auto target = *rewrite.target_file_size_bytes;
+		auto min_size = rewrite.min_file_size_bytes.value_or(target * 3 / 4);
+		auto max_size = rewrite.max_file_size_bytes.value_or(target * 9 / 5);
+		if (target <= min_size) {
+			throw InvalidInputException("iceberg_rewrite_data_files: 'target_file_size_bytes' (" +
+			                            std::to_string(target) + ") must be > 'min_file_size_bytes' (" +
+			                            std::to_string(min_size) + ")");
+		}
+		if (target >= max_size) {
+			throw InvalidInputException("iceberg_rewrite_data_files: 'target_file_size_bytes' (" +
+			                            std::to_string(target) + ") must be < 'max_file_size_bytes' (" +
+			                            std::to_string(max_size) + ")");
+		}
+	}
 	auto catalog = ParseQualifiedName(rewrite.name)[0];
 	auto databases =
 	    QueryInTransaction(context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
@@ -6770,9 +6832,11 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	}
 	auto object = RequireCatalogTable(context, rewrite.name, "iceberg_rewrite_data_files");
 	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
-	input.AddResultColumn("rewritten_data_files", factory.ParseType("BIGINT"));
-	input.AddResultColumn("added_data_files", factory.ParseType("BIGINT"));
-	input.AddResultColumn("rewritten_bytes", factory.ParseType("BIGINT"));
+	// Spark's result columns
+	for (auto column : {"rewritten_data_files_count", "added_data_files_count", "rewritten_bytes_count",
+	                    "failed_data_files_count", "removed_delete_files_count"}) {
+		input.AddResultColumn(column, factory.ParseType("BIGINT"));
+	}
 	input.SetBindData<RewriteDataFiles>(std::move(rewrite));
 }
 
@@ -6796,6 +6860,7 @@ int64_t TargetFileSizeProperty(const IcebergTableMetadata &metadata) {
 struct RewriteBucket {
 	int64_t eligible_count = 0;
 	int64_t eligible_bytes = 0;
+	bool too_many_deletes = false;
 	std::vector<std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *>> retained;
 };
 
@@ -6823,18 +6888,33 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		                            std::to_string(min_size) + ") must be <= 'max_file_size_bytes' (" +
 		                            std::to_string(max_size) + ")");
 	}
-	// as the original, the version the table had when the transaction first saw it decides, not an upgrade the
-	// transaction made
-	auto committed_version = metadata.format_version;
+	if (target <= min_size) {
+		throw InvalidInputException("iceberg_rewrite_data_files: resolved 'target_file_size_bytes' (" +
+		                            std::to_string(target) + ") must be > 'min_file_size_bytes' (" +
+		                            std::to_string(min_size) + ")");
+	}
+	if (target >= max_size) {
+		throw InvalidInputException("iceberg_rewrite_data_files: resolved 'target_file_size_bytes' (" +
+		                            std::to_string(target) + ") must be < 'max_file_size_bytes' (" +
+		                            std::to_string(max_size) + ")");
+	}
+	// the rewrite plans from the committed files, so it follows only a format-version upgrade of the transaction
 	{
 		std::lock_guard<std::mutex> guard(object->transaction->lock);
 		auto pending = object->transaction->pending.find(key);
-		if (pending != object->transaction->pending.end() && pending->second.base) {
-			committed_version = pending->second.base->table.metadata.format_version;
+		if (pending != object->transaction->pending.end()) {
+			auto &table = pending->second;
+			bool changed = table.assert_create || table.main_snapshot_id || !table.appends.empty() ||
+			               table.replaces || table.rolls_back || table.rewrites;
+			for (auto &update : table.updates) {
+				JsonDocument update_doc(update, "table update");
+				changed = changed || JsonString(update_doc.Root(), "action") != "upgrade-format-version";
+			}
+			if (changed) {
+				throw NotImplementedException("iceberg_rewrite_data_files: table '" + object->name +
+				                              "' has uncommitted changes in this transaction; commit them first");
+			}
 		}
-	}
-	if (committed_version >= 3) {
-		throw NotImplementedException("iceberg_rewrite_data_files does not yet support V3 tables");
 	}
 	auto output_spec_id = rewrite.output_spec_id.value_or(metadata.default_spec_id);
 	if (!metadata.partition_specs.count(output_spec_id)) {
@@ -6860,12 +6940,69 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	auto manifests = std::make_shared<std::vector<IcebergManifestWithEntries>>(
 	    ReadSnapshotManifests(context, state->table, *current, options));
 
+	std::vector<std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *>> delete_files;
+	for (auto &manifest : *manifests) {
+		if (manifest.manifest.content != ManifestContent::DELETES) {
+			continue;
+		}
+		for (auto &entry : manifest.entries) {
+			if (entry.status != EntryStatus::DELETED && (entry.data_file.content == FileContent::POSITION_DELETES ||
+			                                             entry.data_file.content == FileContent::EQUALITY_DELETES)) {
+				delete_files.emplace_back(&manifest, &entry);
+			}
+		}
+	}
+	auto is_deletion_vector = [](const IcebergDataFile &file) {
+		return Lower(file.file_format) == "puffin";
+	};
+	// Iceberg Java's BinPackRewriteFilePlanner: tooManyDeletes || tooHighDeleteRatio
+	auto too_many_deletes = [&](const IcebergManifestWithEntries &manifest, const IcebergManifestEntry &entry) {
+		if (rewrite.delete_file_threshold == 0) {
+			return true;
+		}
+		auto &data_file = entry.data_file;
+		std::vector<const IcebergDataFile *> matched;
+		bool has_deletion_vector = false;
+		for (auto &candidate : delete_files) {
+			if (!DeleteFileAppliesTo(metadata, candidate.first->manifest, *candidate.second, manifest.manifest,
+			                         entry)) {
+				continue;
+			}
+			matched.push_back(&candidate.second->data_file);
+			has_deletion_vector = has_deletion_vector || is_deletion_vector(candidate.second->data_file);
+		}
+		int64_t delete_file_count = 0;
+		int64_t file_scoped_deleted_rows = 0;
+		for (auto delete_file : matched) {
+			// a deletion vector supersedes the position delete files of its data file
+			if (has_deletion_vector && delete_file->content == FileContent::POSITION_DELETES &&
+			    !is_deletion_vector(*delete_file)) {
+				continue;
+			}
+			delete_file_count++;
+			if (delete_file->content == FileContent::POSITION_DELETES && SingleReferencedDataFile(*delete_file) &&
+			    delete_file->record_count > 0 && file_scoped_deleted_rows < data_file.record_count) {
+				file_scoped_deleted_rows +=
+				    std::min(delete_file->record_count, data_file.record_count - file_scoped_deleted_rows);
+			}
+		}
+		if (delete_file_count >= rewrite.delete_file_threshold) {
+			return true;
+		}
+		if (delete_file_count == 0 || data_file.record_count <= 0) {
+			return false;
+		}
+		return static_cast<double>(file_scoped_deleted_rows) / static_cast<double>(data_file.record_count) >=
+		       rewrite.delete_ratio_threshold;
+	};
 	auto consider = [&](RewriteBucket &bucket, const IcebergManifestWithEntries &manifest,
 	                    const IcebergManifestEntry &entry) {
 		auto size = entry.data_file.file_size_in_bytes;
-		if (!rewrite.rewrite_all && size >= min_size && size <= max_size) {
+		auto deletes = !delete_files.empty() && too_many_deletes(manifest, entry);
+		if (!rewrite.rewrite_all && !deletes && size >= min_size && size <= max_size) {
 			return;
 		}
+		bucket.too_many_deletes = bucket.too_many_deletes || deletes;
 		bucket.eligible_count++;
 		bucket.eligible_bytes += size;
 		if (rewrite.max_files_to_rewrite &&
@@ -6874,11 +7011,14 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		}
 		bucket.retained.emplace_back(&manifest, &entry);
 	};
+	// Spark's SizeBasedFileRewriter: a lone file over the maximum is split, a group with too many deletes is
+	// rewritten whatever its size, and otherwise it takes enough files, or two files with more than the target
 	auto qualifies = [&](const RewriteBucket &bucket) {
-		if (rewrite.rewrite_all || bucket.eligible_count >= rewrite.min_input_files) {
+		if (rewrite.rewrite_all || (bucket.eligible_count == 1 && bucket.eligible_bytes > max_size) ||
+		    bucket.too_many_deletes || bucket.eligible_count >= rewrite.min_input_files) {
 			return true;
 		}
-		return bucket.eligible_count >= 2 && bucket.eligible_bytes >= target;
+		return bucket.eligible_count >= 2 && bucket.eligible_bytes > target;
 	};
 	auto live_data = [](const IcebergManifestEntry &entry) {
 		return entry.status != EntryStatus::DELETED && entry.data_file.content == FileContent::DATA;
@@ -6973,15 +7113,119 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	// the selected files are read through the table, which applies their deletes
 	IcebergFileChanges changes;
 	changes.manifests = manifests;
+	changes.operation = "replace";
 	std::string paths;
+	std::set<std::string> rewritten_paths;
+	int64_t selected_rows = 0;
 	for (auto &candidate : selected) {
 		auto &file = candidate.second->data_file;
 		paths +=
 		    (paths.empty() ? "" : ", ") + SQLString(options.ResolvePath(state->table.table_location, file.file_path));
 		changes.removed_files[candidate.first->manifest.manifest_path].insert(file.file_path);
+		rewritten_paths.insert(file.file_path);
 		result.rewritten_bytes += file.file_size_in_bytes;
+		selected_rows += file.record_count;
 	}
 	result.rewritten_data_files = static_cast<int64_t>(selected.size());
+	// a delete file goes along when every live data file it applies to is rewritten; dangling deletes stay, as
+	// Spark's remove-dangling-deletes defaults to false
+	std::vector<std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *>> live_files;
+	for (auto &manifest : *manifests) {
+		if (manifest.manifest.content != ManifestContent::DATA) {
+			continue;
+		}
+		for (auto &entry : manifest.entries) {
+			if (live_data(entry)) {
+				live_files.emplace_back(&manifest, &entry);
+			}
+		}
+	}
+	auto live_file = [&](const std::string &path) -> const std::pair<const IcebergManifestWithEntries *,
+	                                                                 const IcebergManifestEntry *> * {
+		for (auto &file : live_files) {
+			if (file.second->data_file.file_path == path) {
+				return &file;
+			}
+		}
+		return nullptr;
+	};
+	auto fully_applied = [&](const IcebergManifestWithEntries &manifest, const IcebergManifestEntry &entry) {
+		auto &delete_file = entry.data_file;
+		auto has_reference = delete_file.referenced_data_file && !delete_file.referenced_data_file->empty();
+		if (delete_file.content == FileContent::EQUALITY_DELETES) {
+			return has_reference && rewritten_paths.count(*delete_file.referenced_data_file) > 0;
+		}
+		// a deletion vector is one blob of a Puffin file others may share, and must name its data file
+		if (delete_file.content_offset && !has_reference) {
+			return false;
+		}
+		auto referenced = SingleReferencedDataFile(delete_file);
+		if (referenced) {
+			auto live = rewritten_paths.count(*referenced) ? live_file(*referenced) : nullptr;
+			return live &&
+			       DeleteFileAppliesTo(metadata, manifest.manifest, entry, live->first->manifest, *live->second);
+		}
+		bool matched = false;
+		for (auto &live : live_files) {
+			if (!DeleteFileAppliesTo(metadata, manifest.manifest, entry, live.first->manifest, *live.second)) {
+				continue;
+			}
+			if (!rewritten_paths.count(live.second->data_file.file_path)) {
+				return false;
+			}
+			matched = true;
+		}
+		return matched;
+	};
+	// a file of several deletion vectors is identified with the offset of each
+	auto identity = [](const IcebergDataFile &file) {
+		return file.file_path + "@" + (file.content_offset ? std::to_string(*file.content_offset) : std::string());
+	};
+	std::set<std::string> blocked;
+	std::vector<std::pair<const IcebergManifestWithEntries *, const IcebergManifestEntry *>> removable;
+	for (auto &candidate : delete_files) {
+		if (fully_applied(*candidate.first, *candidate.second)) {
+			removable.push_back(candidate);
+		} else {
+			blocked.insert(identity(candidate.second->data_file));
+		}
+	}
+	std::set<std::string> removed_identities;
+	for (auto &candidate : removable) {
+		auto &file = candidate.second->data_file;
+		if (blocked.count(identity(file))) {
+			continue;
+		}
+		changes.removed_files[candidate.first->manifest.manifest_path].insert(file.file_path);
+		if (removed_identities.insert(identity(file)).second) {
+			result.removed_delete_files++;
+		}
+	}
+	// the rows the rewrite must write: the selected rows less at most the rows of the position deletes that apply;
+	// an equality delete may remove any number of them
+	std::optional<int64_t> max_deleted_rows = 0;
+	std::set<std::string> counted;
+	for (auto &candidate : delete_files) {
+		bool applies = false;
+		for (auto &data : selected) {
+			if (DeleteFileAppliesTo(metadata, candidate.first->manifest, *candidate.second, data.first->manifest,
+			                        *data.second)) {
+				applies = true;
+				break;
+			}
+		}
+		if (!applies) {
+			continue;
+		}
+		auto &delete_file = candidate.second->data_file;
+		if (delete_file.content == FileContent::EQUALITY_DELETES) {
+			max_deleted_rows.reset();
+			break;
+		}
+		if (counted.insert(identity(delete_file)).second) {
+			*max_deleted_rows += std::min(delete_file.record_count, selected_rows - *max_deleted_rows);
+		}
+	}
 	auto connection = context.ConnectInTransaction();
 	auto directory = DataDirectory(metadata);
 	auto fs = context.GetFileSystem();
@@ -6990,13 +7234,38 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	}
 	auto table_name = SQLIdentifier(object->database->database_name) + "." +
 	                  SQLIdentifier(std::string(object->schema->GetName())) + "." + SQLIdentifier(object->name);
-	auto from = "(SELECT * FROM " + table_name + " WHERE filename IN (" + paths + "))";
-	changes.data_files = WriteDataFiles(connection, metadata, directory, from, nullptr, {}, target);
+	// on v3 the rows keep their row lineage
+	auto lineage = HasRowLineage(metadata, metadata.GetSchema(metadata.current_schema_id));
+	std::string lineage_select;
+	if (lineage) {
+		lineage_select = std::string(", t.") + ROW_ID_COLUMN_NAME + " AS " + ROW_ID_IDENTITY_COLUMN + ", t." +
+		                 LAST_UPDATED_SEQUENCE_NUMBER_COLUMN_NAME + " AS " + SEQUENCE_NUMBER_KEEP_COLUMN;
+	}
+	auto from =
+	    "(SELECT t.*" + lineage_select + " FROM " + table_name + " t WHERE t.filename IN (" + paths + "))";
+	changes.data_files =
+	    WriteDataFiles(connection, metadata, directory, from, nullptr, {}, target, lineage, {}, lineage);
+	int64_t written = 0;
+	for (auto &file : changes.data_files) {
+		written += file.record_count;
+	}
+	auto at_least = max_deleted_rows ? selected_rows - *max_deleted_rows : int64_t(0);
+	if (written > selected_rows || written < at_least) {
+		throw CatalogError("iceberg_rewrite_data_files: the rewritten files hold " + std::to_string(written) +
+		                   " rows, but the " + std::to_string(selected.size()) + " files selected hold " +
+		                   std::to_string(selected_rows) + " rows before deletes and at least " +
+		                   std::to_string(std::max<int64_t>(at_least, 0)) +
+		                   " after them, so the rewrite would change the table's data; nothing was committed");
+	}
 	// the rewritten rows keep the data sequence number of the snapshot, so equality deletes still apply to them
 	changes.data_sequence_number = *current->sequence_number;
 	result.added_data_files = static_cast<int64_t>(changes.data_files.size());
 	std::lock_guard<std::mutex> update_guard(object->transaction->update_lock);
 	StageFileChanges(context, *object->transaction, *object->schema, object->name, object->loaded, options, changes);
+	{
+		std::lock_guard<std::mutex> guard(object->transaction->lock);
+		object->transaction->pending[key].rewrites = true;
+	}
 	input.SetGlobalState<RewriteDataFilesState>(result);
 }
 
@@ -7004,15 +7273,17 @@ void RewriteDataFilesExec(TableFunction::ExecInput &input) {
 	auto &state = input.GetGlobalState<RewriteDataFilesState>();
 	auto chunk = input.GetOutputChunk();
 	if (state.done) {
-		for (idx_t i = 0; i < 3; i++) {
+		for (idx_t i = 0; i < 5; i++) {
 			chunk.GetVector(i).SetSize(0);
 		}
 		return;
 	}
 	state.done = true;
 	auto &factory = input.GetContext().GetFactory();
-	int64_t values[] = {state.rewritten_data_files, state.added_data_files, state.rewritten_bytes};
-	for (idx_t i = 0; i < 3; i++) {
+	// a rewrite commits whole or not at all, so no file fails on its own
+	int64_t values[] = {state.rewritten_data_files, state.added_data_files, state.rewritten_bytes, 0,
+	                    state.removed_delete_files};
+	for (idx_t i = 0; i < 5; i++) {
 		auto output = chunk.GetVector(i);
 		output.SetSize(1);
 		output.SetValue(0, Value::Create(factory, values[i]));
@@ -7145,6 +7416,8 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 		signature.AddTypedKwarg("options", "max_file_size_bytes", any);
 		signature.AddTypedKwarg("options", "min_input_files", factory.ParseType("BIGINT"));
 		signature.AddTypedKwarg("options", "max_files_to_rewrite", factory.ParseType("BIGINT"));
+		signature.AddTypedKwarg("options", "delete_file_threshold", any);
+		signature.AddTypedKwarg("options", "delete_ratio_threshold", factory.ParseType("DOUBLE"));
 		signature.AddTypedKwarg("options", "rewrite_all", factory.ParseType("BOOLEAN"));
 		signature.AddTypedKwarg("options", "output_spec_id", factory.ParseType("INTEGER"));
 	});

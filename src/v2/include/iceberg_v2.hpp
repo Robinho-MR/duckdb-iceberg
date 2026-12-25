@@ -462,6 +462,10 @@ std::vector<IcebergAppliedDelete> PositionalDeletesOf(const IcebergTableMetadata
                                                       const std::vector<IcebergManifestWithEntries> &manifests,
                                                       const IcebergManifest &data_manifest,
                                                       const IcebergManifestEntry &data_entry);
+//! Whether a positional or equality delete file of a snapshot applies to a data file, as the scan applies it
+bool DeleteFileAppliesTo(const IcebergTableMetadata &metadata, const IcebergManifest &delete_manifest,
+                         const IcebergManifestEntry &delete_entry, const IcebergManifest &data_manifest,
+                         const IcebergManifestEntry &data_entry);
 //! A query of the column `pos` of the positions of a data file that positional delete files delete
 std::string DeletedPositionsSQL(const IcebergOptions &options, const std::string &table_location,
                                 const IcebergDataFile &data_file, const std::vector<const IcebergDataFile *> &deletes);
