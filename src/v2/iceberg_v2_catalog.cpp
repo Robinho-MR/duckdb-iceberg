@@ -3891,6 +3891,36 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 	transaction.tables[key] = std::move(state);
 }
 
+//! Adds the requirements the updates of a table need, as Iceberg's UpdateRequirements derives them: they are only
+//! valid on top of the state of the table the transaction started from
+void AddUpdateRequirements(PendingTable &table) {
+	if (table.assert_create || !table.base) {
+		return;
+	}
+	auto &base = table.base->table.metadata;
+	auto add = [&](const char *type, const char *field, int64_t value) {
+		if (table.requirement_types.insert(type).second) {
+			table.requirements.push_back("{\"type\": \"" + std::string(type) + "\", \"" + field +
+			                             "\": " + std::to_string(value) + "}");
+		}
+	};
+	for (auto &update : table.updates) {
+		JsonDocument doc(update, "table update");
+		auto action = JsonString(doc.Root(), "action");
+		if (action == "set-current-schema") {
+			add("assert-current-schema-id", "current-schema-id", base.current_schema_id);
+		} else if (action == "add-schema") {
+			add("assert-last-assigned-field-id", "last-assigned-field-id", base.last_column_id);
+		} else if (action == "add-spec") {
+			add("assert-last-assigned-partition-id", "last-assigned-partition-id", base.last_partition_id);
+		} else if (action == "set-default-spec") {
+			add("assert-default-spec-id", "default-spec-id", base.default_spec_id);
+		} else if (action == "set-default-sort-order") {
+			add("assert-default-sort-order-id", "default-sort-order-id", base.default_sort_order_id);
+		}
+	}
+}
+
 void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransaction &transaction) {
 	for (auto &schema : transaction.created_schemas) {
 		auto body = "{\"namespace\": " + NamespaceJSON(schema.second) + ", \"properties\": {}}";
@@ -3943,6 +3973,7 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				}
 				creates = creates || table.assert_create;
 				if (attempt == 0) {
+					AddUpdateRequirements(entry.second);
 					retryable = retryable && !table.assert_create && table.append_only && !table.appends.empty();
 					auto config = TableRetryConfig(transaction.GetState(entry.first, table.base)->table.metadata);
 					retry = changes.empty() ? config : retry.MostLenient(config);
@@ -5324,8 +5355,7 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 			                              " tables");
 		}
 		std::vector<std::string> requirements {
-		    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id),
-		    requirement("assert-last-assigned-partition-id", "last-assigned-partition-id", metadata.last_partition_id)};
+		    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id)};
 		rest_table.StageUpdates(transaction, requirements, PartitionSpecUpdates(metadata, key_sql, schema));
 		return;
 	}
@@ -5529,9 +5559,15 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	for (auto &update : SchemaPropertyUpdates(context, metadata, schema, table_name)) {
 		updates.push_back(std::move(update));
 	}
-	rest_table.StageUpdates(transaction,
-	                        {requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id)},
-	                        updates);
+	std::vector<std::string> requirements {
+	    requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id)};
+	if (kind == Alteration::DROP_COLUMN || kind == Alteration::DROP_FIELD) {
+		// a dropped field must still be unused by the default partition spec and sort order at commit
+		requirements.push_back(requirement("assert-default-spec-id", "default-spec-id", metadata.default_spec_id));
+		requirements.push_back(
+		    requirement("assert-default-sort-order-id", "default-sort-order-id", metadata.default_sort_order_id));
+	}
+	rest_table.StageUpdates(transaction, requirements, updates);
 }
 
 void IcebergRestSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
