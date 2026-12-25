@@ -192,9 +192,9 @@ IdentityValues(const IcebergTableMetadata &metadata, const IcebergSchema &schema
 
 //! Whether DuckDB keeps min/max statistics for the Iceberg primitive type
 bool HasMinMaxStatistics(const std::string &type) {
-	static constexpr const char *TYPES[] = {"int",          "long",   "float",         "double",
-	                                        "date",         "time",   "timestamp",     "timestamptz",
-	                                        "timestamp_ns", "string", "timestamptz_ns"};
+	static constexpr const char *TYPES[] = {"int",          "long",   "float",          "double",
+	                                        "date",         "time",   "timestamp",      "timestamptz",
+	                                        "timestamp_ns", "string", "timestamptz_ns", "uuid"};
 	for (auto candidate : TYPES) {
 		if (type == candidate) {
 			return true;
