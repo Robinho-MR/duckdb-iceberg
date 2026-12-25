@@ -3349,7 +3349,10 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			for (auto &applied : PositionalDeletesOf(metadata, manifests, *data.manifest, *data.entry)) {
 				auto &delete_file = applied.entry->data_file;
 				previous.push_back(&delete_file);
-				if (Lower(delete_file.file_format) == "puffin") {
+				// the new vector supersedes the old one and the position delete files of this data file alone;
+				// a partition-scoped one may hold deletes of other files and stays live
+				auto referenced = SingleReferencedDataFile(delete_file);
+				if (Lower(delete_file.file_format) == "puffin" || (referenced && *referenced == data.file->file_path)) {
 					changes.removed_files[applied.manifest->manifest_path].insert(delete_file.file_path);
 				}
 			}

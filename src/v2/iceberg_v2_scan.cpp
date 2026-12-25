@@ -94,25 +94,9 @@ std::string MakeReaderSchemaSQL(Factory &factory, const IcebergSchema &schema) {
 	return MakeSchemaMap(factory, schema.columns, 0, SchemaDepth(schema.columns), true).ToSQLString();
 }
 
-//===--------------------------------------------------------------------===//
-// Planning: the data files of a snapshot and the deletes that apply to them
-//===--------------------------------------------------------------------===//
-namespace {
-
-struct BoundEntry {
-	const IcebergManifest *manifest;
-	const IcebergManifestEntry *entry;
-};
-
-bool SamePartition(const IcebergDataFile &a, const IcebergDataFile &b) {
-	return a.partition == b.partition;
-}
-
 //! The field id of the file_path column of a position delete file
 constexpr int32_t DELETE_FILE_PATH_FIELD_ID = 2147483546;
 
-//! The only data file a delete file holds deletes for: its referenced_data_file, or for a position delete file the
-//! path both of its file_path bounds agree on, as Iceberg Java reads them. Null when it may cover several files.
 const std::string *SingleReferencedDataFile(const IcebergDataFile &delete_file) {
 	if (delete_file.referenced_data_file) {
 		return &*delete_file.referenced_data_file;
@@ -127,6 +111,20 @@ const std::string *SingleReferencedDataFile(const IcebergDataFile &delete_file) 
 		return nullptr;
 	}
 	return &lower->second;
+}
+
+//===--------------------------------------------------------------------===//
+// Planning: the data files of a snapshot and the deletes that apply to them
+//===--------------------------------------------------------------------===//
+namespace {
+
+struct BoundEntry {
+	const IcebergManifest *manifest;
+	const IcebergManifestEntry *entry;
+};
+
+bool SamePartition(const IcebergDataFile &a, const IcebergDataFile &b) {
+	return a.partition == b.partition;
 }
 
 //! Whether a delete file applies to a data file of a spec and data sequence number

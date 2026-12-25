@@ -445,6 +445,9 @@ struct IcebergAppliedDelete {
 	const IcebergManifest *manifest = nullptr;
 	const IcebergManifestEntry *entry = nullptr;
 };
+//! The only data file a delete file holds deletes for: its referenced_data_file, or for a position delete file the
+//! path both of its file_path bounds agree on, as Iceberg Java reads them. Null when it may cover several files.
+const std::string *SingleReferencedDataFile(const IcebergDataFile &delete_file);
 //! The positional delete files and deletion vectors of the manifests that apply to a data file
 std::vector<IcebergAppliedDelete> PositionalDeletesOf(const IcebergTableMetadata &metadata,
                                                       const std::vector<IcebergManifestWithEntries> &manifests,
