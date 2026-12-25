@@ -900,23 +900,38 @@ struct ManifestPruner {
 		}
 		case ExpressionType::OPERATOR_IS_NULL: {
 			auto column = Column(expression.GetChild(0));
+			return column ? IsNull(manifest, *column) : std::string();
+		}
+		case ExpressionType::COMPARE_NOT_DISTINCT_FROM: {
+			auto left = expression.GetChild(0);
+			auto right = expression.GetChild(1);
+			if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+				std::swap(left, right);
+			}
+			auto column = right.GetType() == ExpressionType::VALUE_CONSTANT ? Column(left) : nullptr;
 			if (!column) {
 				return std::string();
 			}
-			auto &spec = data.specs.at(manifest.partition_spec_id);
-			for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
-				auto &field = spec.fields[i];
-				// every transform but void maps NULL to NULL, and only NULL to NULL
-				if (field.source_id == column->id && field.transform != "void" &&
-				    !manifest.partitions[i].contains_null) {
-					return "false";
-				}
-			}
-			return std::string();
+			auto constant = right.GetConstantValue();
+			return constant.IsNull() ? IsNull(manifest, *column)
+			                         : Compare(manifest, *column, ExpressionType::COMPARE_EQUAL, constant);
 		}
 		default:
 			return std::string();
 		}
+	}
+
+	//! "false" when no file of the manifest holds a NULL `column`
+	std::string IsNull(const IcebergManifest &manifest, const IcebergColumn &column) const {
+		auto &spec = data.specs.at(manifest.partition_spec_id);
+		for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
+			auto &field = spec.fields[i];
+			// every transform but void maps NULL to NULL, and only NULL to NULL
+			if (field.source_id == column.id && field.transform != "void" && !manifest.partitions[i].contains_null) {
+				return "false";
+			}
+		}
+		return std::string();
 	}
 
 	//! SQL that is false only when no file of the manifest holds a value of `column` that compares as `type` to
@@ -1207,6 +1222,35 @@ void CollectFilterAtoms(const ScanData &data, const TableFunction::FilterPushdow
 		}
 		atom.constants.push_back(right.GetConstantValue());
 		atom.text = atom.column.name + " " + ComparisonOperator(type) + " " + atom.constants[0].ToSQLString();
+		result.push_back(std::move(atom));
+		return;
+	}
+	case ExpressionType::COMPARE_DISTINCT_FROM:
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM: {
+		auto left = expression.GetChild(0);
+		auto right = expression.GetChild(1);
+		if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+			std::swap(left, right);
+		}
+		FilterAtom atom {type, {}, {}, {}};
+		if (right.GetType() != ExpressionType::VALUE_CONSTANT ||
+		    !ResolveFilterColumn(data, input, left, atom.column)) {
+			return;
+		}
+		auto constant = right.GetConstantValue();
+		auto distinct = type == ExpressionType::COMPARE_DISTINCT_FROM;
+		atom.text = atom.column.name + (distinct ? " IS DISTINCT FROM " : " IS NOT DISTINCT FROM ") +
+		            constant.ToSQLString();
+		if (constant.IsNull()) {
+			// a NULL test: IS DISTINCT FROM NULL keeps the values, IS NOT DISTINCT FROM NULL the NULLs
+			atom.type = distinct ? ExpressionType::OPERATOR_IS_NOT_NULL : ExpressionType::OPERATOR_IS_NULL;
+		} else if (distinct) {
+			// NULLs and every other value match it
+			return;
+		} else {
+			atom.type = ExpressionType::COMPARE_EQUAL;
+			atom.constants.push_back(std::move(constant));
+		}
 		result.push_back(std::move(atom));
 		return;
 	}
