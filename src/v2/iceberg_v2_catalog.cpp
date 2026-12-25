@@ -421,7 +421,11 @@ struct RestResponse {
 	bool missing = false;
 	//! The catalog rejected a commit with 409 Conflict: `body` is the error message
 	bool conflict = false;
+	//! The catalog answered 304 Not Modified to an If-None-Match request
+	bool not_modified = false;
 	std::string body;
+	//! The ETag header of the response, if any
+	std::string etag;
 };
 
 std::string HttpMethodName(HttpMethod method) {
@@ -443,7 +447,8 @@ std::string HttpMethodName(HttpMethod method) {
 
 RestResponse Request(Context &context, const RestOptions &options, const std::string &url, bool load_table = false,
                      bool allow_missing = false, HttpMethod method = HttpMethod::HTTP_GET,
-                     const std::string &body = std::string(), bool allow_conflict = false) {
+                     const std::string &body = std::string(), bool allow_conflict = false,
+                     const std::string &if_none_match = std::string()) {
 	HttpRequest request;
 	request.method = method;
 	request.url = url;
@@ -460,6 +465,9 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 	if (load_table && options.access_delegation_mode == "vended_credentials") {
 		request.headers.emplace_back("X-Iceberg-Access-Delegation", "vended-credentials");
 	}
+	if (!if_none_match.empty()) {
+		request.headers.emplace_back("If-None-Match", if_none_match);
+	}
 	if (options.sigv4) {
 		SignCatalogRequest(context, *options.sigv4, request);
 	}
@@ -469,8 +477,21 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 		throw IOException(method_name + " request to endpoint '" + url + "' failed: (ERROR " + response.error + ")");
 	}
 	RestResponse result;
+	for (auto &header : response.headers) {
+		if (Lower(header.first) == "etag") {
+			result.etag = header.second;
+		}
+	}
 	if (response.status >= 200 && response.status < 300) {
 		result.body = std::move(response.body);
+		return result;
+	}
+	if (load_table && response.status == 304) {
+		if (if_none_match.empty()) {
+			throw HTTPException::FromResponse("LoadTable returned HTTP 304 without a cached response to revalidate",
+			                                  response.status, std::string(), response.body, response.headers);
+		}
+		result.not_modified = true;
 		return result;
 	}
 	std::string message;
@@ -600,10 +621,9 @@ void VerifyEncryption(const LoadedTable &table, const std::string &name, bool wr
 	for (auto &sse_type : table.sse_types) {
 		auto type = Lower(sse_type);
 		if (write ? type != "none" && type != "s3" : type == "custom") {
-			throw NotImplementedException(std::string(write ? "Cannot write to" : "Cannot read") + " Iceberg table '" +
-			                              name +
-			                              "': the catalog requests S3 server-side encryption with 's3.sse.type'='" +
-			                              sse_type + "'");
+			throw NotImplementedException(
+			    std::string(write ? "Cannot write to" : "Cannot read") + " Iceberg table '" + name +
+			    "': the catalog requests S3 server-side encryption with 's3.sse.type'='" + sse_type + "'");
 		}
 	}
 }
@@ -1008,6 +1028,12 @@ private:
 	idx_t use_clock = 0;
 };
 
+//! Whether the extension refreshes vended credentials of storage at this location (S3, GCS, R2), not Azure
+bool SupportsCredentialRefresh(const std::string &location) {
+	auto scheme = Lower(location.substr(0, location.find("://")));
+	return scheme == "s3" || scheme == "s3a" || scheme == "s3n" || scheme == "gs" || scheme == "gcs" || scheme == "r2";
+}
+
 class IcebergRestDatabase : public VirtualDatabase {
 public:
 	explicit IcebergRestDatabase(VirtualCatalog::AttachInput &input);
@@ -1078,6 +1104,20 @@ private:
 	std::map<std::string, std::unique_ptr<IcebergRestSchema>> schemas;
 	//! What the catalog said of the schemas it was asked about, for every transaction
 	std::map<std::string, SchemaState> schema_states;
+	//! The last LoadTable response of a table that came with an ETag, to revalidate in later transactions
+	struct CachedLoad {
+		std::string etag;
+		std::string body;
+		std::string location;
+	};
+	std::map<TableKey, CachedLoad> load_cache;
+
+public:
+	//! Forgets the cached LoadTable response of a table this transaction changed
+	void ForgetLoad(const TableKey &key) {
+		std::lock_guard<std::mutex> guard(lock);
+		load_cache.erase(key);
+	}
 };
 
 //===--------------------------------------------------------------------===//
@@ -1590,8 +1630,8 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	auto default_schema = LayerValue(resolved, "default_schema");
 	if (default_schema && !default_schema->empty()) {
 		auto schema_name = FoldIdentifier(*default_schema);
-		auto levels = options.support_nested_namespaces ? Split(schema_name, '.')
-		                                                : std::vector<std::string> {schema_name};
+		auto levels =
+		    options.support_nested_namespaces ? Split(schema_name, '.') : std::vector<std::string> {schema_name};
 		input.SetDefaultSchema(schema_name);
 		if (default_schema_policy == "unenforced") {
 			// no round trip here: the first lookup of the default schema checks it
@@ -1810,16 +1850,50 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 			return entry->second;
 		}
 	}
-	auto response =
-	    Request(context, options, Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)), true, true);
+	std::optional<CachedLoad> cached;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto entry = load_cache.find(key);
+		if (entry != load_cache.end()) {
+			cached = entry->second;
+		}
+	}
+	std::string if_none_match;
+	// an ETag validates the metadata, not the vended credentials: storage without credential refresh needs new ones
+	if (cached &&
+	    (options.access_delegation_mode != "vended_credentials" || SupportsCredentialRefresh(cached->location))) {
+		if_none_match = cached->etag;
+	}
+	auto response = Request(context, options, Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)), true,
+	                        true, HttpMethod::HTTP_GET, std::string(), false, if_none_match);
+	std::string qualified;
+	for (auto &level : schema.levels) {
+		qualified += level + ".";
+	}
+	if (response.not_modified) {
+		context.Log(LogLevel::LOG_INFO,
+		            "Iceberg table '" + database_name + "." + qualified + name +
+		                "' is unchanged (HTTP 304); reusing cached metadata",
+		            "Iceberg");
+		response.body = cached->body;
+		if (response.etag.empty()) {
+			response.etag = cached->etag;
+		}
+	}
 	std::shared_ptr<LoadedTable> result;
 	if (!response.missing) {
 		result = ParseLoadResult(context, response.body, name);
-		std::string qualified;
-		for (auto &level : schema.levels) {
-			qualified += level + ".";
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (response.etag.empty()) {
+				load_cache.erase(key);
+			} else {
+				load_cache[key] = CachedLoad {response.etag, response.body, result->table.table_location};
+			}
 		}
 		PinToTransactionStart(context, transaction.start_ms, *result, qualified + name);
+	} else {
+		ForgetLoad(key);
 	}
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
@@ -4397,6 +4471,11 @@ void AddUpdateRequirements(PendingTable &table) {
 }
 
 void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransaction &transaction) {
+	if (transaction.change != IcebergRestTransaction::Change::NONE) {
+		for (auto &entry : transaction.tables) {
+			ForgetLoad(entry.first);
+		}
+	}
 	for (auto &schema : transaction.created_schemas) {
 		auto body = "{\"namespace\": " + NamespaceJSON(schema.second) + ", \"properties\": {}}";
 		Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body);
@@ -6299,8 +6378,8 @@ CatalogObject RequireCatalogTable(Context &context, const std::string &name, con
 
 //! The `database.schema.table` name of a table, which names the same table whatever the search path is later
 std::string CanonicalTableName(const CatalogObject &object) {
-	return SQLIdentifier(object.database->database_name) + "." +
-	       SQLIdentifier(std::string(object.schema->GetName())) + "." + SQLIdentifier(object.name);
+	return SQLIdentifier(object.database->database_name) + "." + SQLIdentifier(std::string(object.schema->GetName())) +
+	       "." + SQLIdentifier(object.name);
 }
 
 //! A table name for a function: 'table', 'schema.table' or 'catalog.schema.table', resolved through the search path
@@ -7049,9 +7128,9 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 	}
 	auto parts = ParseQualifiedName(rewrite.name);
 	if (parts.size() == 3) {
-		auto databases = QueryInTransaction(
-		    context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
-		                 SQLString(parts[0]) + ")");
+		auto databases =
+		    QueryInTransaction(context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
+		                                    SQLString(parts[0]) + ")");
 		if (databases.empty() || GetInt(databases[0][0], 0) == 0) {
 			throw CatalogError("Catalog \"" + parts[0] + "\" does not exist!");
 		}
