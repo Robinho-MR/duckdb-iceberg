@@ -3001,6 +3001,8 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		std::string type;
 		bool is_void = false;
 		bool conflict = false;
+		//! a day value is a date, which partition_values holds as days since 1970-01-01
+		bool is_day = false;
 	};
 	std::map<int32_t, PartitionValueField> value_fields;
 	for (auto &spec : metadata.partition_specs) {
@@ -3011,7 +3013,8 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 			}
 			bool is_void = field.transform == "void";
 			bool keeps_type = field.transform == "identity" || StartsWith(field.transform, "truncate") || is_void;
-			PartitionValueField value_field {keeps_type ? DuckDBTypeSQLWithoutCrs(*source) : "INTEGER", is_void};
+			PartitionValueField value_field {keeps_type ? DuckDBTypeSQLWithoutCrs(*source) : "INTEGER", is_void, false,
+			                                 field.transform == "day"};
 			auto entry = value_fields.emplace(field.field_id, value_field);
 			auto &existing = entry.first->second;
 			if (existing.is_void && !is_void) {
@@ -3041,8 +3044,12 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 					}
 				}
 			}
+			auto literal = OptionalLiteral(value);
+			if (value_field.second.is_day && value && value->find('-', 1) != std::string::npos) {
+				literal = "(CAST(" + literal + " AS DATE) - DATE '1970-01-01')";
+			}
 			result += (result.empty() ? "" : ", ") + SQLString(std::to_string(value_field.first)) + ": CAST(" +
-			          OptionalLiteral(value) + " AS " + value_field.second.type + ")";
+			          literal + " AS " + value_field.second.type + ")";
 		}
 		return "{" + result + "}";
 	};
