@@ -22,6 +22,16 @@ void CheckClockSkew(CustomOption::UpdateInput &input) {
 	}
 }
 
+void CheckMaxReservedManifestEntries(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	if (value.IsNull() || value.Get<uint64_t>() == 0 || value.Get<uint64_t>() > MAX_MAX_RESERVED_MANIFEST_ENTRIES) {
+		throw InvalidConfigurationException(std::string("'") + MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE +
+		                                    "' must be between 1 and " +
+		                                    std::to_string(MAX_MAX_RESERVED_MANIFEST_ENTRIES) + " (the maximum), got " +
+		                                    (value.IsNull() ? std::string("NULL") : value.ToText()));
+	}
+}
+
 void CheckStructNullDefaultInterpretation(CustomOption::UpdateInput &input) {
 	auto value = input.GetValue();
 	if (value.IsNull()) {
@@ -99,6 +109,12 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "Set to 0 for strict timestamp "
 	               "comparisons.",
 	               true, CheckClockSkew);
+	RegisterOption(extension, factory, MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE, "UBIGINT",
+	               Value::Create(factory, DEFAULT_MAX_RESERVED_MANIFEST_ENTRIES),
+	               "The maximum number of manifest entries the manifest-list file counts may reserve up front for a "
+	               "single manifest. Scanning a manifest that declares more entries fails; the setting can be raised "
+	               "up to 100000000.",
+	               false, CheckMaxReservedManifestEntries);
 	RegisterOption(extension, factory, "iceberg_use_server_side_scan_planning", "BOOLEAN", boolean(false),
 	               "Whether or not to use server-side scanning planning (if available)", true);
 	RegisterOption(extension, factory, "iceberg_logging_post_body_truncate_limit", "UBIGINT",

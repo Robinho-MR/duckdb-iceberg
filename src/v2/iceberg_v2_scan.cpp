@@ -471,6 +471,35 @@ namespace {
 std::vector<std::pair<std::string, int32_t>> NameMappingFieldIds(const IcebergTableMetadata &metadata);
 } // namespace
 
+//! Fails when the manifest-list counts of a data manifest declare more entries than a scan may reserve. Counts beyond
+//! the length of the manifest, which has at least a byte per entry, are implausible and not reserved by.
+void CheckReservedManifestEntries(Context &context, const IcebergManifest &manifest) {
+	if (manifest.content != ManifestContent::DATA || !manifest.added_files_count || !manifest.existing_files_count ||
+	    !manifest.deleted_files_count) {
+		return;
+	}
+	uint64_t declared = 0;
+	for (auto count : {*manifest.existing_files_count, *manifest.added_files_count, *manifest.deleted_files_count}) {
+		declared += static_cast<uint64_t>(count);
+	}
+	if (manifest.manifest_length > 0 && declared > static_cast<uint64_t>(manifest.manifest_length)) {
+		return;
+	}
+	uint64_t limit = DEFAULT_MAX_RESERVED_MANIFEST_ENTRIES;
+	auto setting = context.GetConfig().TryGetOption(MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE);
+	if (setting && !setting->value.IsNull()) {
+		limit = setting->value.Get<uint64_t>();
+	}
+	if (declared > limit) {
+		throw InvalidConfigurationException(
+		    "Manifest '" + manifest.manifest_path + "' declares " + std::to_string(declared) +
+		    " entries in the manifest list, which exceeds the current limit of " + std::to_string(limit) +
+		    " entries reserved per manifest. Raise the limit with SET " +
+		    MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE + " (the maximum is " +
+		    std::to_string(MAX_MAX_RESERVED_MANIFEST_ENTRIES) + ")");
+	}
+}
+
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
                          const IcebergOptions &options, bool defer_deletes) {
 	IcebergScanPlan plan;
@@ -488,11 +517,15 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 			if (manifest.content == ManifestContent::DELETES) {
 				plan.delete_manifests.push_back(std::move(manifest));
 			} else {
+				CheckReservedManifestEntries(context, manifest);
 				manifests.push_back(ReadManifestWithEntries(context, table, std::move(manifest), options));
 			}
 		}
 	} else {
 		manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
+		for (auto &manifest : manifests) {
+			CheckReservedManifestEntries(context, manifest.manifest);
+		}
 	}
 	auto row_lineage = HasRowLineage(metadata, schema);
 	std::optional<std::set<int32_t>> mapped_ids;
