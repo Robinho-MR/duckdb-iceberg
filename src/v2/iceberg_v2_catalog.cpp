@@ -394,7 +394,7 @@ struct RestOptions {
 	std::string prefix;
 	std::string token;
 	std::string access_delegation_mode = "vended_credentials";
-	bool support_nested_namespaces = true;
+	bool support_nested_namespaces = false;
 	std::string default_region;
 	std::string namespace_separator = "\x1F";
 	bool purge_requested = false;
@@ -6913,12 +6913,12 @@ void MoveColumnBind(TableFunction::BindInput &input) {
 	bind.name = input.GetConstantArgument(0).ToText();
 	bind.column_path = MoveColumnPath(input.GetConstantArgument(1), "column_name");
 	idx_t moves = 0;
-	for (idx_t i = 0; i < input.GetArgCount(); i++) {
-		auto option = Lower(input.GetArgName(i));
-		if (option.empty()) {
+	for (std::string option : {"first", "after", "before"}) {
+		auto index = input.FindArg(option);
+		if (!index) {
 			continue;
 		}
-		auto value = input.GetConstantArgument(i);
+		auto value = input.GetConstantArgument(*index);
 		moves++;
 		if (option == "first") {
 			if (value.IsNull()) {
@@ -6931,8 +6931,6 @@ void MoveColumnBind(TableFunction::BindInput &input) {
 		} else if (option == "before" || option == "after") {
 			bind.move = option == "before" ? ColumnMove::BEFORE : ColumnMove::AFTER;
 			bind.reference_path = MoveColumnPath(value, "'" + option + "'");
-		} else {
-			throw InternalException("iceberg_move_column: unhandled named parameter '" + option + "'");
 		}
 	}
 	if (moves != 1) {
