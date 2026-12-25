@@ -2388,10 +2388,26 @@ Value RowGroupSizeOption(Factory &factory, const std::map<std::string, std::stri
 	return Value::Create(factory, result);
 }
 
+//! Only parquet data and delete files are written; the delete format defaults to the data format, and v3 deletes are
+//! deletion vectors, always Puffin files
+void VerifyFileFormat(const std::map<std::string, std::string> &properties, int32_t format_version, bool deletes) {
+	if (deletes && format_version >= 3) {
+		return;
+	}
+	auto property = deletes && properties.count("write.delete.format.default") ? "write.delete.format.default"
+	                                                                           : "write.format.default";
+	auto entry = properties.find(property);
+	if (entry != properties.end() && Lower(entry->second) != "parquet") {
+		throw NotImplementedException("Cannot write " + std::string(deletes ? "delete" : "data") + " file with '" +
+		                              property + "'='" + entry->second + "': only parquet is supported");
+	}
+}
+
 //! Declares the write stage of an insert: parquet files with the field ids of
 //! the schema in a directory
 void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const IcebergPartitionSpec &spec,
                const std::map<std::string, std::string> &properties, const std::string &directory, bool cast) {
+	VerifyFileFormat(properties, 0, false);
 	auto &factory = input.GetContext().GetFactory();
 	auto partitioned = !spec.fields.empty();
 	input.WriteFiles("parquet", directory);
@@ -2577,6 +2593,7 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
                std::optional<int64_t> target_file_size = std::nullopt, bool row_ids = false,
                const std::vector<NamedRows> &collections = {}, bool sequence_numbers = false) {
 	auto write = TableWrite(metadata);
+	VerifyFileFormat(write.properties, write.format_version, false);
 	auto select = CastToSchema(write.schema);
 	auto copy_options = ParquetWriteOptions(write.schema, write.properties) + ", RETURN_STATS";
 	// the row lineage of rows that keep it, which the reader then takes from the file
@@ -2821,6 +2838,10 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 		auto mode_value = mode == metadata.properties.end() ? std::string() : Lower(mode->second);
 		// copy-on-write rewrites the files the changed rows are in, merge-on-read writes delete files
 		auto copy_on_write = mode_value == "copy-on-write";
+		if (!copy_on_write) {
+			// DELETE, UPDATE and MERGE write their delete files first
+			VerifyFileFormat(metadata.properties, metadata.format_version, true);
+		}
 		if (copy_on_write && metadata.format_version >= 4) {
 			throw NotImplementedException("Copy-on-write " + statement +
 			                              " is not supported for Iceberg format-version " +
