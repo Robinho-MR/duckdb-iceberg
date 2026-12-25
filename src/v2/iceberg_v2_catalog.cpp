@@ -589,7 +589,24 @@ struct LoadedTable {
 	//! Identifies this state of the table: its metadata location, or a state of a transaction
 	std::string version;
 	IcebergResolvedTable table;
+	//! The S3 server-side encryption the catalog asks for: of the table config, else of the catalog config, and of
+	//! each storage credential
+	std::vector<std::string> sse_types;
 };
+
+//! Refuses a table whose files need an S3 server-side encryption this extension cannot do: a customer-provided key
+//! for reads and writes, any encryption but SSE-S3 for writes
+void VerifyEncryption(const LoadedTable &table, const std::string &name, bool write) {
+	for (auto &sse_type : table.sse_types) {
+		auto type = Lower(sse_type);
+		if (write ? type != "none" && type != "s3" : type == "custom") {
+			throw NotImplementedException(std::string(write ? "Cannot write to" : "Cannot read") + " Iceberg table '" +
+			                              name +
+			                              "': the catalog requests S3 server-side encryption with 's3.sse.type'='" +
+			                              sse_type + "'");
+		}
+	}
+}
 
 //! A table by namespace (encoded) and name
 using TableKey = std::pair<std::string, std::string>;
@@ -1048,6 +1065,8 @@ public:
 	bool lowercase_identifiers = false;
 	//! The DEFAULT_SCHEMA of a DEFAULT_SCHEMA_POLICY 'unenforced' attach, checked on its first lookup instead
 	std::string unenforced_default_schema;
+	//! The properties of /config, its overrides over its defaults, by lower-case name
+	std::map<std::string, std::string> catalog_properties;
 
 	//! Applies IDENTIFIER_CASE to a namespace or table name
 	std::string FoldIdentifier(const std::string &name) const {
@@ -1459,6 +1478,15 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		url += "?warehouse=" + UrlEncode(config_warehouse);
 	}
 	JsonDocument doc(Request(context, options, url).body, "catalog config");
+	for (auto section : {"defaults", "overrides"}) {
+		size_t index, max;
+		yyjson_val *key, *value;
+		yyjson_obj_foreach(yyjson_obj_get(doc.Root(), section), index, max, key, value) {
+			if (yyjson_is_str(value)) {
+				catalog_properties[Lower(yyjson_get_str(key))] = yyjson_get_str(value);
+			}
+		}
+	}
 	auto resolved = fallback;
 	MergeOptions(resolved, ConfigOptionLayer(yyjson_obj_get(doc.Root(), "defaults")));
 	MergeOptions(resolved, client);
@@ -1777,6 +1805,37 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &conte
 	auto config = yyjson_obj_get(doc.Root(), "config");
 	if (yyjson_is_obj(config)) {
 		CreateVendedSecret(context, options, result->table.table_location, config);
+	}
+	// only S3 locations: anything but a GCS or Azure location
+	auto &location = result->table.metadata.location;
+	auto gcs = StartsWith(location, "gs://") || location.find("storage.googleapis.com") != std::string::npos;
+	auto azure = StartsWith(location, "abfs://") || StartsWith(location, "abfss://") || StartsWith(location, "az://");
+	if (!gcs && !azure) {
+		auto sse_type = [](yyjson_val *object) -> std::optional<std::string> {
+			size_t index, max;
+			yyjson_val *key, *value;
+			yyjson_obj_foreach(object, index, max, key, value) {
+				if (Lower(yyjson_get_str(key)) == "s3.sse.type" && yyjson_is_str(value)) {
+					return std::string(yyjson_get_str(value));
+				}
+			}
+			return std::nullopt;
+		};
+		if (auto table_type = sse_type(config)) {
+			result->sse_types.push_back(*table_type);
+		} else {
+			auto catalog_type = catalog_properties.find("s3.sse.type");
+			if (catalog_type != catalog_properties.end()) {
+				result->sse_types.push_back(catalog_type->second);
+			}
+		}
+		size_t index, max;
+		yyjson_val *credential;
+		yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "storage-credentials"), index, max, credential) {
+			if (auto credential_type = sse_type(yyjson_obj_get(credential, "config"))) {
+				result->sse_types.push_back(*credential_type);
+			}
+		}
 	}
 	return result;
 }
@@ -2870,10 +2929,12 @@ IcebergRestSchema &IcebergRestTable::GetRestSchema() {
 }
 
 void IcebergRestTable::BindScan(ScanBindInput &input) {
+	VerifyEncryption(*loaded, name, false);
 	iceberg_v2::BindScan(input, loaded->table, options);
 }
 
 void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
+	VerifyEncryption(*loaded, name, true);
 	auto &metadata = loaded->table.metadata;
 	CheckWritable(metadata, name);
 	auto write = TableWrite(metadata);
@@ -2884,6 +2945,8 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 }
 
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
+	// also a CREATE TABLE ... AS, whose table config the create response brought
+	VerifyEncryption(*loaded, name, true);
 	if (input.GetStatementType() == StatementType::MERGE_INTO) {
 		// a MERGE chose its actions against the snapshot it read, so even an insert-only one is not re-applied to a
 		// newer snapshot
@@ -6957,6 +7020,7 @@ void RewriteDataFilesBind(TableFunction::BindInput &input) {
 		}
 	}
 	auto object = RequireCatalogTable(context, rewrite.name, "iceberg_rewrite_data_files");
+	VerifyEncryption(*object.loaded, object.name, true);
 	// the rewrite runs later, when the search path may name another table
 	rewrite.name = CanonicalTableName(object);
 	input.RegisterDatabaseAccess(object.database->database_name, DatabaseAccess::ALTER_CATALOG);
@@ -7568,6 +7632,7 @@ std::optional<IcebergResolvedTable> ResolveCatalogTable(Context &context, const 
 	if (!object || !object->loaded) {
 		return std::nullopt;
 	}
+	VerifyEncryption(*object->loaded, object->name, false);
 	if (committed) {
 		std::lock_guard<std::mutex> guard(object->transaction->lock);
 		auto pending = object->transaction->pending.find(std::make_pair(object->schema->encoded, object->name));
