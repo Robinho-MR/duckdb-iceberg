@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -581,10 +582,17 @@ void CheckReservedManifestEntries(Context &context, const IcebergManifest &manif
 
 //! Fails when a manifest of a scan names a partition spec the table metadata lacks
 void CheckManifestSpec(const IcebergTableMetadata &metadata, const IcebergManifest &manifest) {
-	if (!metadata.partition_specs.count(manifest.partition_spec_id)) {
+	if (metadata.partition_specs.count(manifest.partition_spec_id)) {
+		return;
+	}
+	// Matches the original: summary pruning reports it first, otherwise the entry read does
+	if (!manifest.partitions.empty()) {
 		throw InvalidInputException("Manifest " + manifest.manifest_path + " references 'partition_spec_id' " +
 		                            std::to_string(manifest.partition_spec_id) + " which doesn't exist");
 	}
+	throw InvalidConfigurationException("Manifest refers to partition spec " +
+	                                    std::to_string(manifest.partition_spec_id) +
+	                                    ", which is not in the table's partition-specs");
 }
 
 IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
@@ -816,6 +824,8 @@ struct ScanData {
 	std::shared_ptr<DeferredDeletes> deferred;
 	//! The key of `deferred` in the object cache while a query runs the scan
 	std::string deferred_token;
+	//! The error of an invalid iceberg_scan_tasks task, thrown when the scan starts
+	std::exception_ptr task_error;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -2441,6 +2451,9 @@ constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGI
 
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &data = input.GetBindData<ScanData>();
+	if (data.task_error) {
+		std::rethrow_exception(data.task_error);
+	}
 	if (data.deferred) {
 		// the filter queries of the files find the deferred deletes until the query ends
 		auto &context = input.GetContext();
@@ -3336,8 +3349,7 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 	idx_t cardinality = 0;
 	ScanData data;
 	auto json_type = factory.ParseType("JSON");
-	for (idx_t t = 0; t < task_count; t++) {
-		auto task = tasks.GetChild(t);
+	auto add_task = [&](const Value &task) {
 		if (task.IsNull()) {
 			throw InvalidInputException("iceberg_scan_tasks requires non-NULL task structs");
 		}
@@ -3437,13 +3449,30 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		}
 		FoldDeletes(factory, options, metadata.location, metadata, schema, data_file, positional, equality, row_filter,
 		            constants, file, exact_count);
-		// the counts of a task are its caller's: summed up to the largest BIGINT, and never an upper bound
-		auto max_count = static_cast<idx_t>(std::numeric_limits<int64_t>::max());
-		auto file_count = static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
-		cardinality = file_count > max_count - cardinality ? max_count : cardinality + file_count;
 		data.files.push_back(std::move(file));
+	};
+	for (idx_t t = 0; t < task_count; t++) {
+		auto task = tasks.GetChild(t);
+		// the estimate sums the usable counts of the tasks, up to the largest BIGINT, and is never an upper bound
+		auto count = task.IsNull() || layout.fields[TASK_RECORD_COUNT] == NO_TASK_FIELD
+		                 ? Value::CreateNull(factory, factory.ParseType("BIGINT"))
+		                 : task.GetChild(layout.fields[TASK_RECORD_COUNT]);
+		if (!count.IsNull() && count.Get<int64_t>() > 0) {
+			auto max_count = static_cast<idx_t>(std::numeric_limits<int64_t>::max());
+			auto file_count = static_cast<idx_t>(count.Get<int64_t>());
+			cardinality = file_count > max_count - cardinality ? max_count : cardinality + file_count;
+		}
+		// an invalid task fails the scan when it starts, so that planning still sees the others
+		if (data.task_error) {
+			continue;
+		}
+		try {
+			add_task(task);
+		} catch (...) {
+			data.task_error = std::current_exception();
+		}
 	}
-	if (shared) {
+	if (shared && shared->schema) {
 		data.schema = *shared->schema;
 		data.specs = shared->metadata.partition_specs;
 		if (!data.files.empty()) {

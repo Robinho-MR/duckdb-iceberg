@@ -281,6 +281,26 @@ bool GetBool(yyjson_val *obj, const char *key, bool default_value) {
 	return val && yyjson_is_bool(val) ? yyjson_get_bool(val) : default_value;
 }
 
+//! Whether the text is an ISO-8601 date: [-]Y+-MM-DD
+bool IsIsoDate(const std::string &text) {
+	size_t pos = !text.empty() && text[0] == '-' ? 1 : 0;
+	size_t year_start = pos;
+	while (pos < text.size() && isdigit(static_cast<unsigned char>(text[pos]))) {
+		pos++;
+	}
+	if (pos - year_start < 4 || text.size() != pos + 6 || text[pos] != '-' || text[pos + 3] != '-') {
+		return false;
+	}
+	for (auto i : {pos + 1, pos + 2, pos + 4, pos + 5}) {
+		if (!isdigit(static_cast<unsigned char>(text[i]))) {
+			return false;
+		}
+	}
+	auto month = std::stoi(text.substr(pos + 1, 2));
+	auto day = std::stoi(text.substr(pos + 4, 2));
+	return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
+
 //! The initial default of a field, from its JSON single-value serialization
 std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
 	// a boolean or number default has to be that JSON kind, as the original checks
@@ -340,6 +360,9 @@ std::string DefaultLiteral(yyjson_val *value, const std::string &iceberg_type) {
 				escaped += "\\x" + text.substr(i, 2);
 			}
 			return escaped;
+		}
+		if (iceberg_type == "date" && !IsIsoDate(text)) {
+			throw InvalidConfigurationException("Invalid default value for DATE: '" + text + "'");
 		}
 		return text;
 	}
