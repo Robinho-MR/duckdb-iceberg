@@ -4090,7 +4090,8 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 }
 
 std::vector<std::string> IcebergRestDatabase::SchemaLevels(const std::string &name) const {
-	return options.support_nested_namespaces ? Split(name, '.') : std::vector<std::string> {name};
+	// as the original, a dot always separates levels: SUPPORT_NESTED_NAMESPACES only changes listings
+	return Split(name, '.');
 }
 
 std::string IcebergRestDatabase::QualifiedName(const std::vector<std::string> &levels, const std::string &name) const {
@@ -4539,9 +4540,32 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 			ForgetLoad(entry.first);
 		}
 	}
-	for (auto &schema : transaction.created_schemas) {
+	// a parent namespace is created before its children, and dropped after them
+	auto by_depth = [](const std::map<std::string, std::vector<std::string>> &schemas) {
+		std::vector<std::pair<std::string, std::vector<std::string>>> result(schemas.begin(), schemas.end());
+		std::stable_sort(result.begin(), result.end(),
+		                 [](const std::pair<std::string, std::vector<std::string>> &lhs,
+		                    const std::pair<std::string, std::vector<std::string>> &rhs) {
+			                 return lhs.second.size() < rhs.second.size();
+		                 });
+		return result;
+	};
+	for (auto &schema : by_depth(transaction.created_schemas)) {
 		auto body = "{\"namespace\": " + NamespaceJSON(schema.second) + ", \"properties\": {}}";
-		Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body);
+		try {
+			Request(context, options, Url("namespaces"), false, false, HttpMethod::HTTP_POST, body);
+		} catch (HTTPException &error) {
+			// some catalogs only create a nested namespace inside an existing parent
+			if (error.GetStatusCode() == 404 && schema.second.size() > 1) {
+				std::vector<std::string> parent(schema.second.begin(), schema.second.end() - 1);
+				auto parent_name = JoinLevels(parent);
+				if (!VerifySchema(context, parent_name, parent)) {
+					throw CatalogError("Cannot create schema \"" + schema.first + "\": parent schema \"" + parent_name +
+					                   "\" does not exist");
+				}
+			}
+			throw;
+		}
 		SetSchemaState(schema.first, SchemaState::EXISTS);
 	}
 	for (auto &schema : transaction.schema_properties) {
@@ -4683,10 +4707,11 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 	case IcebergRestTransaction::Change::NONE:
 		break;
 	}
-	for (auto &schema : transaction.dropped_schemas) {
-		Request(context, options, Url("namespaces/" + EncodeNamespace(options, schema.second)), false, false,
+	auto dropped = by_depth(transaction.dropped_schemas);
+	for (auto schema = dropped.rbegin(); schema != dropped.rend(); ++schema) {
+		Request(context, options, Url("namespaces/" + EncodeNamespace(options, schema->second)), false, false,
 		        HttpMethod::HTTP_DELETE);
-		SetSchemaState(schema.first, SchemaState::ASSUMED);
+		SetSchemaState(schema->first, SchemaState::ASSUMED);
 	}
 }
 
