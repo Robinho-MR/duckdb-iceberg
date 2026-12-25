@@ -399,11 +399,21 @@ void PartitionSpecsBindReplace(TableFunction::BindReplaceInput &input) {
 	std::vector<std::vector<std::string>> rows;
 	for (auto &entry : metadata.partition_specs) {
 		auto &spec = entry.second;
+		auto is_default = spec.spec_id == metadata.default_spec_id ? "true" : "false";
+		if (spec.fields.empty()) {
+			// one row, so that the spec id and whether it is the default are visible
+			rows.push_back({Literal(spec.spec_id), is_default, "NULL", "NULL", "NULL", "NULL", "NULL"});
+			continue;
+		}
 		for (auto &field : spec.fields) {
+			// the name in the current schema, or in the latest schema that has a dropped column
 			auto source = schema.FindColumn(field.source_id);
-			rows.push_back({Literal(spec.spec_id), spec.spec_id == metadata.default_spec_id ? "true" : "false",
-			                Literal(field.field_id), SQLString(field.name), SQLString(field.transform),
-			                Literal(field.source_id), source ? SQLString(source->name) : "NULL"});
+			for (auto it = metadata.schemas.rbegin(); !source && it != metadata.schemas.rend(); ++it) {
+				source = it->second.FindColumn(field.source_id);
+			}
+			rows.push_back({Literal(spec.spec_id), is_default, Literal(field.field_id), SQLString(field.name),
+			                SQLString(field.transform), Literal(field.source_id),
+			                source ? SQLString(source->name) : "NULL"});
 		}
 	}
 	input.ReplaceWithQuery(ValuesQuery({{"spec_id", "INTEGER"},
