@@ -108,11 +108,33 @@ bool SamePartition(const IcebergDataFile &a, const IcebergDataFile &b) {
 	return a.partition == b.partition;
 }
 
+//! The field id of the file_path column of a position delete file
+constexpr int32_t DELETE_FILE_PATH_FIELD_ID = 2147483546;
+
+//! The only data file a delete file holds deletes for: its referenced_data_file, or for a position delete file the
+//! path both of its file_path bounds agree on, as Iceberg Java reads them. Null when it may cover several files.
+const std::string *SingleReferencedDataFile(const IcebergDataFile &delete_file) {
+	if (delete_file.referenced_data_file) {
+		return &*delete_file.referenced_data_file;
+	}
+	if (delete_file.content != FileContent::POSITION_DELETES) {
+		return nullptr;
+	}
+	auto lower = delete_file.lower_bounds.find(DELETE_FILE_PATH_FIELD_ID);
+	auto upper = delete_file.upper_bounds.find(DELETE_FILE_PATH_FIELD_ID);
+	if (lower == delete_file.lower_bounds.end() || upper == delete_file.upper_bounds.end() ||
+	    lower->second != upper->second) {
+		return nullptr;
+	}
+	return &lower->second;
+}
+
 //! Whether a delete file applies to a data file of a spec and data sequence number
 bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const IcebergDataFile &data_file,
                      int32_t data_spec_id, int64_t data_sequence_number) {
 	auto &delete_file = deletes.entry->data_file;
-	if (delete_file.referenced_data_file && *delete_file.referenced_data_file != data_file.file_path) {
+	auto referenced = SingleReferencedDataFile(delete_file);
+	if (referenced && *referenced != data_file.file_path) {
 		return false;
 	}
 	auto delete_sequence_number = deletes.entry->sequence_number;
@@ -123,8 +145,9 @@ bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &del
 	} else if (delete_sequence_number < data_sequence_number) {
 		return false;
 	}
+	// equality deletes of an unpartitioned spec apply to every partition, position deletes to their own spec
 	auto &spec = metadata.GetPartitionSpec(deletes.manifest->partition_spec_id);
-	if (!spec.IsUnpartitioned()) {
+	if (!spec.IsUnpartitioned() || delete_file.content != FileContent::EQUALITY_DELETES) {
 		if (deletes.manifest->partition_spec_id != data_spec_id) {
 			return false;
 		}
