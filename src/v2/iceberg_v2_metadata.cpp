@@ -944,15 +944,50 @@ bool VersionGuessingEnabled(Context &context) {
 	return option && !option->value.IsNull() && option->value.Get<bool>();
 }
 
+//! The number the glob's wildcard matches in a path, before any '-'; nullopt when it is not a number
+std::optional<int64_t> ParseMetadataVersion(const std::string &path, const std::string &glob) {
+	auto wildcard = glob.find('*');
+	if (wildcard == std::string::npos) {
+		return std::nullopt;
+	}
+	auto prefix = glob.substr(0, wildcard);
+	auto suffix = glob.substr(wildcard + 1);
+	auto slash = path.find_last_of("/\\");
+	auto file_name = slash == std::string::npos ? path : path.substr(slash + 1);
+	if (file_name.size() < prefix.size() + suffix.size() || !StartsWith(file_name, prefix) ||
+	    !EndsWith(file_name, suffix)) {
+		return std::nullopt;
+	}
+	auto version = file_name.substr(prefix.size(), file_name.size() - prefix.size() - suffix.size());
+	version = version.substr(0, version.find('-'));
+	if (version.empty() || version.find_first_not_of("0123456789") != std::string::npos) {
+		return std::nullopt;
+	}
+	try {
+		return std::stoll(version);
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+}
+
 std::string GuessTableVersion(Context &context, const std::string &meta_path, const IcebergOptions &options) {
 	std::string compression_suffix = options.metadata_compression_codec == "gzip" ? ".gz" : "";
 	auto fs = context.GetFileSystem();
 	for (auto &format : Split(options.version_name_format, ',')) {
 		auto pattern = FormatPattern(format, {"*", compression_suffix});
 		auto found = fs.Glob(JoinPath(meta_path, pattern));
-		if (!found.empty()) {
-			std::sort(found.begin(), found.end());
-			return found.back();
+		// the newest file: the highest version, files without one oldest, then the last path
+		const std::string *newest = nullptr;
+		std::optional<int64_t> newest_version;
+		for (auto &file : found) {
+			auto version = ParseMetadataVersion(file, pattern);
+			if (!newest || version > newest_version || (version == newest_version && file > *newest)) {
+				newest = &file;
+				newest_version = version;
+			}
+		}
+		if (newest) {
+			return *newest;
 		}
 	}
 	throw InvalidConfigurationException("Could not guess Iceberg table version using '" +
