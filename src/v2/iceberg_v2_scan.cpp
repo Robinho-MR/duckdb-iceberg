@@ -2083,6 +2083,11 @@ struct DataFilePruner {
 					double low, high;
 					std::memcpy(&low, lower->second.data() + axis * sizeof(double), sizeof(double));
 					std::memcpy(&high, upper->second.data() + axis * sizeof(double), sizeof(double));
+					// the NaN z of an XYM box is no bound
+					if (std::isnan(low) || std::isnan(high)) {
+						low = -std::numeric_limits<double>::infinity();
+						high = std::numeric_limits<double>::infinity();
+					}
 					extent.emplace_back(std::string(AXES[axis]) + "_min", Value::Create(factory, low));
 					extent.emplace_back(std::string(AXES[axis]) + "_max", Value::Create(factory, high));
 				}

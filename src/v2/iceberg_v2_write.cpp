@@ -694,8 +694,7 @@ std::optional<std::string> EncodeBound(const MetricsField &field, const std::str
 }
 
 //! The bound of a geometry field as Iceberg's Appendix D encodes it, from the bounding box the parquet writer reports:
-//! x and y, then z and m when present, as little-endian doubles. As the original, an XYM box pads z with infinities, as
-//! readers take three doubles for XYZ.
+//! x and y, then z and m when present, as little-endian doubles. As the original, an XYM box pads z with NaN.
 std::optional<std::string> GeometryBound(const MetricsField &field, const std::map<std::string, std::string> &stats,
                                          bool upper) {
 	if (field.mode != "full" && !StartsWith(field.mode, "truncate(")) {
@@ -725,8 +724,7 @@ std::optional<std::string> GeometryBound(const MetricsField &field, const std::m
 	if (z) {
 		result += LittleEndian<double>(*z);
 	} else if (m) {
-		result += LittleEndian<double>(upper ? std::numeric_limits<double>::infinity()
-		                                     : -std::numeric_limits<double>::infinity());
+		result += LittleEndian<double>(std::numeric_limits<double>::quiet_NaN());
 	}
 	if (m) {
 		result += LittleEndian<double>(*m);
