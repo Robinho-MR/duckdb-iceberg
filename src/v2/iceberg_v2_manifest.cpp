@@ -307,7 +307,14 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 			}
 		}
 		IcebergManifestEntry entry;
-		auto status = RowInt(rows, r, "status").value_or(1);
+		auto status_value = RowInt(rows, r, "status");
+		if (!status_value && rows.Find("status")) {
+			throw InvalidConfigurationException("required field 'status' is NULL!");
+		}
+		auto status = status_value.value_or(1);
+		if (status < 0 || status > 2) {
+			throw InvalidConfigurationException("Invalid manifest entry status: " + std::to_string(status));
+		}
 		entry.status = status == 0 ? EntryStatus::EXISTING : status == 2 ? EntryStatus::DELETED : EntryStatus::ADDED;
 		entry.snapshot_id = RowInt(rows, r, "snapshot_id").value_or(manifest.added_snapshot_id);
 		if (format_version >= 2) {
