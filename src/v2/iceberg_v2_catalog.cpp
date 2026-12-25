@@ -742,6 +742,8 @@ public:
 	//! What the transaction changes: updates of tables, or the drop or rename of one table
 	Change change = Change::NONE;
 	std::map<TableKey, PendingTable> pending;
+	//! The tables a MERGE INTO of the transaction changed: their commit is not retried as an append
+	std::set<TableKey> merged_tables;
 	std::mutex written_lock;
 	//! The files the statements of the transaction wrote, by table
 	std::map<TableKey, std::vector<std::string>> written_files;
@@ -2799,6 +2801,13 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 }
 
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
+	if (input.GetStatementType() == StatementType::MERGE_INTO) {
+		// a MERGE chose its actions against the snapshot it read, so even an insert-only one is not re-applied to a
+		// newer snapshot
+		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.merged_tables.insert(TableKey(GetRestSchema().encoded, name));
+	}
 	if (input.GetKind() != Modification::INSERT_ROWS) {
 		auto &metadata = loaded->table.metadata;
 		CheckWritable(metadata, name);
@@ -3663,7 +3672,15 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			changes.delete_files[spec.spec_id].push_back(std::move(file));
 		}
 	} else {
-		// a positional delete file for each data file rows are deleted from, in its partition
+		// a positional delete file for each data file rows are deleted from, in its partition; its codec defaults
+		// to the one of the data files
+		std::string codec;
+		for (auto property : {"write.delete.parquet.compression-codec", "write.parquet.compression-codec"}) {
+			auto entry = metadata.properties.find(property);
+			if (codec.empty() && entry != metadata.properties.end() && !entry->second.empty()) {
+				codec = ", COMPRESSION " + SQLString(entry->second);
+			}
+		}
 		auto deletes_sql = "COPY (SELECT m.file_path AS file_path, r." + std::string(POSITION_COLUMN) +
 		                   " AS pos, m.file_index AS __iceberg_file FROM __iceberg_rows r JOIN "
 		                   "(VALUES " +
@@ -3672,7 +3689,8 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		                   " (FORMAT parquet, FIELD_IDS {file_path: 2147483546, pos: 2147483545}, "
 		                   "PARTITION_BY (__iceberg_file), WRITE_PARTITION_COLUMNS false, "
 		                   "FILENAME_PATTERN '{uuidv7}-deletes', OVERWRITE_OR_IGNORE true, "
-		                   "RETURN_STATS)";
+		                   "RETURN_STATS" +
+		                   codec + ")";
 		// a row changed twice would get two delete entries: refuse it, as the original's delete operator does
 		if (!parts.empty()) {
 			std::string positions_sql;
@@ -4244,7 +4262,8 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 				creates = creates || table.assert_create;
 				if (attempt == 0) {
 					AddUpdateRequirements(entry.second);
-					retryable = retryable && !table.assert_create && table.append_only && !table.appends.empty();
+					retryable = retryable && !table.assert_create && table.append_only && !table.appends.empty() &&
+					            !transaction.merged_tables.count(entry.first);
 					auto config = TableRetryConfig(transaction.GetState(entry.first, table.base)->table.metadata);
 					retry = changes.empty() ? config : retry.MostLenient(config);
 				}
