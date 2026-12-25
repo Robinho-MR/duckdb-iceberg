@@ -2985,6 +2985,11 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 		if (staged.replaced_manifests.count(manifest.manifest_path)) {
 			continue;
 		}
+		// a manifest of tombstones alone is dropped from the list rather than merged
+		if (manifest.added_files_count && manifest.existing_files_count && *manifest.added_files_count == 0 &&
+		    *manifest.existing_files_count == 0) {
+			continue;
+		}
 		// a data manifest carried over by an upgrade to v3 is merged with the row ids this commit gives it
 		if (write.format_version >= 3 && !CommitRowId(manifest, upgrade_row_ids) &&
 		    manifest.content == ManifestContent::DATA) {

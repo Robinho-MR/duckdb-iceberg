@@ -1588,6 +1588,10 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 			}
 			rows += " WHERE manifest_path NOT IN (" + paths + ")";
 		}
+		// as Iceberg Java, a manifest whose files earlier snapshots all deleted is not carried forward: the snapshot
+		// that deleted them still lists it. Manifests with unknown counts stay.
+		rows += std::string(replaced.empty() ? " WHERE " : " AND ") +
+		        "coalesce(added_files_count <> 0 OR existing_files_count <> 0, true)";
 	}
 	int64_t position = 0;
 	for (auto &manifest : manifests) {
@@ -1874,8 +1878,8 @@ std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection 
 }
 
 //! The entries of `manifest` as a query of manifest entries, as the original rewrites them: the live entries of the
-//! `removed` paths DELETED by `snapshot_id`, the other live ones EXISTING with their sequence numbers and row ids, and
-//! the earlier DELETED ones as they were. A data file without a row id inherits it from `first_row_id`, the row id of
+//! `removed` paths DELETED by `snapshot_id` and the other live ones EXISTING with their sequence numbers and row ids.
+//! Earlier DELETED entries are dropped: a tombstone belongs to the snapshot that deleted the file alone. A data file without a row id inherits it from `first_row_id`, the row id of
 //! the manifest, if given. Adds them to the counts of `result`.
 static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const IcebergManifestWithEntries &manifest,
                                          const std::string &path, const std::set<std::string> &removed,
@@ -1888,9 +1892,12 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 	for (auto &entry : manifest.entries) {
 		auto &file = entry.data_file;
 		auto was_deleted = entry.status == EntryStatus::DELETED;
+		if (was_deleted) {
+			// tombstones never take inherited row ids, so the live files keep their ranges
+			continue;
+		}
 		auto row_id = file.first_row_id;
-		// old v2 tombstones never received row ids; only live files inherit a range
-		if (!was_deleted && !row_id && next_row_id) {
+		if (!row_id && next_row_id) {
 			row_id = next_row_id;
 			*next_row_id += file.record_count;
 		}
