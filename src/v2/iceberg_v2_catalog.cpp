@@ -3612,7 +3612,8 @@ void IcebergRestDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput
 	auto name = std::string(rest_schema.GetName());
 	// Glue deletes the tables of a namespace with it, so it takes CASCADE, and only Glue does
 	if (input.IsCascade() && !glue) {
-		throw NotImplementedException("DROP SCHEMA <schema_name> CASCADE is not supported for Iceberg schemas currently");
+		throw NotImplementedException(
+		    "DROP SCHEMA <schema_name> CASCADE is not supported for Iceberg schemas currently");
 	}
 	if (!input.IsCascade() && glue) {
 		throw NotImplementedException("DROP SCHEMA without CASCADE is not supported for AWS Glue: deleting a namespace "
@@ -3806,7 +3807,8 @@ void IcebergRestTransaction::DropCreatedTables(Context &context) {
 			auto response = Request(context, options, url, true, true);
 			if (response.missing) {
 				context.Log(LogLevel::LOG_INFO,
-				            "Iceberg Transaction Cleanup, did not drop table '" + table_name + "': loading it returned NotFound_404",
+				            "Iceberg Transaction Cleanup, did not drop table '" + table_name +
+				                "': loading it returned NotFound_404",
 				            "Iceberg");
 				continue;
 			}
@@ -3819,8 +3821,9 @@ void IcebergRestTransaction::DropCreatedTables(Context &context) {
 				            "Iceberg");
 				continue;
 			}
-			Request(context, options, url + (options.purge_requested ? "?purgeRequested=true" : "?purgeRequested=false"),
-			        false, false, HttpMethod::HTTP_DELETE);
+			Request(context, options,
+			        url + (options.purge_requested ? "?purgeRequested=true" : "?purgeRequested=false"), false, false,
+			        HttpMethod::HTTP_DELETE);
 			context.Log(LogLevel::LOG_INFO, "Iceberg Transaction Cleanup, dropped table '" + table_name + "'",
 			            "Iceberg");
 		} catch (std::exception &ex) {
@@ -4931,8 +4934,8 @@ yyjson_mut_val *UpdateNameMappingEntries(yyjson_mut_doc *doc, yyjson_val *entrie
 std::optional<std::string> UpdateNameMapping(const std::string &mapping, const std::map<int32_t, std::string> &renamed,
                                              const AddedFields &added) {
 	yyjson_read_err error;
-	auto source = yyjson_read_opts(const_cast<char *>(mapping.data()), mapping.size(), YYJSON_READ_NOFLAG, nullptr,
-	                               &error);
+	auto source =
+	    yyjson_read_opts(const_cast<char *>(mapping.data()), mapping.size(), YYJSON_READ_NOFLAG, nullptr, &error);
 	if (!source) {
 		return std::nullopt;
 	}
@@ -4990,11 +4993,11 @@ std::vector<std::string> SchemaPropertyUpdates(Context &context, const IcebergTa
 			auto updated = UpdateNameMapping(mapping->second, renamed, added);
 			if (!updated) {
 				// as Iceberg Java, the schema change goes through and the mapping is left as it is
-				context.Log(LogLevel::LOG_WARNING,
-				            std::string("Table property '") + NAME_MAPPING_PROPERTY + "' of '" + table_name +
-				                "' is not a valid name mapping, it is not updated for the schema change: " +
-				                mapping->second,
-				            "Iceberg");
+				context.Log(
+				    LogLevel::LOG_WARNING,
+				    std::string("Table property '") + NAME_MAPPING_PROPERTY + "' of '" + table_name +
+				        "' is not a valid name mapping, it is not updated for the schema change: " + mapping->second,
+				    "Iceberg");
 			} else if (*updated != mapping->second) {
 				updates[NAME_MAPPING_PROPERTY] = *updated;
 			}
@@ -6398,7 +6401,8 @@ void MoveColumnInit(TableFunction::InitGlobalInput &input) {
 	// the siblings of the column: the fields of the struct it is in, or the columns of the table
 	auto *siblings = &schema.columns;
 	if (bind.column_path.size() > 1) {
-		auto parent = TryFindField(schema, std::vector<std::string>(bind.column_path.begin(), bind.column_path.end() - 1));
+		auto parent =
+		    TryFindField(schema, std::vector<std::string>(bind.column_path.begin(), bind.column_path.end() - 1));
 		if (parent->type != "struct") {
 			throw InvalidInputException("Cannot move " + path_name + ": its parent is not a struct (type: " +
 			                            DuckDBType(context.GetFactory(), *parent).ToText() + ")");
