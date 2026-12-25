@@ -1922,7 +1922,7 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 			row_id = next_row_id;
 			*next_row_id += file.record_count;
 		}
-		auto is_removed = !was_deleted && removed.count(file.file_path) > 0;
+		auto is_removed = !was_deleted && removed.count(RemovedFileKey(file)) > 0;
 		if (was_deleted || is_removed) {
 			result.deleted_files++;
 			result.deleted_rows += file.record_count;

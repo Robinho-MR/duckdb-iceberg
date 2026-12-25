@@ -3183,6 +3183,20 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
 	// also a CREATE TABLE ... AS, whose table config the create response brought
 	VerifyEncryption(*loaded, name, true);
+	if (input.IsReturning() && loaded->table.metadata.format_version < 4) {
+		// as the original, whose operators return no rows
+		if (input.GetStatementType() == StatementType::MERGE_INTO) {
+			throw BinderException("RETURNING clause not yet supported for MERGE INTO an Iceberg table");
+		}
+		switch (input.GetKind()) {
+		case Modification::DELETE_ROWS:
+			throw BinderException("RETURNING clause not yet supported for deletion from Iceberg table");
+		case Modification::UPDATE_ROWS:
+			throw BinderException("RETURNING clause not yet supported for updates of a Iceberg table");
+		default:
+			throw BinderException("RETURNING clause not yet supported for insertion into Iceberg table");
+		}
+	}
 	if (input.GetStatementType() == StatementType::MERGE_INTO) {
 		// a MERGE chose its actions against the snapshot it read, so even an insert-only one is not re-applied to a
 		// newer snapshot
@@ -3683,7 +3697,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		rewrite.spec = metadata.GetPartitionSpec(source->manifest.partition_spec_id);
 		for (auto &entry : source->entries) {
 			auto &file = entry.data_file;
-			if (entry.status == EntryStatus::DELETED || !removed.second.count(file.file_path)) {
+			if (entry.status == EntryStatus::DELETED || !removed.second.count(RemovedFileKey(file))) {
 				continue;
 			}
 			std::vector<std::optional<std::string>> partition;
@@ -3909,14 +3923,14 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			matched += static_cast<idx_t>(GetInt(row[1]));
 			touched_paths += (touched_paths.empty() ? "" : ", ") +
 			                 SQLString(options.ResolvePath(loaded->table.table_location, data.file->file_path));
-			changes.removed_files[data.manifest->manifest_path].insert(data.file->file_path);
+			changes.removed_files[data.manifest->manifest_path].insert(RemovedFileKey(*data.file));
 			// SPEC: a removed data file takes its deletion vector along, and its file-scoped position delete files;
 			// partition-scoped ones may hold deletes of other files and stay
 			for (auto &applied : PositionalDeletesOf(metadata, manifests, *data.manifest, *data.entry)) {
 				auto &delete_file = applied.entry->data_file;
 				auto referenced = SingleReferencedDataFile(delete_file);
 				if (Lower(delete_file.file_format) == "puffin" || (referenced && *referenced == data.file->file_path)) {
-					changes.removed_files[applied.manifest->manifest_path].insert(delete_file.file_path);
+					changes.removed_files[applied.manifest->manifest_path].insert(RemovedFileKey(delete_file));
 				}
 			}
 		}
@@ -4012,6 +4026,8 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			                        "' had rows changed in files its snapshot does not list");
 		}
 		changes.manifests = manifests_ptr;
+		std::vector<PuffinDeletionVector> vectors;
+		std::vector<DataFileEntry *> vector_files;
 		for (auto &entry : new_positions) {
 			auto &data = data_files.at(entry.first);
 			auto &positions = entry.second;
@@ -4028,7 +4044,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 				// a partition-scoped one may hold deletes of other files and stays live
 				auto referenced = SingleReferencedDataFile(delete_file);
 				if (Lower(delete_file.file_format) == "puffin" || (referenced && *referenced == data.file->file_path)) {
-					changes.removed_files[applied.manifest->manifest_path].insert(delete_file.file_path);
+					changes.removed_files[applied.manifest->manifest_path].insert(RemovedFileKey(delete_file));
 				}
 			}
 			if (!previous.empty()) {
@@ -4039,42 +4055,53 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 				std::sort(positions.begin(), positions.end());
 				positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
 			}
-			// next to the data file, as the original places them
-			auto scan_path = options.ResolvePath(loaded->table.table_location, data.file->file_path);
+			PuffinDeletionVector vector;
+			vector.positions = std::move(positions);
+			vector.referenced_data_file = data.file->file_path;
+			vectors.push_back(std::move(vector));
+			vector_files.push_back(&data);
+		}
+		if (!vectors.empty()) {
+			// one Puffin file holds the vectors of the statement, next to the first data file, as the original
+			// places it; each vector keeps the partition of its data file
+			auto &first = *vector_files.front()->file;
+			auto scan_path = options.ResolvePath(loaded->table.table_location, first.file_path);
 			auto file_name = GenerateUUID() + "-deletes.puffin";
 			auto scan_slash = scan_path.rfind('/');
-			auto stored_slash = data.file->file_path.rfind('/');
+			auto stored_slash = first.file_path.rfind('/');
 			if (scan_slash == std::string::npos || stored_slash == std::string::npos) {
 				throw InvalidConfigurationException("Cannot create valid file path for delete file");
 			}
-			int64_t blob_size = 0;
-			auto puffin = EncodeDeletionVectorPuffin(positions, data.file->file_path, blob_size);
+			auto puffin = EncodeDeletionVectorsPuffin(vectors);
 			{
 				auto handle = fs.OpenFile(scan_path.substr(0, scan_slash + 1) + file_name,
 				                          {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
 				handle.Write(puffin.data(), puffin.size());
 				handle.Close();
 			}
-			IcebergDataFileWritten file;
-			file.path = data.file->file_path.substr(0, stored_slash + 1) + file_name;
-			file.record_count = static_cast<int64_t>(positions.size());
-			file.file_size = static_cast<int64_t>(puffin.size());
-			file.column_statistics = "NULL::MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
-			file.referenced_data_file = data.file->file_path;
-			file.file_format = "puffin";
-			file.content_offset = 4;
-			file.content_size_in_bytes = blob_size;
-			auto &spec = metadata.GetPartitionSpec(data.spec_id);
-			for (auto &field : spec.fields) {
-				std::optional<std::string> value;
-				for (auto &partition : data.file->partition) {
-					if (partition.first == field.name) {
-						value = partition.second;
+			for (idx_t i = 0; i < vectors.size(); i++) {
+				auto &data = *vector_files[i];
+				IcebergDataFileWritten file;
+				file.path = first.file_path.substr(0, stored_slash + 1) + file_name;
+				file.record_count = static_cast<int64_t>(vectors[i].positions.size());
+				file.file_size = static_cast<int64_t>(puffin.size());
+				file.column_statistics = "NULL::MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
+				file.referenced_data_file = data.file->file_path;
+				file.file_format = "puffin";
+				file.content_offset = vectors[i].offset;
+				file.content_size_in_bytes = vectors[i].length;
+				auto &spec = metadata.GetPartitionSpec(data.spec_id);
+				for (auto &field : spec.fields) {
+					std::optional<std::string> value;
+					for (auto &partition : data.file->partition) {
+						if (partition.first == field.name) {
+							value = partition.second;
+						}
 					}
+					file.partition.push_back(value);
 				}
-				file.partition.push_back(value);
+				changes.delete_files[spec.spec_id].push_back(std::move(file));
 			}
-			changes.delete_files[spec.spec_id].push_back(std::move(file));
 		}
 	} else {
 		// a positional delete file for each data file rows are deleted from, in its partition; its codec defaults
@@ -7653,7 +7680,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		auto &file = candidate.second->data_file;
 		paths +=
 		    (paths.empty() ? "" : ", ") + SQLString(options.ResolvePath(state->table.table_location, file.file_path));
-		changes.removed_files[candidate.first->manifest.manifest_path].insert(file.file_path);
+		changes.removed_files[candidate.first->manifest.manifest_path].insert(RemovedFileKey(file));
 		rewritten_paths.insert(file.file_path);
 		result.rewritten_bytes += file.file_size_in_bytes;
 		selected_rows += file.record_count;
@@ -7728,7 +7755,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		if (blocked.count(identity(file))) {
 			continue;
 		}
-		changes.removed_files[candidate.first->manifest.manifest_path].insert(file.file_path);
+		changes.removed_files[candidate.first->manifest.manifest_path].insert(RemovedFileKey(file));
 		if (removed_identities.insert(identity(file)).second) {
 			result.removed_delete_files++;
 		}

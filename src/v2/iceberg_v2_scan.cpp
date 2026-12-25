@@ -3680,8 +3680,9 @@ std::string DeletedPositionsSQL(const IcebergOptions &options, const std::string
 	return DeletedPositionsQuery(options, table_location, data_file, deletes);
 }
 
-std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, const std::string &referenced_data_file,
-                                       int64_t &blob_size) {
+namespace {
+//! The deletion-vector-v1 blob of sorted positions: its length, magic, bitmaps and checksum
+std::string DeletionVectorBlob(const std::vector<int64_t> &positions) {
 	// https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
 	std::map<uint32_t, roaring::Roaring> bitmaps;
 	for (auto position : positions) {
@@ -3691,7 +3692,7 @@ std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, co
 	auto append = [&](const void *data, size_t size) {
 		body.append(reinterpret_cast<const char *>(data), size);
 	};
-	static const uint8_t DV_MAGIC[] = {0xD1, 0xD3, 0x39, 0x64};
+	static constexpr uint8_t DV_MAGIC[] = {0xD1, 0xD3, 0x39, 0x64};
 	append(DV_MAGIC, 4);
 	uint64_t count = bitmaps.size();
 	append(&count, sizeof(count));
@@ -3711,21 +3712,51 @@ std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, co
 		return result;
 	};
 	auto checksum = Crc32(reinterpret_cast<const uint8_t *>(body.data()), body.size());
-	auto blob = big_endian(static_cast<uint32_t>(body.size())) + body + big_endian(checksum);
-	blob_size = static_cast<int64_t>(blob.size());
-	// https://iceberg.apache.org/puffin-spec/: Magic | Blob | Magic | FooterPayload | PayloadSize | Flags | Magic
-	static const std::string PUFFIN_MAGIC = "PFA1";
-	auto footer = "{\"blobs\":[{\"type\":\"deletion-vector-v1\",\"fields\":[],\"snapshot-id\":-1,"
-	              "\"sequence-number\":-1,\"offset\":4,\"length\":" +
-	              std::to_string(blob.size()) +
-	              ",\"properties\":{\"referenced-data-file\":" + JsonQuote(referenced_data_file) +
-	              ",\"cardinality\":\"" + std::to_string(positions.size()) + "\"}}]}";
+	return big_endian(static_cast<uint32_t>(body.size())) + body + big_endian(checksum);
+}
+} // namespace
+
+std::string EncodeDeletionVectorsPuffin(std::vector<PuffinDeletionVector> &vectors) {
+	// https://iceberg.apache.org/puffin-spec/: Magic | Blob... | Magic | FooterPayload | PayloadSize | Flags | Magic
+	static constexpr const char *PUFFIN_MAGIC = "PFA1";
+	std::string result = PUFFIN_MAGIC;
+	std::string blobs;
+	for (auto &vector : vectors) {
+		auto blob = DeletionVectorBlob(vector.positions);
+		vector.offset = static_cast<int64_t>(result.size());
+		vector.length = static_cast<int64_t>(blob.size());
+		result += blob;
+		blobs +=
+		    std::string(blobs.empty() ? "" : ",") +
+		    "{\"type\":\"deletion-vector-v1\",\"fields\":[],\"snapshot-id\":-1,\"sequence-number\":-1,\"offset\":" +
+		    std::to_string(vector.offset) + ",\"length\":" + std::to_string(vector.length) +
+		    ",\"properties\":{\"referenced-data-file\":" + JsonQuote(vector.referenced_data_file) +
+		    ",\"cardinality\":\"" + std::to_string(vector.positions.size()) + "\"}}";
+	}
+	auto footer = "{\"blobs\":[" + blobs + "]}";
 	std::string little_endian(8, '\0');
 	auto footer_size = static_cast<uint32_t>(footer.size());
 	for (int i = 0; i < 4; i++) {
 		little_endian[i] = static_cast<char>((footer_size >> (8 * i)) & 0xFF);
 	}
-	return PUFFIN_MAGIC + blob + PUFFIN_MAGIC + footer + little_endian + PUFFIN_MAGIC;
+	return result + PUFFIN_MAGIC + footer + little_endian + PUFFIN_MAGIC;
+}
+
+std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, const std::string &referenced_data_file,
+                                       int64_t &blob_size) {
+	std::vector<PuffinDeletionVector> vectors(1);
+	vectors[0].positions = positions;
+	vectors[0].referenced_data_file = referenced_data_file;
+	auto puffin = EncodeDeletionVectorsPuffin(vectors);
+	blob_size = vectors[0].length;
+	return puffin;
+}
+
+std::string RemovedFileKey(const IcebergDataFile &file) {
+	if (Lower(file.file_format) == "puffin" && file.content_offset) {
+		return file.file_path + "\x1F" + std::to_string(*file.content_offset);
+	}
+	return file.file_path;
 }
 
 TableFunction MakeScanFunction(Factory &factory, const std::string &name) {

@@ -473,6 +473,19 @@ std::string DeletedPositionsSQL(const IcebergOptions &options, const std::string
 //! A Puffin file with one deletion-vector-v1 blob, at offset 4, of the sorted positions; sets the size of the blob
 std::string EncodeDeletionVectorPuffin(const std::vector<int64_t> &positions, const std::string &referenced_data_file,
                                        int64_t &blob_size);
+//! A deletion vector of a Puffin file that holds several: its sorted positions, the data file it deletes from, and
+//! the offset and length of its blob, which the encoding sets
+struct PuffinDeletionVector {
+	std::vector<int64_t> positions;
+	std::string referenced_data_file;
+	int64_t offset = 0;
+	int64_t length = 0;
+};
+//! A Puffin file with a deletion-vector-v1 blob for each vector, in order
+std::string EncodeDeletionVectorsPuffin(std::vector<PuffinDeletionVector> &vectors);
+//! What a commit removes a file of the table by: its path, and for a deletion vector also its offset, as a Puffin
+//! file can hold the vectors of several data files
+std::string RemovedFileKey(const IcebergDataFile &file);
 //! The table function that lists the data files of a scan for read_parquet
 TableFunction MakeScanFunction(Factory &factory, const std::string &name);
 //! Binds a scan of a resolved table: sets the bind data, cardinality and reader
