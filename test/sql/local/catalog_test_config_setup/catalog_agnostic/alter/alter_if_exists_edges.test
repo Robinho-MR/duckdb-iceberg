@@ -27,11 +27,9 @@ ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS not_a_s
 statement ok
 ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS NOT_A_STRUCT VARCHAR;
 
-# A nested type is refused before the column is looked up
-statement error
+# An existing column of a nested type is left as it is too
+statement ok
 ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS col STRUCT(a VARCHAR);
-----
-Not implemented Error: ADD COLUMN for Nested Types not supported for Iceberg tables
 
 # An existing field is left as it is
 statement ok

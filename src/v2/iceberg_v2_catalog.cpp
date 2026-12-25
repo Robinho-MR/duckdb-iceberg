@@ -2189,11 +2189,11 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 	}
 }
 
-//! What CREATE TABLE ... WITH (...) sets: the format version, the location and
-//! the other table properties
 //! Throws for a table property Iceberg derives from the state of the table, which `function` cannot change
 void VerifyNotReservedProperty(const std::string &key, const std::string &function);
 
+//! What CREATE TABLE ... WITH (...) sets: the format version, the location and
+//! the other table properties
 struct CreateOptions {
 	int32_t format_version = 2;
 	std::string location;
@@ -5045,11 +5045,6 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	case Alteration::ADD_COLUMN:
 	case Alteration::ADD_FIELD: {
 		auto type = input.GetColumnType();
-		auto nested = type.GetTypeId() == LogicalTypeId::STRUCT || type.GetTypeId() == LogicalTypeId::LIST ||
-		              type.GetTypeId() == LogicalTypeId::MAP || type.GetTypeId() == LogicalTypeId::ARRAY;
-		if (kind == Alteration::ADD_COLUMN && nested) {
-			throw NotImplementedException("ADD COLUMN for Nested Types not supported for Iceberg tables");
-		}
 		// the catalog validates alterations itself, with the original's messages
 		if (kind == Alteration::ADD_COLUMN) {
 			if (TryFindField(schema, {new_name})) {
