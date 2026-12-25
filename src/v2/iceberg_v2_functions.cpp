@@ -71,8 +71,8 @@ void MetadataBindReplace(TableFunction::BindReplaceInput &input) {
 				                SQLString(ManifestContentToString(manifest.manifest.content)),
 				                SQLString(EntryStatusToString(entry.status)),
 				                SQLString(FileContentToString(file.content)), SQLString(file.file_path),
-				                SQLString(file.file_format), Literal(file.record_count), Literal(entry.sequence_number),
-				                Literal(entry.file_sequence_number)});
+				                SQLString(file.file_format), Literal(file.record_count), entry.sequence_number_missing ? "NULL" : Literal(entry.sequence_number),
+				                entry.file_sequence_number_missing ? "NULL" : Literal(entry.file_sequence_number)});
 			}
 		}
 	}
@@ -290,7 +290,8 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 					     bound(file.lower_bounds), bound(file.upper_bounds),
 					     OptionalLiteral(file.column_sizes, field.id), OptionalLiteral(file.value_counts, field.id),
 					     OptionalLiteral(file.null_value_counts, field.id),
-					     OptionalLiteral(file.nan_value_counts, field.id), Literal(entry.file_sequence_number)});
+					     OptionalLiteral(file.nan_value_counts, field.id),
+					     entry.file_sequence_number_missing ? "NULL" : Literal(entry.file_sequence_number)});
 				}
 			}
 		}

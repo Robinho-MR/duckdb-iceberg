@@ -352,6 +352,10 @@ struct IcebergManifestEntry {
 	//! After inheritance from the manifest
 	int64_t sequence_number = 0;
 	int64_t file_sequence_number = 0;
+	//! Whether an EXISTING or DELETED entry has no sequence number, which only ADDED entries inherit: the metadata
+	//! functions report NULL for it
+	bool sequence_number_missing = false;
+	bool file_sequence_number_missing = false;
 	IcebergDataFile data_file;
 };
 

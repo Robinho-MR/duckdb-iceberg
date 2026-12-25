@@ -232,8 +232,12 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 		entry.snapshot_id = RowInt(rows, r, "snapshot_id").value_or(manifest.added_snapshot_id);
 		if (format_version >= 2) {
 			// Null sequence numbers are inherited from the manifest
-			entry.sequence_number = RowInt(rows, r, "sequence_number").value_or(manifest.sequence_number);
-			entry.file_sequence_number = RowInt(rows, r, "file_sequence_number").value_or(manifest.sequence_number);
+			auto sequence_number = RowInt(rows, r, "sequence_number");
+			auto file_sequence_number = RowInt(rows, r, "file_sequence_number");
+			entry.sequence_number = sequence_number.value_or(manifest.sequence_number);
+			entry.file_sequence_number = file_sequence_number.value_or(manifest.sequence_number);
+			entry.sequence_number_missing = !sequence_number && entry.status != EntryStatus::ADDED;
+			entry.file_sequence_number_missing = !file_sequence_number && entry.status != EntryStatus::ADDED;
 		}
 		auto &data_file = rows.rows[r][*data_file_column];
 		auto &file = entry.data_file;
