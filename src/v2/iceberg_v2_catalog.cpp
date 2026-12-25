@@ -4604,6 +4604,298 @@ int32_t AssignReplacementFieldIds(IcebergSchema &schema, const IcebergTableMetad
 	return last_id;
 }
 
+//! Table properties that configure one column. The key ends with the full name of the column, the names on the path
+//! to it joined with '.' (e.g. 's.sf', 'l.element', 'm.key'), which the writer looks the setting up by.
+constexpr const char *PER_COLUMN_PROPERTY_PREFIXES[] = {
+    "write.metadata.metrics.column.",         "write.parquet.bloom-filter-enabled.column.",
+    "write.parquet.bloom-filter-fpp.column.", "write.parquet.bloom-filter-ndv.column.",
+    "write.parquet.stats-enabled.column.",    "write.parquet.dict-encoding-enabled.column."};
+
+//! Per-column properties name their column, so they follow it: when a field, or the struct, list or map it is in, is
+//! renamed, its keys move to the new full name, and when it is dropped, its keys are removed
+void PerColumnPropertyUpdates(const IcebergTableMetadata &metadata, const IcebergSchema &old_schema,
+                              const IcebergSchema &new_schema, std::vector<std::string> &removals,
+                              std::map<std::string, std::string> &updates) {
+	std::vector<std::pair<std::string, int32_t>> names;
+	IndexFullNames(old_schema.columns, std::string(), names);
+	// case-insensitive, as the lookup on write
+	std::map<std::string, std::pair<std::string, int32_t>> old_fields;
+	for (auto &name : names) {
+		old_fields.emplace(Lower(name.first), name);
+	}
+	names.clear();
+	IndexFullNames(new_schema.columns, std::string(), names);
+	std::map<int32_t, std::string> new_names;
+	for (auto &name : names) {
+		new_names.emplace(name.second, name.first);
+	}
+	for (auto &property : metadata.properties) {
+		auto &key = property.first;
+		for (auto prefix : PER_COLUMN_PROPERTY_PREFIXES) {
+			auto length = std::string(prefix).size();
+			if (key.size() <= length || Lower(key.substr(0, length)) != prefix) {
+				continue;
+			}
+			auto old_field = old_fields.find(Lower(key.substr(length)));
+			if (old_field == old_fields.end()) {
+				break;
+			}
+			auto new_name = new_names.find(old_field->second.second);
+			if (new_name == new_names.end()) {
+				removals.push_back(key);
+			} else if (new_name->second != old_field->second.first) {
+				removals.push_back(key);
+				updates[key.substr(0, length) + new_name->second] = property.second;
+			}
+			break;
+		}
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// The name mapping of a table follows its schema as Iceberg Java keeps it: a renamed field keeps its old name and
+// gets the new one, and an added field gets an entry
+//===--------------------------------------------------------------------===//
+constexpr const char *NAME_MAPPING_PROPERTY = "schema.name-mapping.default";
+constexpr int32_t NAME_MAPPING_ROOT_ID = -1;
+
+//! The fields added to the schema, by the id of the field they are in (`NAME_MAPPING_ROOT_ID` for the table)
+using AddedFields = std::vector<std::pair<int32_t, const IcebergColumn *>>;
+
+bool IsValidNameMapping(yyjson_val *entries) {
+	if (!yyjson_is_arr(entries)) {
+		return false;
+	}
+	size_t index, max;
+	yyjson_val *entry;
+	yyjson_arr_foreach(entries, index, max, entry) {
+		if (!yyjson_is_obj(entry)) {
+			return false;
+		}
+		auto field_id = yyjson_obj_get(entry, "field-id");
+		if (field_id && !yyjson_is_null(field_id)) {
+			if (!yyjson_is_int(field_id)) {
+				return false;
+			}
+			if (yyjson_is_sint(field_id)) {
+				auto id = yyjson_get_sint(field_id);
+				if (id < std::numeric_limits<int32_t>::min() || id > std::numeric_limits<int32_t>::max()) {
+					return false;
+				}
+			} else if (yyjson_get_uint(field_id) > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+				return false;
+			}
+		}
+		auto names = yyjson_obj_get(entry, "names");
+		if (!yyjson_is_arr(names)) {
+			return false;
+		}
+		size_t name_index, name_max;
+		yyjson_val *name;
+		yyjson_arr_foreach(names, name_index, name_max, name) {
+			if (!yyjson_is_str(name)) {
+				return false;
+			}
+		}
+		auto fields = yyjson_obj_get(entry, "fields");
+		if (fields && !yyjson_is_null(fields) && !IsValidNameMapping(fields)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::optional<int32_t> NameMappingFieldId(yyjson_val *entry) {
+	auto field_id = yyjson_obj_get(entry, "field-id");
+	if (!field_id || yyjson_is_null(field_id)) {
+		return std::nullopt;
+	}
+	return static_cast<int32_t>(yyjson_is_sint(field_id) ? yyjson_get_sint(field_id)
+	                                                     : static_cast<int64_t>(yyjson_get_uint(field_id)));
+}
+
+//! The entry of a new field: its id and name, and the entries of the fields in it
+yyjson_mut_val *NameMappingEntry(yyjson_mut_doc *doc, const IcebergColumn &column) {
+	auto entry = yyjson_mut_obj(doc);
+	MutPut(doc, entry, "field-id", yyjson_mut_sint(doc, column.id));
+	auto names = yyjson_mut_arr(doc);
+	yyjson_mut_arr_append(names, yyjson_mut_strcpy(doc, column.name.c_str()));
+	MutPut(doc, entry, "names", names);
+	if (!column.children.empty()) {
+		auto fields = yyjson_mut_arr(doc);
+		for (auto &child : column.children) {
+			yyjson_mut_arr_append(fields, NameMappingEntry(doc, child));
+		}
+		MutPut(doc, entry, "fields", fields);
+	}
+	return entry;
+}
+
+std::vector<const IcebergColumn *> AddedUnder(const AddedFields &added, std::optional<int32_t> parent_id) {
+	std::vector<const IcebergColumn *> result;
+	for (auto &field : added) {
+		if (parent_id && field.first == *parent_id) {
+			result.push_back(field.second);
+		}
+	}
+	return result;
+}
+
+//! The entries of one struct, list or map, or of the table, after the changes
+yyjson_mut_val *UpdateNameMappingEntries(yyjson_mut_doc *doc, yyjson_val *entries, std::optional<int32_t> parent_id,
+                                         const std::map<int32_t, std::string> &renamed, const AddedFields &added) {
+	// a name that now belongs to one of these fields leaves the entries of the others
+	std::map<std::string, int32_t> assigned;
+	size_t index, max;
+	yyjson_val *entry;
+	yyjson_arr_foreach(entries, index, max, entry) {
+		auto field_id = NameMappingFieldId(entry);
+		auto rename = field_id ? renamed.find(*field_id) : renamed.end();
+		if (rename != renamed.end()) {
+			assigned.emplace(rename->second, *field_id);
+		}
+	}
+	auto added_here = AddedUnder(added, parent_id);
+	for (auto column : added_here) {
+		assigned.emplace(column->name, column->id);
+	}
+	auto result = yyjson_mut_arr(doc);
+	yyjson_arr_foreach(entries, index, max, entry) {
+		auto field_id = NameMappingFieldId(entry);
+		auto rename = field_id ? renamed.find(*field_id) : renamed.end();
+		auto new_entry = yyjson_mut_obj(doc);
+		if (field_id) {
+			MutPut(doc, new_entry, "field-id", yyjson_mut_sint(doc, *field_id));
+		}
+		auto new_names = yyjson_mut_arr(doc);
+		bool has_new_name = false;
+		size_t name_index, name_max;
+		yyjson_val *name;
+		yyjson_arr_foreach(yyjson_obj_get(entry, "names"), name_index, name_max, name) {
+			std::string text(yyjson_get_str(name), yyjson_get_len(name));
+			auto assignment = assigned.find(text);
+			if (assignment != assigned.end() && (!field_id || assignment->second != *field_id)) {
+				continue;
+			}
+			has_new_name = has_new_name || (rename != renamed.end() && text == rename->second);
+			yyjson_mut_arr_append(new_names, yyjson_mut_strncpy(doc, text.data(), text.size()));
+		}
+		if (rename != renamed.end() && !has_new_name) {
+			yyjson_mut_arr_append(new_names, yyjson_mut_strcpy(doc, rename->second.c_str()));
+		}
+		MutPut(doc, new_entry, "names", new_names);
+		auto fields = yyjson_obj_get(entry, "fields");
+		if (fields && !yyjson_is_null(fields)) {
+			MutPut(doc, new_entry, "fields", UpdateNameMappingEntries(doc, fields, field_id, renamed, added));
+		} else {
+			auto added_below = AddedUnder(added, field_id);
+			if (!added_below.empty()) {
+				auto new_fields = yyjson_mut_arr(doc);
+				for (auto column : added_below) {
+					yyjson_mut_arr_append(new_fields, NameMappingEntry(doc, *column));
+				}
+				MutPut(doc, new_entry, "fields", new_fields);
+			}
+		}
+		yyjson_mut_arr_append(result, new_entry);
+	}
+	for (auto column : added_here) {
+		yyjson_mut_arr_append(result, NameMappingEntry(doc, *column));
+	}
+	return result;
+}
+
+//! The name mapping after the changes, or nullopt when it is not a valid name mapping
+std::optional<std::string> UpdateNameMapping(const std::string &mapping, const std::map<int32_t, std::string> &renamed,
+                                             const AddedFields &added) {
+	yyjson_read_err error;
+	auto source = yyjson_read_opts(const_cast<char *>(mapping.data()), mapping.size(), YYJSON_READ_NOFLAG, nullptr,
+	                               &error);
+	if (!source) {
+		return std::nullopt;
+	}
+	std::unique_ptr<yyjson_doc, void (*)(yyjson_doc *)> source_holder(source, yyjson_doc_free);
+	auto root = yyjson_doc_get_root(source);
+	if (!IsValidNameMapping(root)) {
+		return std::nullopt;
+	}
+	std::unique_ptr<yyjson_mut_doc, void (*)(yyjson_mut_doc *)> holder(yyjson_mut_doc_new(nullptr),
+	                                                                   yyjson_mut_doc_free);
+	auto doc = holder.get();
+	yyjson_mut_doc_set_root(doc, UpdateNameMappingEntries(doc, root, NAME_MAPPING_ROOT_ID, renamed, added));
+	size_t length = 0;
+	auto text = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &length);
+	if (!text) {
+		throw IOException("Could not write JSON");
+	}
+	std::string result(text, length);
+	free(text);
+	return result;
+}
+
+//! The renamed fields by id, and the fields added, also the children a type promotion of UNKNOWN introduces. A new
+//! field is added once, at its root, with the entries of the fields in it.
+void CollectNameMappingChanges(const IcebergSchema &old_schema, const IcebergColumn &column, int32_t parent_id,
+                               std::map<int32_t, std::string> &renamed, AddedFields &added) {
+	auto old_column = old_schema.FindColumn(column.id);
+	if (!old_column) {
+		added.emplace_back(parent_id, &column);
+		return;
+	}
+	if (column.name != old_column->name) {
+		renamed.emplace(column.id, column.name);
+	}
+	for (auto &child : column.children) {
+		CollectNameMappingChanges(old_schema, child, column.id, renamed, added);
+	}
+}
+
+//! The property updates a schema change makes: the per-column properties and the name mapping follow the fields
+std::vector<std::string> SchemaPropertyUpdates(Context &context, const IcebergTableMetadata &metadata,
+                                               const IcebergSchema &new_schema, const std::string &table_name) {
+	auto &old_schema = metadata.GetSchema(metadata.current_schema_id);
+	std::vector<std::string> removals;
+	std::map<std::string, std::string> updates;
+	PerColumnPropertyUpdates(metadata, old_schema, new_schema, removals, updates);
+	auto mapping = metadata.properties.find(NAME_MAPPING_PROPERTY);
+	if (mapping != metadata.properties.end()) {
+		std::map<int32_t, std::string> renamed;
+		AddedFields added;
+		for (auto &column : new_schema.columns) {
+			CollectNameMappingChanges(old_schema, column, NAME_MAPPING_ROOT_ID, renamed, added);
+		}
+		if (!renamed.empty() || !added.empty()) {
+			auto updated = UpdateNameMapping(mapping->second, renamed, added);
+			if (!updated) {
+				// as Iceberg Java, the schema change goes through and the mapping is left as it is
+				context.Log(LogLevel::LOG_WARNING,
+				            std::string("Table property '") + NAME_MAPPING_PROPERTY + "' of '" + table_name +
+				                "' is not a valid name mapping, it is not updated for the schema change: " +
+				                mapping->second,
+				            "Iceberg");
+			} else if (*updated != mapping->second) {
+				updates[NAME_MAPPING_PROPERTY] = *updated;
+			}
+		}
+	}
+	std::vector<std::string> result;
+	if (!removals.empty()) {
+		std::string list;
+		for (auto &key : removals) {
+			list += (list.empty() ? "" : ", ") + JsonQuote(key);
+		}
+		result.push_back("{\"action\": \"remove-properties\", \"removals\": [" + list + "]}");
+	}
+	if (!updates.empty()) {
+		std::string list;
+		for (auto &update : updates) {
+			list += (list.empty() ? "" : ", ") + JsonQuote(update.first) + ": " + JsonQuote(update.second);
+		}
+		result.push_back("{\"action\": \"set-properties\", \"updates\": {" + list + "}}");
+	}
+	return result;
+}
+
 bool SamePartitionField(const IcebergPartitionField &left, const IcebergPartitionField &right) {
 	return left.source_id == right.source_id && left.transform == right.transform;
 }
@@ -5227,9 +5519,13 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	default:
 		throw NotImplementedException("This ALTER TABLE is not supported for Iceberg tables");
 	}
+	auto updates = SchemaChangeUpdates(metadata, schema, last_column_id);
+	for (auto &update : SchemaPropertyUpdates(context, metadata, schema, table_name)) {
+		updates.push_back(std::move(update));
+	}
 	rest_table.StageUpdates(transaction,
 	                        {requirement("assert-current-schema-id", "current-schema-id", metadata.current_schema_id)},
-	                        SchemaChangeUpdates(metadata, schema, last_column_id));
+	                        updates);
 }
 
 void IcebergRestSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
