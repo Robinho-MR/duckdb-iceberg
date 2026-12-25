@@ -2998,7 +2998,17 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 		candidates.push_back(i);
 	}
 	// a bin of one manifest is never merged
-	if (candidates.size() < std::max<idx_t>(config.min_count_to_merge, 2)) {
+	auto min_count = std::max<idx_t>(config.min_count_to_merge, 2);
+	if (candidates.size() < min_count) {
+		return;
+	}
+	// bins never span specs: unless one spec has enough manifests, nothing merges, and no manifest is read
+	std::map<int32_t, idx_t> per_spec;
+	bool can_merge = false;
+	for (auto i : candidates) {
+		can_merge = can_merge || ++per_spec[list[i].partition_spec_id] >= min_count;
+	}
+	if (!can_merge) {
 		return;
 	}
 	// the manifests by content, schema and spec, in list order
