@@ -675,13 +675,14 @@ std::string FieldIdMapLiteral(const std::map<int32_t, T> &metrics, const std::st
 void MetricsFields(const IcebergColumn &column, const std::string &prefix,
                    std::vector<std::pair<std::string, const IcebergColumn *>> &result) {
 	auto name = prefix.empty() ? column.name : prefix + "." + column.name;
-	if (column.type == "struct") {
+	// as the original, the key and value of a map and the element of a list are named by their path too
+	if (column.type == "struct" || column.type == "list" || column.type == "map") {
 		for (auto &child : column.children) {
 			MetricsFields(child, name, result);
 		}
 		return;
 	}
-	if (column.type == "list" || column.type == "map" || column.type == "variant" || !column.children.empty()) {
+	if (column.type == "variant" || !column.children.empty()) {
 		return;
 	}
 	result.emplace_back(name, &column);
