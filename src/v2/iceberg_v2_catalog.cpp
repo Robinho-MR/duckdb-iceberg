@@ -2431,6 +2431,10 @@ PartitionValues(const IcebergPartitionSpec &spec, const IcebergSchema &schema,
 	std::vector<std::optional<std::string>> result;
 	auto identity_only = IdentityPartitionsOnly(spec, schema);
 	for (auto &field : spec.fields) {
+		if (field.transform == "void") {
+			result.emplace_back(std::nullopt);
+			continue;
+		}
 		auto stats = statistics.find(PartitionSourceStatsKey(field, schema));
 		bool all_null = false;
 		if (stats != statistics.end()) {
@@ -4555,18 +4559,6 @@ void RemoveField(IcebergSchema &schema, const std::vector<std::string> &path, co
 	throw BinderException("Table \"" + table + "\" does not have a column with name \"" + DottedPath(path) + "\"");
 }
 
-bool ReferencesField(const IcebergColumn &column, int32_t field_id) {
-	if (column.id == field_id) {
-		return true;
-	}
-	for (auto &child : column.children) {
-		if (ReferencesField(child, field_id)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 //! Throws unless a primitive may be promoted to a type, as the Iceberg spec allows
 //! The updates that make `schema` the current schema: an earlier schema with the same fields becomes current again
 //! under its id, as Iceberg's schema update does, otherwise the schema is added with the next id
@@ -5204,6 +5196,88 @@ void AlterTableOptions(VirtualSchemaEntry::TableAlterInput &input, IcebergRestTr
 	}
 }
 
+//! The fields on the way to the field with this id, outermost first: empty if the schema has no such field
+bool FieldPath(const std::vector<IcebergColumn> &fields, int32_t field_id, std::vector<const IcebergColumn *> &path) {
+	for (auto &field : fields) {
+		path.push_back(&field);
+		if (field.id == field_id || FieldPath(field.children, field_id, path)) {
+			return true;
+		}
+		path.pop_back();
+	}
+	return false;
+}
+
+std::vector<const IcebergColumn *> FieldPath(const IcebergSchema &schema, int32_t field_id) {
+	std::vector<const IcebergColumn *> path;
+	FieldPath(schema.columns, field_id, path);
+	return path;
+}
+
+std::string FullFieldName(const IcebergSchema &schema, int32_t field_id) {
+	std::string name;
+	for (auto *field : FieldPath(schema, field_id)) {
+		name += (name.empty() ? "" : ".") + field->name;
+	}
+	return name;
+}
+
+//! Refuses an ALTER whose schema drops a field the current partition spec, the current sort order or the identifier
+//! fields name, or makes an identifier field optional. Fields are looked up by id, which covers a field that is
+//! dropped or made optional through the struct that holds it.
+void VerifyReferencedFieldsKept(const IcebergTableMetadata &metadata, const IcebergSchema &old_schema,
+                                const IcebergSchema &new_schema) {
+	// 'changed' is the column the statement names, 'field' the field in it the table relies on
+	auto refuse = [&](const std::string &action, const IcebergColumn &changed, const IcebergColumn &field,
+	                  const std::string &reason) {
+		auto changed_name = FullFieldName(old_schema, changed.id);
+		if (changed.id == field.id) {
+			throw CatalogError("Can't " + action + " column '" + changed_name + "' as it is " + reason);
+		}
+		throw CatalogError("Can't " + action + " column '" + changed_name + "' as it holds '" +
+		                   FullFieldName(old_schema, field.id) + "', which is " + reason);
+	};
+	// the column the statement drops is the outermost field on the path that is gone
+	auto verify_not_dropped = [&](const std::vector<const IcebergColumn *> &path, const std::string &reason) {
+		for (auto *column : path) {
+			if (!new_schema.FindColumn(column->id)) {
+				refuse("drop", *column, *path.back(), reason);
+			}
+		}
+	};
+	for (auto &partition_field : metadata.GetPartitionSpec(metadata.default_spec_id).fields) {
+		// V1 partition evolution leaves a void field behind when a partition key is removed
+		if (partition_field.transform == "void") {
+			continue;
+		}
+		verify_not_dropped(FieldPath(old_schema, partition_field.source_id),
+		                   "referenced by the current partition spec's field: '" + partition_field.name +
+		                       "' (field id: " + std::to_string(partition_field.field_id) + ")");
+	}
+	for (auto &order : metadata.sort_orders) {
+		if (order.order_id != metadata.default_sort_order_id) {
+			continue;
+		}
+		for (idx_t i = 0; i < order.source_ids.size(); i++) {
+			verify_not_dropped(FieldPath(old_schema, order.source_ids[i]),
+			                   "referenced by sort order " + std::to_string(order.order_id) +
+			                       " (transform: " + order.transforms[i] + ", direction: " + order.directions[i] +
+			                       ", null_order: " + order.null_orders[i] + ")");
+		}
+	}
+	for (auto identifier_field_id : old_schema.identifier_field_ids) {
+		auto path = FieldPath(old_schema, identifier_field_id);
+		verify_not_dropped(path, "an identifier field");
+		// an identifier field is required, and so is every struct that holds it
+		for (auto *column : path) {
+			auto *new_column = new_schema.FindColumn(column->id);
+			if (column->required && new_column && !new_column->required) {
+				refuse("drop NOT NULL on", *column, *path.back(), "an identifier field");
+			}
+		}
+	}
+}
+
 //! Iceberg doesn't allow changing a map's key, so a column path through one is refused
 void ThrowIfMapKey(const IcebergSchema &schema, const std::vector<std::string> &path) {
 	const IcebergColumn *column = nullptr;
@@ -5444,27 +5518,6 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 				                   "' because it's the last field of the STRUCT!");
 			}
 		}
-		auto &field = FindField(schema, path, table_name);
-		auto &spec = metadata.GetPartitionSpec(metadata.default_spec_id);
-		for (auto &partition_field : spec.fields) {
-			if (ReferencesField(field, partition_field.source_id)) {
-				throw CatalogError("Can't drop column '" + DottedPath(path) +
-				                   "' as it is referenced by the current partition spec's field: '" +
-				                   partition_field.name + "' (field id: " + std::to_string(partition_field.field_id) +
-				                   ")");
-			}
-		}
-		for (auto &order : metadata.sort_orders) {
-			if (order.order_id != metadata.default_sort_order_id) {
-				continue;
-			}
-			for (auto source_id : order.source_ids) {
-				if (ReferencesField(field, source_id)) {
-					throw CatalogError("Can't drop the column: sort order " + std::to_string(order.order_id) +
-					                   " references column '" + DottedPath(path) + "'");
-				}
-			}
-		}
 		RemoveField(schema, path, table_name);
 		if (schema.columns.empty()) {
 			throw CatalogError("Cannot drop column: table '" + table_name + "' only has one column remaining!");
@@ -5555,6 +5608,7 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 	default:
 		throw NotImplementedException("This ALTER TABLE is not supported for Iceberg tables");
 	}
+	VerifyReferencedFieldsKept(metadata, metadata.GetSchema(metadata.current_schema_id), schema);
 	auto updates = SchemaChangeUpdates(metadata, schema, last_column_id);
 	for (auto &update : SchemaPropertyUpdates(context, metadata, schema, table_name)) {
 		updates.push_back(std::move(update));

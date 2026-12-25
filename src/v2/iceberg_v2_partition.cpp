@@ -455,6 +455,10 @@ std::string PartitionResultIcebergType(const IcebergPartitionField &field, const
 		return "date";
 	}
 	auto source = schema.FindColumn(field.source_id);
+	if (!source && transform == "void") {
+		// a retired field whose source is dropped holds only nulls
+		return "int";
+	}
 	return source ? source->type : std::string();
 }
 
@@ -467,6 +471,9 @@ std::string PartitionResultType(const IcebergPartitionField &field, const Iceber
 		return "DATE";
 	}
 	auto source = schema.FindColumn(field.source_id);
+	if (!source && transform == "void") {
+		return "INTEGER";
+	}
 	if (!source) {
 		throw InvalidInputException("The source column of partition field '" + field.name + "' is not in the schema");
 	}
@@ -547,6 +554,10 @@ std::string PartitionColumnName(const IcebergPartitionField &field, const Iceber
 }
 
 std::string PartitionExpression(const IcebergPartitionField &field, const IcebergSchema &schema) {
+	if (field.transform == "void") {
+		// a retired field is always null: its source may be dropped
+		return PartitionTransformExpression(field, schema, std::string());
+	}
 	std::string column;
 	for (auto &name : SourcePath(field, schema)) {
 		column += (column.empty() ? "" : ".") + SQLIdentifier(name);

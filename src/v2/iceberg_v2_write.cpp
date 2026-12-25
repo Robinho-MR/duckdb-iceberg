@@ -1211,8 +1211,15 @@ std::string SchemaToJSON(const IcebergSchema &schema) {
 	for (auto &column : schema.columns) {
 		fields += (fields.empty() ? "" : ", ") + FieldJSON(column);
 	}
-	return "{\"type\": \"struct\", \"schema-id\": " + std::to_string(schema.schema_id) + ", \"fields\": [" + fields +
-	       "]}";
+	std::string identifiers;
+	if (!schema.identifier_field_ids.empty()) {
+		for (auto id : schema.identifier_field_ids) {
+			identifiers += (identifiers.empty() ? "" : ", ") + std::to_string(id);
+		}
+		identifiers = ", \"identifier-field-ids\": [" + identifiers + "]";
+	}
+	return "{\"type\": \"struct\", \"schema-id\": " + std::to_string(schema.schema_id) + identifiers +
+	       ", \"fields\": [" + fields + "]}";
 }
 
 std::string ParquetFieldIds(const IcebergSchema &schema) {

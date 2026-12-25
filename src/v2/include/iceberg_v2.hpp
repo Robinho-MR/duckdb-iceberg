@@ -158,6 +158,8 @@ struct IcebergColumn {
 struct IcebergSchema {
 	int32_t schema_id = 0;
 	std::vector<IcebergColumn> columns;
+	//! The fields that identify a row: required, and kept by schema changes
+	std::vector<int32_t> identifier_field_ids;
 
 	const IcebergColumn *FindColumn(int32_t field_id) const;
 };

@@ -403,6 +403,13 @@ IcebergSchema ParseSchema(yyjson_val *schema) {
 	yyjson_arr_foreach(fields, idx, max, field) {
 		result.columns.push_back(ParseStructField(field));
 	}
+	auto identifiers = yyjson_obj_get(schema, "identifier-field-ids");
+	yyjson_val *identifier;
+	yyjson_arr_foreach(identifiers, idx, max, identifier) {
+		if (yyjson_is_int(identifier)) {
+			result.identifier_field_ids.push_back(static_cast<int32_t>(yyjson_get_sint(identifier)));
+		}
+	}
 	// Column names only differing in case are duplicates to DuckDB: the later
 	// ones get a suffix
 	std::set<std::string> names;
