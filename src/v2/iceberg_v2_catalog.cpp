@@ -4875,6 +4875,88 @@ void AlterTableOptions(VirtualSchemaEntry::TableAlterInput &input, IcebergRestTr
 	}
 }
 
+//! Iceberg doesn't allow changing a map's key, so a column path through one is refused
+void ThrowIfMapKey(const IcebergSchema &schema, const std::vector<std::string> &path) {
+	const IcebergColumn *column = nullptr;
+	const auto *fields = &schema.columns;
+	for (idx_t i = 0; i < path.size(); i++) {
+		if (column && column->type == "variant") {
+			return;
+		}
+		if (column && column->type == "map" && Lower(path[i]) == "key") {
+			throw CatalogError("Cannot alter '" + DottedPath(path) + "': map keys can't be changed");
+		}
+		const IcebergColumn *next = nullptr;
+		for (auto &field : *fields) {
+			if (Lower(field.name) == Lower(path[i])) {
+				next = &field;
+			}
+		}
+		if (!next) {
+			return;
+		}
+		column = next;
+		fields = &next->children;
+	}
+}
+
+//! The dotted column references of a partition or sort key, e.g. `bucket(4, m.key)` references `m.key`
+std::vector<std::vector<std::string>> KeyColumnPaths(const std::string &sql) {
+	std::vector<std::vector<std::string>> result;
+	std::vector<std::string> current;
+	bool after_dot = false;
+	idx_t i = 0;
+	auto finish = [&]() {
+		if (!current.empty()) {
+			result.push_back(std::move(current));
+			current.clear();
+		}
+	};
+	while (i < sql.size()) {
+		auto c = sql[i];
+		if (c == '"') {
+			std::string name;
+			for (i++; i < sql.size(); i++) {
+				if (sql[i] == '"' && i + 1 < sql.size() && sql[i + 1] == '"') {
+					name += '"';
+					i++;
+				} else if (sql[i] == '"') {
+					break;
+				} else {
+					name += sql[i];
+				}
+			}
+			i++;
+			if (!after_dot) {
+				finish();
+			}
+			current.push_back(name);
+			after_dot = false;
+		} else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+			auto start = i;
+			while (i < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_')) {
+				i++;
+			}
+			if (!after_dot) {
+				finish();
+			}
+			current.push_back(sql.substr(start, i - start));
+			after_dot = false;
+		} else if (c == '.' && !current.empty()) {
+			after_dot = true;
+			i++;
+		} else {
+			if (!std::isspace(static_cast<unsigned char>(c))) {
+				finish();
+			}
+			after_dot = false;
+			i++;
+		}
+	}
+	finish();
+	return result;
+}
+
 void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
@@ -4932,6 +5014,12 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		}
 	}
 	auto schema = metadata.GetSchema(metadata.current_schema_id);
+	ThrowIfMapKey(schema, path);
+	for (auto &key : key_sql) {
+		for (auto &column_path : KeyColumnPaths(key)) {
+			ThrowIfMapKey(schema, column_path);
+		}
+	}
 	if (kind == Alteration::SET_PARTITIONED_BY) {
 		if (metadata.format_version < 2) {
 			throw NotImplementedException("Partition evolution on Iceberg V" + std::to_string(metadata.format_version) +
