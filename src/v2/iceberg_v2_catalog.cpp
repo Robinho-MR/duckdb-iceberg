@@ -5127,6 +5127,18 @@ void IcebergRestTransaction::Commit(Context &context) {
 			if (after->table.metadata.table_uuid != expiration.before_uuid) {
 				throw InvalidConfigurationException("The table UUID changed after snapshot expiration");
 			}
+			// a reload that lacks a snapshot the commit retained cannot show what is still reachable
+			std::set<int64_t> expired_ids;
+			for (auto &snapshot : expiration.expired) {
+				expired_ids.insert(snapshot.snapshot_id);
+			}
+			for (auto &snapshot : ParseTableMetadata(expiration.before_json).snapshots) {
+				if (!expired_ids.count(snapshot.snapshot_id) &&
+				    !after->table.metadata.FindSnapshot(snapshot.snapshot_id)) {
+					throw InvalidConfigurationException("the reloaded metadata lacks retained snapshot " +
+					                                    std::to_string(snapshot.snapshot_id));
+				}
+			}
 			auto connection = context.Connect();
 			auto files = PlanExpiredSnapshotFiles(connection, expiration.before_json, expiration.expired,
 			                                      after->table.metadata, after->metadata_json);
