@@ -1,6 +1,7 @@
 #include "iceberg_v2.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 
 namespace iceberg_v2 {
@@ -48,20 +49,51 @@ struct NamedRows {
 	}
 };
 
-//! Reads with `connection` when given: a commit has no transaction to read in
-NamedRows ReadAvro(Context &context, const std::string &path, Connection *connection = nullptr) {
+//! Whether a file starts with the magic of an encrypted Iceberg file, as the original's IsEncryptedFile
+//! (storage/metadata/avro/iceberg_avro_multi_file_reader.cpp:575-610)
+bool IsEncryptedFile(Context &context, const std::string &path) {
+	static constexpr const char ENCRYPTED_MAGIC[] = "AGS1";
+	static constexpr idx_t MAGIC_SIZE = sizeof(ENCRYPTED_MAGIC) - 1;
+	auto handle = context.GetFileSystem().OpenFile(path, {FileFlags::READ});
+	if (handle.Size() < MAGIC_SIZE) {
+		return false;
+	}
+	char magic[MAGIC_SIZE];
+	if (handle.Read(magic, MAGIC_SIZE) != MAGIC_SIZE) {
+		return false;
+	}
+	return std::memcmp(magic, ENCRYPTED_MAGIC, MAGIC_SIZE) == 0;
+}
+
+//! Reads with `connection` when given: a commit has no transaction to read in. As the original, a file the Avro reader
+//! rejects is checked for encryption only then, and an encrypted manifest (list) can't be decrypted.
+NamedRows ReadAvro(Context &context, const std::string &path, Connection *connection = nullptr,
+                   bool manifest_list = false) {
 	std::optional<Connection> own;
 	if (!connection) {
 		own.emplace(context.ConnectInTransaction());
 		connection = &*own;
 	}
-	auto result = connection->Execute("SELECT * FROM read_avro(" + SQLString(path) + ")");
 	NamedRows rows;
-	auto schema = result.GetSchema();
-	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
-		rows.names.emplace_back(schema.GetFieldName(i));
+	try {
+		auto result = connection->Execute("SELECT * FROM read_avro(" + SQLString(path) + ")");
+		auto schema = result.GetSchema();
+		for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+			rows.names.emplace_back(schema.GetFieldName(i));
+		}
+		rows.rows = FetchAll(std::move(result));
+	} catch (InvalidInputException &) {
+		bool encrypted = false;
+		try {
+			encrypted = IsEncryptedFile(context, path);
+		} catch (std::exception &) {
+		}
+		if (!encrypted) {
+			throw;
+		}
+		throw InvalidConfigurationException(
+		    std::string(manifest_list ? "Cannot decrypt manifest list: " : "Cannot decrypt manifest: ") + path);
 	}
-	rows.rows = FetchAll(std::move(result));
 	return rows;
 }
 
@@ -201,7 +233,7 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 	if (snapshot.manifest_list.empty()) {
 		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
 	}
-	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list));
+	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list), nullptr, true);
 	auto path_column = rows.Find("manifest_path");
 	if (!path_column) {
 		throw InvalidConfigurationException("Manifest list " + snapshot.manifest_list + " has no 'manifest_path'");
