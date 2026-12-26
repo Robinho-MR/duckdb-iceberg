@@ -2853,6 +2853,19 @@ void ScanExec(TableFunction::ExecInput &input) {
 	auto count = std::min<idx_t>(data.files.size() - state.next, chunk.GetCapacity());
 	files.SetSize(count);
 	auto varchar = factory.ParseType("VARCHAR");
+	// as the original (planning/iceberg_multi_file_reader.cpp ResolveFieldIds), the name mapping applies only to a
+	// file that has no field id in its whole schema
+	std::set<std::string> files_with_ids;
+	if (!data.mapped_field_ids.empty() && count > 0) {
+		std::string paths;
+		for (idx_t row = 0; row < count; row++) {
+			paths += (row == 0 ? "" : ", ") + SQLString(data.files[state.next + row].path);
+		}
+		for (auto &row : QueryInTransaction(input.GetContext(), "SELECT DISTINCT file_name FROM parquet_schema([" +
+		                                                            paths + "]) WHERE field_id IS NOT NULL")) {
+			files_with_ids.insert(row[0].ToText());
+		}
+	}
 	for (idx_t row = 0; row < count; row++) {
 		auto &file = data.files[state.next++];
 		auto row_count = file.row_count;
@@ -2907,7 +2920,7 @@ void ScanExec(TableFunction::ExecInput &input) {
 			}
 			fields.emplace_back("column_statistics", Value::CreateMap(factory, columns));
 		}
-		if (data.mapped_field_ids.empty()) {
+		if (data.mapped_field_ids.empty() || files_with_ids.count(file.path)) {
 			fields.emplace_back("field_ids", Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, INTEGER)")));
 		} else {
 			std::vector<std::pair<Value, Value>> field_ids;
