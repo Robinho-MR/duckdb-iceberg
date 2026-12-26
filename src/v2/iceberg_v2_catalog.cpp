@@ -1570,6 +1570,23 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			bootstrap["uri"] = *secret_uri;
 		}
 	}
+	if (secret) {
+		// as the original (catalog/rest/storage/authorization/oauth2.cpp:293-305), the secret's properties are client
+		// options: the /config defaults don't replace them, and its overrides still do
+		for (auto &key : secret->GetKeys()) {
+			auto value = SecretText(*secret, key.c_str());
+			if (!value) {
+				continue;
+			}
+			auto name = Lower(key);
+			if (name == "endpoint") {
+				name = "uri";
+			}
+			client.emplace(name, *value);
+			bootstrap.emplace(name, *value);
+		}
+		token = LayerValue(bootstrap, "token");
+	}
 	if (!bootstrap.count("uri")) {
 		throw InvalidInputException("No 'uri' was given for the Iceberg REST catalog");
 	}
