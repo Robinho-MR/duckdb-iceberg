@@ -1127,6 +1127,9 @@ std::vector<IcebergScanFile> ReadDataManifestFiles(Context &context, const ScanD
 
 //! Adds the files of the data manifests pruning kept to the scan
 void LoadDataManifests(Context &context, ScanData &data) {
+	if (data.unread_manifests.empty()) {
+		return;
+	}
 	auto files = ReadDataManifestFiles(context, data);
 	data.unread_manifests.clear();
 	for (auto &file : files) {
