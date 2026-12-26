@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <set>
 
@@ -412,6 +413,11 @@ IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, 
 	if (yyjson_is_str(type)) {
 		column.type = std::string(yyjson_get_str(type), yyjson_get_len(type));
 		VerifyIcebergPrimitive(column.type);
+		if (required && column.type == "unknown") {
+			// as the original (storage/metadata/iceberg_schema_json.cpp:597-599), for struct fields, list elements
+			// and map keys and values alike
+			throw InvalidConfigurationException("Iceberg field '" + name + "' of type unknown must be optional");
+		}
 	} else if (yyjson_is_obj(type)) {
 		column.type = GetRequiredString(type, "type", "Type");
 		if (column.type == "struct") {
@@ -454,6 +460,73 @@ IcebergColumn ParseField(yyjson_val *type, int32_t id, const std::string &name, 
 	return column;
 }
 
+//! A field's type as DuckDB's LogicalType::ToString prints it, for the messages of the original. A struct field name is
+//! quoted unless it is a plain lowercase identifier (keywords are not checked).
+std::string TypeText(const IcebergColumn &column) {
+	if (column.type == "struct") {
+		std::string children;
+		for (auto &child : column.children) {
+			auto plain = !child.name.empty() && !std::isdigit(static_cast<unsigned char>(child.name[0])) &&
+			             child.name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos;
+			children += (children.empty() ? "" : ", ") + (plain ? child.name : SQLIdentifier(child.name)) + " " +
+			            TypeText(child);
+		}
+		return "STRUCT(" + children + ")";
+	}
+	if (column.type == "list") {
+		return TypeText(column.children[0]) + "[]";
+	}
+	if (column.type == "map") {
+		return "MAP(" + TypeText(column.children[0]) + ", " + TypeText(column.children[1]) + ")";
+	}
+	if (column.type == "unknown") {
+		return "\"NULL\"";
+	}
+	if (column.type == "variant") {
+		return "VARIANT";
+	}
+	return DuckDBTypeSQLWithoutCrs(column);
+}
+
+//! As the original's ValidateIdentifierField (storage/metadata/iceberg_schema_json.cpp:403-428): an identifier field
+//! exists, every ancestor is a required struct, and it is a required primitive that is not floating or unknown
+void ValidateIdentifierField(const IcebergSchema &schema, int32_t field_id) {
+	std::vector<const IcebergColumn *> chain;
+	std::function<bool(const std::vector<IcebergColumn> &)> find = [&](const std::vector<IcebergColumn> &columns) {
+		for (auto &column : columns) {
+			chain.push_back(&column);
+			if (column.id == field_id || find(column.children)) {
+				return true;
+			}
+			chain.pop_back();
+		}
+		return false;
+	};
+	if (!find(schema.columns)) {
+		throw InvalidConfigurationException("Iceberg identifier field " + std::to_string(field_id) +
+		                                    " does not exist in schema " + std::to_string(schema.schema_id));
+	}
+	for (idx_t i = 0; i + 1 < chain.size(); i++) {
+		auto &ancestor = *chain[i];
+		if (!ancestor.required || ancestor.type != "struct") {
+			throw InvalidConfigurationException("Iceberg identifier field " + std::to_string(field_id) +
+			                                    " has ancestor '" + ancestor.name + "' (field " +
+			                                    std::to_string(ancestor.id) + "), which must be a required struct");
+		}
+	}
+	auto &field = *chain.back();
+	if (!field.required) {
+		throw InvalidConfigurationException("Iceberg identifier field " + std::to_string(field_id) + " ('" +
+		                                    field.name + "') must be required");
+	}
+	auto &type = field.type;
+	if (type == "struct" || type == "list" || type == "map" || type == "variant" || type == "float" ||
+	    type == "double" || type == "unknown") {
+		throw InvalidConfigurationException("Iceberg identifier field " + std::to_string(field_id) + " ('" +
+		                                    field.name + "') cannot have type " + TypeText(field));
+	}
+}
+
 IcebergSchema ParseSchema(yyjson_val *schema) {
 	IcebergSchema result;
 	result.schema_id = static_cast<int32_t>(GetOptInt(schema, "schema-id").value_or(0));
@@ -469,6 +542,9 @@ IcebergSchema ParseSchema(yyjson_val *schema) {
 		if (yyjson_is_int(identifier)) {
 			result.identifier_field_ids.push_back(static_cast<int32_t>(yyjson_get_sint(identifier)));
 		}
+	}
+	for (auto field_id : result.identifier_field_ids) {
+		ValidateIdentifierField(result, field_id);
 	}
 	// Column names only differing in case are duplicates to DuckDB: the later
 	// ones get a suffix
