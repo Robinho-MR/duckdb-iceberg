@@ -841,6 +841,15 @@ public:
 	std::atomic<idx_t> count {0};
 };
 
+struct IcebergFileChanges;
+//! See IcebergRestTransaction::planned_overwrites
+struct IcebergPlannedOverwrite {
+	std::optional<int64_t> snapshot_id;
+	//! The static values the files were found for
+	std::string clause;
+	std::shared_ptr<IcebergFileChanges> changes;
+};
+
 class IcebergRestTransaction : public VirtualCatalogTransaction {
 public:
 	explicit IcebergRestTransaction(IcebergRestDatabase &database) : database(database) {
@@ -942,6 +951,9 @@ public:
 	    schema_properties;
 	//! The changes of the statement running, by table
 	std::map<TableKey, IcebergStatementChanges> statement_changes;
+	//! The files a static INSERT OVERWRITE replaces, found when it was planned, by table: its execution takes them
+	//! while the table is at the same snapshot
+	std::map<TableKey, IcebergPlannedOverwrite> planned_overwrites;
 	//! The statement of the connection that first loaded each table in the transaction
 	std::map<TableKey, idx_t> first_load_statement;
 	//! The tables iceberg_expire_snapshots pinned: an expiration may follow only its own first access
@@ -3990,6 +4002,60 @@ struct IcebergOverwriteCollector {
 		return MatchPartitionValues(manifest, file, nullptr) == OverwriteMatch::MUST;
 	}
 
+	//! Whether a manifest of the snapshot can hold a replaced file, by its file counts and partition summaries
+	bool MayHoldReplacedFiles(Connection &connection, const IcebergManifest &manifest) const {
+		if (manifest.added_files_count && manifest.existing_files_count && *manifest.added_files_count == 0 &&
+		    *manifest.existing_files_count == 0) {
+			// only files that an earlier snapshot removed
+			return false;
+		}
+		if (replace_all) {
+			return true;
+		}
+		if (by_partition) {
+			return manifest.partition_spec_id == write.spec.spec_id;
+		}
+		auto &factory = context.GetFactory();
+		auto &spec = metadata.GetPartitionSpec(manifest.partition_spec_id);
+		for (auto &static_value : clause.static_values) {
+			auto &column = write.schema.columns[static_value.first];
+			for (idx_t i = 0; i < spec.fields.size() && i < manifest.partitions.size(); i++) {
+				if (spec.fields[i].transform != "identity" || spec.fields[i].source_id != column.id) {
+					continue;
+				}
+				auto &summary = manifest.partitions[i];
+				if (static_value.second.IsNull()) {
+					if (!summary.contains_null) {
+						return false;
+					}
+					continue;
+				}
+				std::optional<std::string> low, high;
+				if (summary.lower_bound) {
+					low = DecodeIcebergPruningBound(factory, column, *summary.lower_bound, false);
+				}
+				if (summary.upper_bound) {
+					high = DecodeIcebergPruningBound(factory, column, *summary.upper_bound, true);
+				}
+				if (!low && !high) {
+					continue;
+				}
+				auto type = DuckDBTypeSQLWithoutCrs(column);
+				auto value = "CAST(" + static_value.second.ToSQLString() + " AS " + type + ")";
+				auto bound = [&](const std::optional<std::string> &text) {
+					return text ? "CAST(" + SQLString(*text) + " AS " + type + ")" : std::string("NULL::" + type);
+				};
+				auto rows =
+				    FetchAll(connection.Execute("SELECT coalesce(" + bound(low) + " > " + value +
+				                                ", false) OR coalesce(" + bound(high) + " < " + value + ", false)"));
+				if (rows.at(0)[0].Get<bool>()) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
 	//! The files of the current snapshot the overwrite removes, data files first: which delete files go depends on
 	//! them
 	void Collect(IcebergFileChanges &changes) {
@@ -4001,9 +4067,14 @@ struct IcebergOverwriteCollector {
 		if (by_partition && replaced_partitions.empty()) {
 			return;
 		}
-		changes.manifests = std::make_shared<std::vector<IcebergManifestWithEntries>>(
-		    ReadSnapshotManifests(context, table, *current, options));
 		auto connection = context.ConnectInTransaction();
+		// only the manifests that can hold a replaced file are read
+		changes.manifests = std::make_shared<std::vector<IcebergManifestWithEntries>>();
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *current, options)) {
+			if (MayHoldReplacedFiles(connection, manifest)) {
+				changes.manifests->push_back(ReadManifestWithEntries(context, table, std::move(manifest), options));
+			}
+		}
 		std::set<std::string> replaced_data_files;
 		for (auto content : {ManifestContent::DATA, ManifestContent::DELETES}) {
 			for (auto &manifest : *changes.manifests) {
@@ -4031,6 +4102,15 @@ struct IcebergOverwriteCollector {
 	}
 };
 
+//! The static values of a PARTITION clause, to match a planned overwrite with its execution
+std::string OverwriteClauseKey(const IcebergOverwriteClause &clause) {
+	std::string key;
+	for (auto &static_value : clause.static_values) {
+		key += std::to_string(static_value.first) + "=" + static_value.second.ToSQLString() + ";";
+	}
+	return key;
+}
+
 //! An INSERT OVERWRITE: one snapshot adds the written files and removes the ones they replace
 class IcebergRestOverwrite : public IcebergRestInsert {
 public:
@@ -4043,9 +4123,23 @@ public:
 		if (dynamic || clause.static_values.empty()) {
 			return;
 		}
+		TableKey key(table.GetRestSchema().encoded, table.name);
 		std::lock_guard<std::mutex> update_guard(transaction.update_lock);
-		auto state = transaction.GetState(TableKey(table.GetRestSchema().encoded, table.name), table.loaded);
+		auto state = transaction.GetState(key, table.loaded);
 		planned_snapshot_id = state->table.metadata.current_snapshot_id;
+		{
+			// the files found when the statement was planned serve while the table is at the same snapshot
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			auto found = transaction.planned_overwrites.find(key);
+			if (found != transaction.planned_overwrites.end()) {
+				auto entry = std::move(found->second);
+				transaction.planned_overwrites.erase(found);
+				if (entry.snapshot_id == planned_snapshot_id && entry.clause == OverwriteClauseKey(clause)) {
+					planned = std::move(*entry.changes);
+					return;
+				}
+			}
+		}
 		planned.emplace();
 		IcebergOverwriteCollector(context, state->table, table.options, clause, false, {}).Collect(*planned);
 	}
@@ -4095,7 +4189,19 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 	auto write = TableWrite(metadata);
 	if (input.IsOverwrite()) {
 		// checked as the original checks it, so that EXPLAIN reports it too
-		ResolveOverwriteClause(input, write, name);
+		auto clause = ResolveOverwriteClause(input, write, name);
+		if (!clause.static_values.empty() && !DynamicOverwrite(input.GetContext())) {
+			// as the original, the files static values replace are found when the statement is planned
+			auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+			TableKey key(GetRestSchema().encoded, name);
+			std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+			auto state = transaction.GetState(key, loaded);
+			auto changes = std::make_shared<IcebergFileChanges>();
+			IcebergOverwriteCollector(input.GetContext(), state->table, options, clause, false, {}).Collect(*changes);
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			transaction.planned_overwrites[key] = {state->table.metadata.current_snapshot_id,
+			                                       OverwriteClauseKey(clause), std::move(changes)};
+		}
 	}
 	PlanWrite(input, write.schema, write.spec, write.properties, DataDirectory(metadata), false);
 	if (!write.order_by.empty()) {
