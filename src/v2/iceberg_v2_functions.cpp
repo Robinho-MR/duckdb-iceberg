@@ -157,6 +157,35 @@ std::string HexBytes(const std::string &bytes, idx_t begin, idx_t end) {
 }
 
 //! The text of a bound in the binary single-value serialization of an Iceberg primitive type
+//! As the original's iceberg_column_stats: a corner of the box both bounds give. x and y are always shown; a z or m
+//! axis only when both of its bounds are finite, else null
+std::optional<std::string> GeometryCornerJson(Factory &factory, const std::string &lower, const std::string &upper,
+                                              bool lower_corner) {
+	auto decode = [](const std::string &bytes, std::vector<double> &axes) {
+		auto count = bytes.size() / sizeof(double);
+		if (count < 2 || count > 4 || bytes.size() % sizeof(double) != 0) {
+			return false;
+		}
+		for (idx_t i = 0; i < count; i++) {
+			axes.push_back(ReadLittleEndian<double>(bytes.substr(i * sizeof(double), sizeof(double))));
+		}
+		return true;
+	};
+	std::vector<double> low, high;
+	if (!decode(lower, low) || !decode(upper, high)) {
+		return std::nullopt;
+	}
+	auto number = [&](idx_t axis, bool optional_axis) -> std::string {
+		bool present = axis < low.size() && axis < high.size();
+		if (!present || (optional_axis && (!std::isfinite(low[axis]) || !std::isfinite(high[axis])))) {
+			return "null";
+		}
+		return Value::Create(factory, lower_corner ? low[axis] : high[axis]).ToText();
+	};
+	return "{\"bbox_x\":" + number(0, false) + ",\"bbox_y\":" + number(1, false) + ",\"bbox_z\":" + number(2, true) +
+	       ",\"bbox_m\":" + number(3, true) + "}";
+}
+
 std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &column, const std::string &bytes) {
 	auto &type = column.type;
 	if (StartsWith(type, "geometry")) {
@@ -296,9 +325,17 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 						}
 						// a string bound a writer cut inside a character is repaired as the scan reads it: an upper
 						// bound rounds its last code point up
-						auto text = field.type == "string"
-						                ? DecodeIcebergPruningBound(factory, field, found->second, upper)
-						                : DecodeBound(factory, field, found->second);
+						std::optional<std::string> text;
+						auto lower_found = file.lower_bounds.find(field.id);
+						auto upper_found = file.upper_bounds.find(field.id);
+						if (field.type == "string") {
+							text = DecodeIcebergPruningBound(factory, field, found->second, upper);
+						} else if (StartsWith(field.type, "geometry") && lower_found != file.lower_bounds.end() &&
+						           upper_found != file.upper_bounds.end()) {
+							text = GeometryCornerJson(factory, lower_found->second, upper_found->second, !upper);
+						} else {
+							text = DecodeBound(factory, field, found->second);
+						}
 						return text ? SQLString(*text) : std::string("NULL");
 					};
 					rows.push_back({SQLString(EntryStatusToString(entry.status)),
