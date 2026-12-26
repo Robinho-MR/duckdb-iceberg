@@ -2843,11 +2843,12 @@ void PlanWrite(ModifyPlanInput &input, const IcebergSchema &schema, const Iceber
 		}
 		input.SetWriteOption("SHREDDING", Value::CreateStruct(factory, unshredded));
 	}
-	auto has_fixed = std::any_of(schema.columns.begin(), schema.columns.end(),
-	                             [](const IcebergColumn &column) { return HasFixed(column); });
+	auto needs_columns = std::any_of(schema.columns.begin(), schema.columns.end(), [](const IcebergColumn &column) {
+		return HasFixed(column) || HasDefaultCrsGeography(column);
+	});
 	if (partitioned) {
 		PlanPartitionedWrite(input, schema, spec, cast);
-	} else if (cast || has_fixed) {
+	} else if (cast || needs_columns) {
 		for (auto &column : schema.columns) {
 			input.AddWriteColumn(column.name, WriteColumnSQL(column, cast));
 		}

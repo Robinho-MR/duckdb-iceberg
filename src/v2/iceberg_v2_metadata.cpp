@@ -760,12 +760,13 @@ IcebergPrimitive ParseIcebergPrimitive(const std::string &type) {
 	throw InvalidConfigurationException("Unrecognized primitive type: " + type);
 }
 
-//! The SQL of a field's type; with `keep_crs`, nothing for a coordinate system SQL can't spell
-std::optional<std::string> TypeSQL(const IcebergColumn &column, bool keep_crs) {
+//! The SQL of a field's type; with `keep_crs`, nothing for a coordinate system SQL can't spell. With `written`, the
+//! type the field is written to a data file with
+std::optional<std::string> TypeSQL(const IcebergColumn &column, bool keep_crs, bool written = false) {
 	if (column.type == "struct") {
 		std::string children;
 		for (auto &child : column.children) {
-			auto child_sql = TypeSQL(child, keep_crs);
+			auto child_sql = TypeSQL(child, keep_crs, written);
 			if (!child_sql) {
 				return std::nullopt;
 			}
@@ -774,12 +775,12 @@ std::optional<std::string> TypeSQL(const IcebergColumn &column, bool keep_crs) {
 		return "STRUCT(" + children + ")";
 	}
 	if (column.type == "list") {
-		auto element = TypeSQL(column.children[0], keep_crs);
+		auto element = TypeSQL(column.children[0], keep_crs, written);
 		return element ? std::optional<std::string>(*element + "[]") : std::nullopt;
 	}
 	if (column.type == "map") {
-		auto key = TypeSQL(column.children[0], keep_crs);
-		auto value = TypeSQL(column.children[1], keep_crs);
+		auto key = TypeSQL(column.children[0], keep_crs, written);
+		auto value = TypeSQL(column.children[1], keep_crs, written);
 		if (!key || !value) {
 			return std::nullopt;
 		}
@@ -787,6 +788,11 @@ std::optional<std::string> TypeSQL(const IcebergColumn &column, bool keep_crs) {
 	}
 	auto primitive = ParseIcebergPrimitive(column.type);
 	if (primitive.crs.empty()) {
+		return primitive.sql;
+	}
+	if (written && primitive.id == LogicalTypeId::GEOGRAPHY && primitive.crs == "OGC:CRS84") {
+		// as the original (iceberg_copy_options.cpp:103): Parquet defines an omitted CRS as OGC:CRS84, and Iceberg
+		// Java compares explicit CRS strings, so an expanded PROJJSON definition of CRS84 would not match the schema
 		return primitive.sql;
 	}
 	if (primitive.crs_builtin) {
@@ -863,6 +869,35 @@ std::optional<std::string> DuckDBTypeSQL(const IcebergColumn &column) {
 
 std::string DuckDBTypeSQLWithoutCrs(const IcebergColumn &column) {
 	return *TypeSQL(column, false);
+}
+
+std::optional<std::string> WrittenTypeSQL(const IcebergColumn &column) {
+	return TypeSQL(column, true, true);
+}
+
+bool HasDefaultCrsGeography(const IcebergColumn &column) {
+	if (StartsWith(column.type, "geography")) {
+		return ParseIcebergPrimitive(column.type).crs == "OGC:CRS84";
+	}
+	for (auto &child : column.children) {
+		if (HasDefaultCrsGeography(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+std::string CanonicalPrimitiveType(const std::string &type) {
+	if (!StartsWith(type, "geometry") && !StartsWith(type, "geography")) {
+		return type;
+	}
+	// as the original, which parses the type it creates (iceberg_create_table_request.cpp:56-58) and writes it back
+	// (iceberg_type.cpp:75-87): a CRS DuckDB ships is spelled as DuckDB spells it, an omitted one is OGC:CRS84
+	auto primitive = ParseIcebergPrimitive(type);
+	if (primitive.id == LogicalTypeId::GEOGRAPHY) {
+		return "geography(" + primitive.crs + ", spherical)";
+	}
+	return "geometry(" + primitive.crs + ")";
 }
 
 namespace {

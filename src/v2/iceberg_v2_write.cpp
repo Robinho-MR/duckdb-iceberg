@@ -109,6 +109,12 @@ TypeMapping MapPrimitive(const LogicalType &type) {
 		// Iceberg names the coordinate system by its identifier, also for a full PROJJSON definition
 		return {"geometry(" + std::string(*identifier) + ")", 3};
 	}
+	case LogicalTypeId::GEOGRAPHY: {
+		// as the original (iceberg_type.cpp:82-87): DuckDB's GEOGRAPHY has spherical edges, the Iceberg default, but
+		// both the coordinate system and the algorithm are written out, as Spark writes them
+		auto identifier = type.GetCrsIdentifier();
+		return {"geography(" + (identifier ? std::string(*identifier) : std::string("OGC:CRS84")) + ", spherical)", 3};
+	}
 	default:
 		// the type name without its parameters, e.g. ENUM
 		auto name = type.ToText();
@@ -192,7 +198,7 @@ std::string FieldTypeJSON(const IcebergColumn &column) {
 		       ", \"value-id\": " + std::to_string(value.id) + ", \"value\": " + FieldTypeJSON(value) +
 		       ", \"value-required\": " + (value.required ? "true" : "false") + "}";
 	}
-	return JsonQuote(column.type);
+	return JsonQuote(CanonicalPrimitiveType(column.type));
 }
 
 std::string ColumnFieldIds(const IcebergColumn &column) {
@@ -1430,7 +1436,9 @@ IcebergColumn FixedAsBinary(IcebergColumn column) {
 std::string WriteColumnSQL(const IcebergColumn &column, bool cast) {
 	auto name = SQLIdentifier(column.name);
 	// a type SQL can't spell is the one the rows already have
-	auto type = DuckDBTypeSQL(column);
+	auto type = WrittenTypeSQL(column);
+	// a geography in OGC:CRS84 is always written without its coordinate system
+	cast = cast || HasDefaultCrsGeography(column);
 	if (type && HasFixed(column)) {
 		// as the original, a fixed value is cast to BLOB and back, which checks its length: a conversion of a nested
 		// value, e.g. from JSON, builds the fixed values of its children without that cast

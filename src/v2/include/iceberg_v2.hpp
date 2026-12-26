@@ -291,6 +291,12 @@ LogicalType DuckDBType(Factory &factory, const IcebergColumn &column);
 std::optional<std::string> DuckDBTypeSQL(const IcebergColumn &column);
 //! `DuckDBTypeSQL`, with a coordinate system SQL can't spell left out, for a query that writes no file
 std::string DuckDBTypeSQLWithoutCrs(const IcebergColumn &column);
+//! `DuckDBTypeSQL` of the type a field is written to a data file with
+std::optional<std::string> WrittenTypeSQL(const IcebergColumn &column);
+//! Whether the field or one of its children is a geography in OGC:CRS84
+bool HasDefaultCrsGeography(const IcebergColumn &column);
+//! A primitive Iceberg type as a schema written by DuckDB spells it
+std::string CanonicalPrimitiveType(const std::string &type);
 
 //===--------------------------------------------------------------------===//
 // Manifests
