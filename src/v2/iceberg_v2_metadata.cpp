@@ -1091,7 +1091,7 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	                 "current-schema-id", "default-spec-id"}) {
 		auto value = GetOptInt(root, key);
 		if (value && *value < 0) {
-			throw InvalidConfigurationException(std::string("Iceberg metadata has a negative ") + key);
+			throw InvalidConfigurationException(std::string("Iceberg metadata has a negative '") + key + "'");
 		}
 	}
 	if (metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
