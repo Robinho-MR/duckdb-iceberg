@@ -3638,11 +3638,158 @@ void IcebergRestTable::BindScan(ScanBindInput &input) {
 	iceberg_v2::BindScan(input, loaded->table, options);
 }
 
+//! The PARTITION clause of an INSERT OVERWRITE, resolved against the table it replaces rows of
+struct IcebergOverwriteClause {
+	//! The static values, by the position of their column in the schema, as values of the column
+	std::vector<std::pair<idx_t, Value>> static_values;
+};
+
+//! Whether INSERT OVERWRITE replaces the partitions that receive rows (dynamic), or the rows that match its static
+//! values (static)
+bool DynamicOverwrite(Context &context) {
+	auto option = context.GetConfig().TryGetOption("iceberg_partition_overwrite_mode");
+	return option && !option->value.IsNull() && Lower(option->value.ToText()) == "dynamic";
+}
+
+//! The scale a plain number needs to be represented exactly, ignoring trailing fractional zeros; none when the text
+//! is no plain number
+std::optional<idx_t> RequiredScale(const std::string &text) {
+	idx_t position = 0;
+	if (position < text.size() && (text[position] == '+' || text[position] == '-')) {
+		position++;
+	}
+	auto integer_start = position;
+	while (position < text.size() && text[position] >= '0' && text[position] <= '9') {
+		position++;
+	}
+	bool has_digits = position > integer_start;
+	idx_t scale = 0;
+	if (position < text.size() && text[position] == '.') {
+		auto fraction_start = ++position;
+		while (position < text.size() && text[position] >= '0' && text[position] <= '9') {
+			if (text[position] != '0') {
+				scale = position + 1 - fraction_start;
+			}
+			position++;
+		}
+		has_digits |= position > fraction_start;
+	}
+	if (!has_digits || position != text.size()) {
+		return std::nullopt;
+	}
+	return scale;
+}
+
+bool IsIntegralType(LogicalTypeId id) {
+	switch (id) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! A static PARTITION value as a value of its column, as the original: a value that rounding or truncating would
+//! change selects another partition, so it is refused
+Value CastPartitionValue(Factory &factory, const Value &value, const IcebergColumn &column) {
+	auto type = DuckDBType(factory, column);
+	auto type_name = DuckDBTypeSQL(column).value_or(std::string(type.GetName()));
+	auto refuse = [&](const std::string &reason) {
+		return BinderException("PARTITION value " + value.ToSQLString() + " cannot be used for column \"" +
+		                       column.name + "\" of type " + type_name + ": " + reason);
+	};
+	auto from_string = value.GetLogicalType().GetTypeId() == LogicalTypeId::VARCHAR;
+	std::optional<Value> result;
+	try {
+		result.emplace(value.Cast(factory, type));
+	} catch (Exception &ex) {
+		throw refuse(ex.GetRawMessage().empty() ? ex.what() : ex.GetRawMessage());
+	}
+	if (value.IsNull()) {
+		return std::move(*result);
+	}
+	auto id = type.GetTypeId();
+	bool exact;
+	if (from_string) {
+		auto text = Trim(value.ToText());
+		if (!IsIntegralType(id) && id != LogicalTypeId::DECIMAL) {
+			// the cast is how the string is read; a date takes no time of day
+			if (id == LogicalTypeId::DATE && result->ToText() != text) {
+				throw refuse("invalid date field format: \"" + text + "\", expected format is (YYYY-MM-DD)");
+			}
+			return std::move(*result);
+		}
+		auto scale = RequiredScale(text);
+		if (!scale) {
+			throw refuse("a number for this column is written as digits with an optional fraction");
+		}
+		exact = *scale <= (id == LogicalTypeId::DECIMAL ? type.GetDecimalScale() : 0);
+	} else {
+		try {
+			exact = result->Cast(factory, value.GetLogicalType()).ToSQLString() == value.ToSQLString();
+		} catch (Exception &) {
+			exact = false;
+		}
+	}
+	if (!exact) {
+		throw refuse("the value does not fit the type exactly");
+	}
+	return std::move(*result);
+}
+
+//! The column of an entry of the PARTITION clause, by its position in the schema: identity partition columns only
+idx_t ResolveOverwriteColumn(const IcebergTableWrite &write, const std::string &table_name,
+                             const std::string &column_name) {
+	for (idx_t index = 0; index < write.schema.columns.size(); index++) {
+		auto &column = write.schema.columns[index];
+		if (Lower(column.name) != Lower(column_name)) {
+			continue;
+		}
+		for (auto &field : write.spec.fields) {
+			if (field.transform == "identity" && field.source_id == column.id) {
+				return index;
+			}
+		}
+		break;
+	}
+	// a partition value a transform computes, such as day(ts), cannot be given for the source column
+	throw BinderException("PARTITION clause names \"" + column_name +
+	                      "\", which is not an identity partition column of table \"" + table_name + "\"");
+}
+
+template <class INPUT>
+IcebergOverwriteClause ResolveOverwriteClause(INPUT &input, const IcebergTableWrite &write,
+                                              const std::string &table_name) {
+	auto &factory = input.GetContext().GetFactory();
+	IcebergOverwriteClause result;
+	for (auto &entry : input.GetOverwriteEntries()) {
+		auto index = ResolveOverwriteColumn(write, table_name, entry.name);
+		if (entry.value) {
+			auto &column = write.schema.columns[index];
+			result.static_values.emplace_back(index, CastPartitionValue(factory, *entry.value, column));
+		}
+	}
+	return result;
+}
+
 void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 	VerifyEncryption(*loaded, name, true);
 	auto &metadata = loaded->table.metadata;
 	CheckWritable(metadata, name);
 	auto write = TableWrite(metadata);
+	if (input.IsOverwrite()) {
+		// checked as the original checks it, so that EXPLAIN reports it too
+		ResolveOverwriteClause(input, write, name);
+	}
 	PlanWrite(input, write.schema, write.spec, write.properties, DataDirectory(metadata), false);
 	if (!write.order_by.empty()) {
 		input.SetOrderBy(write.order_by);
@@ -3723,6 +3870,9 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	}
 	if (!input.WritesFiles()) {
 		throw InternalException("An insert into the Iceberg table '" + name + "' was planned without a write stage");
+	}
+	if (input.IsOverwrite()) {
+		throw NotImplementedException("INSERT OVERWRITE into Iceberg tables is not yet supported");
 	}
 	auto &metadata = loaded->table.metadata;
 	CheckWritable(metadata, name);
@@ -11013,6 +11163,7 @@ void RegisterCatalog(Extension &extension, Factory &factory) {
 
 	auto catalog = VirtualCatalog::Create<IcebergRestDatabase>(factory, "iceberg");
 	catalog.SetTimeTravel(true);
+	catalog.SetInsertOverwrite(true);
 	// a namespace of several levels is a nested schema path, as `my_lake.parent.child.t`
 	catalog.SetNestedSchemas(true);
 	// the alter and comment callbacks report the original's messages for alterations that do not apply
