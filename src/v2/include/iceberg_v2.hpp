@@ -538,12 +538,12 @@ std::vector<IcebergRootManifestRow> ReadRootManifestRows(Context &context, const
                                                          const IcebergSnapshot &snapshot);
 std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
                                                       const IcebergSnapshot &snapshot, const IcebergOptions &options,
-                                                      IcebergManifestListCache *lists = nullptr);
+                                                      IcebergManifestListCache *lists = nullptr,
+                                                      Connection *connection = nullptr);
 //! The rows of the manifest list of a snapshot, read once while `lists` holds them
-std::shared_ptr<const IcebergNamedRows> ReadManifestListRows(Context &context, const IcebergResolvedTable &table,
-                                                             const IcebergSnapshot &snapshot,
-                                                             const IcebergOptions &options,
-                                                             IcebergManifestListCache *lists);
+std::shared_ptr<const IcebergNamedRows>
+ReadManifestListRows(Context &context, const IcebergResolvedTable &table, const IcebergSnapshot &snapshot,
+                     const IcebergOptions &options, IcebergManifestListCache *lists, Connection *connection = nullptr);
 //! Reads the manifest list and the manifests of a snapshot
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,
@@ -825,7 +825,7 @@ struct IcebergV4RootWritten {
 };
 
 //! Writes the root manifest of a V4 append and the leaves it spills to; `created` gets each path before it is written
-IcebergV4RootWritten WriteV4RootManifest(Context &context, const IcebergV4RootInput &input,
+IcebergV4RootWritten WriteV4RootManifest(Context &context, Connection &connection, const IcebergV4RootInput &input,
                                          std::vector<std::string> &created);
 
 //! A data file written, as a manifest entry records it

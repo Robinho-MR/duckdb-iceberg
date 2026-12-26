@@ -154,11 +154,15 @@ bool SamePartitionSpecFields(const IcebergPartitionSpec &a, const IcebergPartiti
 //! A v1 manifest may lack 'format-version' and 'partition-spec-id': it is read with the spec of the table whose fields
 //! match its own 'partition-spec', normally the spec the manifest list records for it
 void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadata, const std::string &path,
-                           IcebergManifest &manifest) {
-	auto connection = context.ConnectInTransaction();
+                           IcebergManifest &manifest, Connection *connection = nullptr) {
+	std::optional<Connection> own;
+	if (!connection) {
+		own.emplace(context.ConnectInTransaction());
+		connection = &*own;
+	}
 	std::map<std::string, std::string> keys;
 	for (auto &row : FetchAll(
-	         connection.Execute("SELECT key::VARCHAR, value::VARCHAR FROM avro_metadata(" + SQLString(path) + ")"))) {
+	         connection->Execute("SELECT key::VARCHAR, value::VARCHAR FROM avro_metadata(" + SQLString(path) + ")"))) {
 		if (!row[0].IsNull() && !row[1].IsNull()) {
 			keys[row[0].ToText()] = row[1].ToText();
 		}
@@ -222,7 +226,8 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 
 std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergResolvedTable &table,
                                               const IcebergSnapshot &snapshot, const IcebergOptions &options,
-                                              IcebergManifestListCache *lists = nullptr) {
+                                              IcebergManifestListCache *lists = nullptr,
+                                              Connection *connection = nullptr) {
 	auto &metadata = table.metadata;
 	std::vector<IcebergManifest> result;
 	if (!snapshot.manifests.empty()) {
@@ -232,12 +237,13 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 			manifest.manifest_path = path;
 			manifest.partition_spec_id = metadata.default_spec_id;
 			manifest.added_snapshot_id = snapshot.snapshot_id;
-			ResolveV1ManifestSpec(context, metadata, options.ResolvePath(table.table_location, path), manifest);
+			ResolveV1ManifestSpec(context, metadata, options.ResolvePath(table.table_location, path), manifest,
+			                      connection);
 			result.push_back(std::move(manifest));
 		}
 		return result;
 	}
-	auto list = ReadManifestListRows(context, table, snapshot, options, lists);
+	auto list = ReadManifestListRows(context, table, snapshot, options, lists, connection);
 	auto &rows = *list;
 	auto path_column = rows.Find("manifest_path");
 	if (!path_column) {
@@ -302,7 +308,7 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		// a v1 list, or any list of a v1 table, is checked against the table's format version
 		if (!rows.Find("sequence_number") || metadata.format_version < 2) {
 			ResolveV1ManifestSpec(context, metadata, options.ResolvePath(table.table_location, manifest.manifest_path),
-			                      manifest);
+			                      manifest, connection);
 		}
 		result.push_back(std::move(manifest));
 	}
@@ -1325,8 +1331,14 @@ FieldSchema ToFieldSchema(const ParquetSchemaNode &node) {
 }
 
 //! Reads the header and the entries of a Parquet manifest in physical order
-ParsedV4Manifest ReadParquetManifest(Context &context, const std::string &path, bool root) {
-	auto connection = context.ConnectInTransaction();
+ParsedV4Manifest ReadParquetManifest(Context &context, const std::string &path, bool root,
+                                     Connection *connection_p = nullptr) {
+	std::optional<Connection> own;
+	if (!connection_p) {
+		own.emplace(context.ConnectInTransaction());
+		connection_p = &*own;
+	}
+	auto &connection = *connection_p;
 	ParsedV4Manifest result;
 	std::optional<int32_t> schema_id, version;
 	for (auto &row : FetchAll(connection.Execute("SELECT key::VARCHAR, value::VARCHAR FROM parquet_kv_metadata(" +
@@ -2089,7 +2101,7 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 std::shared_ptr<const IcebergNamedRows> ReadManifestListRows(Context &context, const IcebergResolvedTable &table,
                                                              const IcebergSnapshot &snapshot,
                                                              const IcebergOptions &options,
-                                                             IcebergManifestListCache *lists) {
+                                                             IcebergManifestListCache *lists, Connection *connection) {
 	if (snapshot.manifest_list.empty()) {
 		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
 	}
@@ -2099,7 +2111,7 @@ std::shared_ptr<const IcebergNamedRows> ReadManifestListRows(Context &context, c
 		}
 	}
 	auto rows = std::make_shared<const IcebergNamedRows>(
-	    ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list), nullptr, true));
+	    ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list), connection, true));
 	if (lists) {
 		lists->Put(snapshot.manifest_list, rows);
 	}
@@ -2108,11 +2120,11 @@ std::shared_ptr<const IcebergNamedRows> ReadManifestListRows(Context &context, c
 
 std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
                                                       const IcebergSnapshot &snapshot, const IcebergOptions &options,
-                                                      IcebergManifestListCache *lists) {
+                                                      IcebergManifestListCache *lists, Connection *connection) {
 	if (snapshot.root_manifest) {
 		return ReadRootManifestList(context, table, snapshot);
 	}
-	return ReadManifestList(context, table, snapshot, options, lists);
+	return ReadManifestList(context, table, snapshot, options, lists, connection);
 }
 
 IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
@@ -2525,9 +2537,10 @@ std::optional<int32_t> ColumnIdFromStatsId(int32_t base) {
 
 class V4ManifestWriter {
 public:
-	V4ManifestWriter(Context &context, const IcebergV4RootInput &input, std::vector<std::string> &created)
+	V4ManifestWriter(Context &context, Connection &connection, const IcebergV4RootInput &input,
+	                 std::vector<std::string> &created)
 	    : context(context), factory(context.GetFactory()), input(input), metadata(*input.metadata), write(*input.write),
-	      created(created), connection(context.ConnectInTransaction()) {
+	      created(created), connection(connection) {
 	}
 
 	IcebergV4RootWritten Write();
@@ -2560,7 +2573,8 @@ private:
 	const IcebergTableMetadata &metadata;
 	const IcebergTableWrite &write;
 	std::vector<std::string> &created;
-	Connection connection;
+	//! Also at commit, which has no transaction to read in
+	Connection &connection;
 	std::vector<ParentColumn> parent_columns;
 	std::unordered_map<int32_t, idx_t> parent_index;
 	ParsedV4Manifest parent;
@@ -2614,7 +2628,7 @@ void V4ManifestWriter::ReadParent() {
 		return;
 	}
 	auto &path = *input.parent_root;
-	parent = ReadParquetManifest(context, path, true);
+	parent = ReadParquetManifest(context, path, true, &connection);
 	(void)metadata.GetSchema(parent.schema_id);
 	auto schema_rows = FetchAll(connection.Execute(
 	    "SELECT num_children, field_id, converted_type::VARCHAR, logical_type::VARCHAR, repetition_type::VARCHAR, "
@@ -3199,9 +3213,9 @@ IcebergV4RootWritten V4ManifestWriter::Write() {
 
 } // namespace
 
-IcebergV4RootWritten WriteV4RootManifest(Context &context, const IcebergV4RootInput &input,
+IcebergV4RootWritten WriteV4RootManifest(Context &context, Connection &connection, const IcebergV4RootInput &input,
                                          std::vector<std::string> &created) {
-	return V4ManifestWriter(context, input, created).Write();
+	return V4ManifestWriter(context, connection, input, created).Write();
 }
 
 } // namespace iceberg_v2

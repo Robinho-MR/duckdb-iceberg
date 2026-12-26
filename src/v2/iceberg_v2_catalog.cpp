@@ -4557,7 +4557,8 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 			throw NotImplementedException("Unsupported snapshot operation for Iceberg V4");
 		}
 		if (current && !current->root_manifest) {
-			legacy_manifests = ReadSnapshotManifestList(context, table, *current, IcebergOptions());
+			legacy_manifests =
+			    ReadSnapshotManifestList(context, table, *current, IcebergOptions(), nullptr, &connection);
 			for (auto &manifest : legacy_manifests) {
 				if (manifest.content != ManifestContent::DATA) {
 					continue;
@@ -4711,7 +4712,7 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 			root.max_inlined_data_files = setting->value.Get<uint64_t>();
 		}
 		staged.v4_written.clear();
-		auto written = WriteV4RootManifest(context, root, staged.v4_written);
+		auto written = WriteV4RootManifest(context, connection, root, staged.v4_written);
 		snapshot.root_manifest = RelativizeLocation(metadata.location, written.path);
 		snapshot.root_size_in_bytes = written.size;
 		staged.manifest_list = written.path;
