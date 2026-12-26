@@ -264,6 +264,9 @@ void SignRequest(HttpRequest &request, const AwsCredentials &credentials, const 
 	for (auto &header : request.headers) {
 		auto name = Lower(header.first);
 		// as the original (catalog/rest/storage/aws.cpp), the access delegation header is signed too
+		if (name == "x-iceberg-access-delegation") {
+			header.first = "X-Iceberg-Access-Delegation";
+		}
 		if (StartsWith(name, "x-amz-") || (name == "x-iceberg-access-delegation" && !header.second.empty())) {
 			signed_headers[name] = header.second;
 		}
