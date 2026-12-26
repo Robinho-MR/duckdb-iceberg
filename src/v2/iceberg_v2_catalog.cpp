@@ -8609,17 +8609,32 @@ std::string S3Bucket(const std::string &path) {
 
 //! The secret DuckDB's S3 file system would use for a path, in its type precedence (orphan_scanner.cpp
 //! LookupStorageSecret)
-std::optional<Secret> LookupStorageSecret(Context &context, const std::string &path) {
+//! `committed`: look up in that connection instead, which sees only committed secrets
+std::optional<Secret> LookupStorageSecret(Context &context, const std::string &path,
+                                          const Connection *committed = nullptr) {
+	auto lookup = [&](const char *type) {
+		return committed ? committed->LookupSecret(path, type) : context.LookupSecret(path, type);
+	};
 	for (auto type : {"s3", "r2", "gcs", "aws"}) {
-		if (auto secret = context.LookupSecret(path, type)) {
+		if (auto secret = lookup(type)) {
 			return secret;
 		}
 	}
 	auto merge = context.GetConfig().TryGetOption("merge_http_secret_into_s3_request");
 	if (!merge || merge->value.IsNull() || merge->value.Get<bool>()) {
-		return context.LookupSecret(path, "http");
+		return lookup("http");
 	}
 	return std::nullopt;
+}
+
+//! Whether two lookups chose the same secret: compared by identity, as secret values are redacted
+bool SameSecretIdentity(const std::optional<Secret> &left, const std::optional<Secret> &right) {
+	if (!left || !right) {
+		return !left && !right;
+	}
+	return left->GetName() == right->GetName() && left->GetType() == right->GetType() &&
+	       left->GetProvider() == right->GetProvider() && left->GetStorage() == right->GetStorage() &&
+	       left->GetPersistType() == right->GetPersistType() && left->GetScopes() == right->GetScopes();
 }
 
 bool SameSecretValue(const std::optional<Value> &a, const std::optional<Value> &b) {
@@ -8682,7 +8697,9 @@ struct OrphanS3Routes {
 			    "iceberg_remove_orphan_files requires an S3 scan prefix without glob characters");
 		}
 		scan_prefix = EndsWith(scan_root, "/") ? scan_root : scan_root + "/";
-		scan_secret = LookupStorageSecret(context, scan_prefix + "**");
+		// as the original's private connection: the transaction must not change which secret a path uses
+		committed.emplace(context.Connect());
+		scan_secret = ResolveStorageSecret(scan_prefix + "**");
 		if (scan_secret) {
 			auto scopes = scan_secret->GetScopes();
 			bool covers = scopes.empty();
@@ -8697,16 +8714,24 @@ struct OrphanS3Routes {
 		RequireSameRoute(scan_prefix);
 		// within the listing prefix, the selected secret can change only at a narrower scope
 		std::set<std::string> scopes;
+		auto add_scope = [&](const std::string &scope) {
+			if (scope.size() > scan_prefix.size() && StartsWith(scope, scan_prefix)) {
+				scopes.insert(scope);
+			}
+		};
 		for (auto &secret : context.ListSecrets()) {
 			auto type = Lower(secret.GetType());
 			if (type != "s3" && type != "r2" && type != "gcs" && type != "aws" && type != "http") {
 				continue;
 			}
 			for (auto &scope : secret.GetScopes()) {
-				if (scope.size() > scan_prefix.size() && StartsWith(scope, scan_prefix)) {
-					scopes.insert(scope);
-				}
+				add_scope(scope);
 			}
+		}
+		// a secret the transaction dropped still selects the route outside it
+		for (auto &row : FetchAll(committed->Execute("SELECT unnest(scope) FROM duckdb_secrets() WHERE lower(type) IN "
+		                                             "('s3', 'r2', 'gcs', 'aws', 'http')"))) {
+			add_scope(GetText(row[0]));
 		}
 		for (auto &scope : scopes) {
 			RequireSameRoute(scope);
@@ -8739,8 +8764,20 @@ struct OrphanS3Routes {
 	}
 
 private:
+	//! (OrphanPathNormalizer::ResolveStorageSecret)
+	std::optional<Secret> ResolveStorageSecret(const std::string &path) const {
+		auto selected = LookupStorageSecret(context, path);
+		// the original hands its private connection the vended credentials too, so they always match
+		auto vended =
+		    selected && selected->GetProvider() == "iceberg" && StartsWith(selected->GetName(), "__internal_iceberg_");
+		if (committed && !vended && !SameSecretIdentity(selected, LookupStorageSecret(context, path, &*committed))) {
+			throw TransactionError("Storage credentials changed before orphan cleanup");
+		}
+		return selected;
+	}
+
 	void RequireSameRoute(const std::string &path) const {
-		if (!SameStorageSecretRoute(scan_secret, LookupStorageSecret(context, path))) {
+		if (!SameStorageSecretRoute(scan_secret, ResolveStorageSecret(path))) {
 			throw InvalidConfigurationException(
 			    "iceberg_remove_orphan_files cannot scan across different S3 storage routes");
 		}
@@ -8751,6 +8788,7 @@ private:
 	std::string scan_prefix;
 	std::string scan_bucket;
 	std::optional<Secret> scan_secret;
+	std::optional<Connection> committed;
 };
 
 //! `validate_file_reference`: the path is a file the metadata references, so it must name one object unambiguously
