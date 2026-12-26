@@ -243,8 +243,13 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		manifest.manifest_path = GetText(rows.rows[r][*path_column]);
 		manifest.manifest_length = RowInt(rows, r, "manifest_length").value_or(0);
 		manifest.partition_spec_id = static_cast<int32_t>(RowInt(rows, r, "partition_spec_id").value_or(0));
-		manifest.content =
-		    RowInt(rows, r, "content").value_or(0) == 1 ? ManifestContent::DELETES : ManifestContent::DATA;
+		auto content = RowInt(rows, r, "content").value_or(0);
+		if (metadata.format_version >= 2 && content != 0 && content != 1) {
+			// as the original (storage/metadata/avro/iceberg_manifest_list_reader.cpp:124-128)
+			throw InvalidConfigurationException("Manifest list entry for '" + manifest.manifest_path +
+			                                    "' has invalid content " + std::to_string(content));
+		}
+		manifest.content = content == 1 ? ManifestContent::DELETES : ManifestContent::DATA;
 		// A v1 manifest list, which a table upgraded to v2 or v3 may still
 		// reference, has no sequence numbers
 		if (rows.Find("sequence_number")) {
