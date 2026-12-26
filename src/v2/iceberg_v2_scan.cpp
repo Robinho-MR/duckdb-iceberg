@@ -534,6 +534,19 @@ std::optional<int64_t> ExactFileRowCount(const IcebergDataFile &data_file,
 	return data_file.record_count - *dv_count;
 }
 
+//! Whether a delete file may delete from a scan file by what it references, as the original's
+//! DeleteEntryMatchesDataFileReference (planning/deletes/iceberg_delete_planner.cpp:41-60): a colocated deletion
+//! vector replaces the position delete files, and a delete file that references one data file applies to it only
+bool DeleteMatchesDataFileReference(const IcebergDataFile &delete_file, const IcebergScanFile &file) {
+	if (file.deletion_vector && delete_file.content == FileContent::POSITION_DELETES &&
+	    !IsDeletionVector(delete_file)) {
+		return false;
+	}
+	auto referenced = SingleReferencedDataFile(delete_file);
+	return !referenced || DeletePathKey(*referenced, file.qualify_delete_paths) ==
+	                          DeletePathKey(file.data_file->file_path, file.qualify_delete_paths);
+}
+
 //! Sets the defaults of the reader schema of a filter query: the file's identity partition constant of a column, or,
 //! without one, its initial default when `keep_initial_defaults` and none otherwise
 void SetFilterQueryDefaults(std::vector<IcebergColumn> &columns, const std::map<int32_t, std::string> &constants,
@@ -1218,6 +1231,66 @@ std::string SourceBoundsCheck(ExpressionType type, const std::string &low, const
 	}
 }
 
+//! The delete planning work of one listing of the files of a scan, as the original's planner view counts it
+//! (planning/scan_plan/iceberg_scan_planner.cpp:34-41, 311, 501, 523): the files handed out as scan tasks, the delete
+//! entries the index lookups of their files visited, and the delete entries matched against the filters of the scan
+struct ScanDiagnostics {
+	std::atomic<idx_t> scan_tasks {0};
+	//! Guarded by the lock of the deferred deletes of the scan
+	idx_t delete_candidate_visits = 0;
+	idx_t delete_predicate_evaluations = 0;
+	//! The files whose lookups were counted, as the original resolves the deletes of a task once
+	std::set<std::string> visited_files;
+	//! The delete entries matched against the filters, by manifest path and entry, as the original caches the answers
+	std::set<std::pair<std::string, idx_t>> evaluated_entries;
+};
+
+//! Logs the delete planning work of the listings of a query's scans once the query ends, as the original logs that of a
+//! planner view with scan tasks when the view is destroyed
+class ScanDiagnosticsLog : public ContextState {
+public:
+	void OnQueryBegin(Context &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		depth++;
+	}
+	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
+		std::vector<std::shared_ptr<ScanDiagnostics>> ended;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (--depth > 0) {
+				return;
+			}
+			depth = 0;
+			ended.swap(listings);
+		}
+		for (auto &listing : ended) {
+			auto scan_tasks = listing->scan_tasks.load();
+			if (scan_tasks == 0) {
+				continue;
+			}
+			try {
+				context.Log(LogLevel::LOG_INFO,
+				            "Iceberg metadata phase=delete_planning scope=planner_view scan_tasks=" +
+				                std::to_string(scan_tasks) + " delete_candidate_visits=" +
+				                std::to_string(listing->delete_candidate_visits) + " delete_predicate_evaluations=" +
+				                std::to_string(listing->delete_predicate_evaluations),
+				            "Iceberg");
+			} catch (...) {
+			}
+		}
+	}
+	void Add(std::shared_ptr<ScanDiagnostics> listing) {
+		std::lock_guard<std::mutex> guard(lock);
+		listings.push_back(std::move(listing));
+	}
+
+private:
+	std::mutex lock;
+	//! Created within a query, which then ends
+	int64_t depth = 1;
+	std::vector<std::shared_ptr<ScanDiagnostics>> listings;
+};
+
 //! The deletes of a scan that the scan folds into the files pruning kept, as the original loads the delete manifests
 //! that a remaining data file needs once it reads the file
 struct DeferredDeletes {
@@ -1233,6 +1306,8 @@ struct DeferredDeletes {
 	idx_t filter_count = 0;
 	//! The files whose deletes are deferred, by path
 	std::map<std::string, IcebergScanFile> files;
+	//! The delete planning work of the current listing of the files
+	std::shared_ptr<ScanDiagnostics> diagnostics;
 	std::mutex lock;
 };
 
@@ -1322,6 +1397,8 @@ struct ScanData {
 	//! Whether an unfiltered scan counts the rows of a file with deletes from their metadata: for a V4 root manifest,
 	//! or a V4 table the transaction changed
 	bool exact_delete_counts = false;
+	//! Whether the listings of the files log their delete planning work, as a scan of the original's planner does
+	bool log_delete_planning = false;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -3122,6 +3199,8 @@ struct ScanState {
 	bool read_manifests = false;
 	std::vector<IcebergScanFile> files;
 	std::vector<std::pair<std::string, int32_t>> mapped_field_ids;
+	//! The delete planning work of this listing
+	std::shared_ptr<ScanDiagnostics> diagnostics;
 };
 
 constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGINT, filter_query VARCHAR, "
@@ -3156,6 +3235,18 @@ void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		    .GetOrCreateState<DeferredDeletesTokens>(
 		        "iceberg_deferred_deletes", [](Context &) { return std::make_unique<DeferredDeletesTokens>(); })
 		    .Add(data.deferred_token);
+	}
+	if (data.log_delete_planning) {
+		// each listing is a view of its own, with its own counts
+		state.diagnostics = std::make_shared<ScanDiagnostics>();
+		context
+		    .GetOrCreateState<ScanDiagnosticsLog>("iceberg_scan_diagnostics",
+		                                          [](Context &) { return std::make_unique<ScanDiagnosticsLog>(); })
+		    .Add(state.diagnostics);
+		if (data.deferred) {
+			std::lock_guard<std::mutex> guard(data.deferred->lock);
+			data.deferred->diagnostics = state.diagnostics;
+		}
 	}
 	input.SetGlobalState<ScanState>(std::move(state));
 }
@@ -3315,11 +3406,23 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		if (file.deletion_vector) {
 			positional.push_back(file.deletion_vector.get());
 		}
+		auto diagnostics = deferred.diagnostics.get();
+		bool count_visits = diagnostics && diagnostics->visited_files.insert(file.path).second;
 		for (auto m : candidates[f]) {
 			auto &manifest = *deferred.loaded[m];
-			for (auto entry_index : deferred.indexes[m]->Lookup(data_file, file.spec_id)) {
+			auto lookup = deferred.indexes[m]->Lookup(data_file, file.spec_id);
+			if (count_visits) {
+				diagnostics->delete_candidate_visits += lookup.size();
+			}
+			for (auto entry_index : lookup) {
 				auto &entry = manifest.entries[entry_index];
 				BoundEntry deletes {&manifest.manifest, &entry};
+				if (diagnostics && deferred.filter_count > 0 && DeleteMatchesDataFileReference(entry.data_file, file) &&
+				    diagnostics->evaluated_entries.emplace(manifest.manifest.manifest_path, entry_index).second) {
+					// as the original (iceberg_scan_planner.cpp:478-484, 509-525), an entry that references the file
+					// is matched against the filters of the scan once
+					diagnostics->delete_predicate_evaluations++;
+				}
 				if (!DeleteAppliesTo(metadata, deletes, data_file, file.spec_id, file.sequence_number,
 				                     file.qualify_delete_paths)) {
 					continue;
@@ -3470,6 +3573,9 @@ void ScanExec(TableFunction::ExecInput &input) {
 			fields.emplace_back("field_ids", Value::CreateMap(factory, field_ids));
 		}
 		files.SetValue(row, Value::CreateStruct(factory, fields));
+	}
+	if (state.diagnostics) {
+		state.diagnostics->scan_tasks += count;
 	}
 }
 
@@ -4873,6 +4979,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	}
 	data.name_mapping = table.metadata.properties.count("schema.name-mapping.default") > 0;
 	data.capture_token = capture_token;
+	data.log_delete_planning = true;
 	if (!plan.delete_manifests.empty()) {
 		auto deferred = std::make_shared<DeferredDeletes>();
 		deferred->table = table;
