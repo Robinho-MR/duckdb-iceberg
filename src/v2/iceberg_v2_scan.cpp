@@ -479,6 +479,61 @@ std::string DeletedPositionsQuery(const IcebergOptions &options, const std::stri
 	return positions;
 }
 
+bool IsDeletionVector(const IcebergDataFile &delete_file) {
+	return delete_file.content == FileContent::POSITION_DELETES && Lower(delete_file.file_format) == "puffin";
+}
+
+//! As the original (execution/scan/deletes/iceberg_delete_file_scanner.cpp:692-705), a deletion vector supersedes the
+//! position delete files of its data file: those are left out when one applies
+void KeepDeletionVector(std::vector<const IcebergDataFile *> &positional) {
+	if (std::none_of(positional.begin(), positional.end(),
+	                 [](const IcebergDataFile *file) { return IsDeletionVector(*file); })) {
+		return;
+	}
+	positional.erase(std::remove_if(positional.begin(), positional.end(),
+	                                [](const IcebergDataFile *file) { return !IsDeletionVector(*file); }),
+	                 positional.end());
+}
+
+//! The rows a scan reads from a data file, from the metadata of its live deletes, as the original
+//! (planning/scan_plan/iceberg_scan_statistics.cpp:81-108) counts a task: nullopt unless every delete is a position
+//! delete and one deletion vector with a known Puffin file size covers them
+std::optional<int64_t> ExactFileRowCount(const IcebergDataFile &data_file,
+                                         const std::vector<const IcebergDataFile *> &deletes) {
+	if (Lower(data_file.file_format) != "parquet" || data_file.record_count < 0) {
+		return std::nullopt;
+	}
+	if (deletes.empty()) {
+		return data_file.record_count;
+	}
+	// one applicable vector covers every position delete of the file; counts of position delete files can overlap,
+	// and equality delete keys do not tell how many rows they remove
+	std::optional<int64_t> dv_count;
+	for (auto file : deletes) {
+		if (file->content != FileContent::POSITION_DELETES) {
+			return std::nullopt;
+		}
+		auto format = Lower(file->file_format);
+		if (format == "parquet") {
+			continue;
+		}
+		// a colocated vector records no Puffin file size: the scan opens the file to check the blob range
+		if (dv_count || format != "puffin" || file->file_size_unknown || !file->referenced_data_file ||
+		    file->referenced_data_file->empty() || !file->content_offset || !file->content_size_in_bytes ||
+		    *file->content_offset < 0 || *file->content_size_in_bytes < 12 ||
+		    *file->content_offset > file->file_size_in_bytes ||
+		    *file->content_size_in_bytes > file->file_size_in_bytes - *file->content_offset || file->record_count < 0 ||
+		    file->record_count > data_file.record_count) {
+			return std::nullopt;
+		}
+		dv_count = file->record_count;
+	}
+	if (!dv_count) {
+		return std::nullopt;
+	}
+	return data_file.record_count - *dv_count;
+}
+
 //! Sets the defaults of the reader schema of a filter query: the file's identity partition constant of a column, or,
 //! without one, its initial default when `keep_initial_defaults` and none otherwise
 void SetFilterQueryDefaults(std::vector<IcebergColumn> &columns, const std::map<int32_t, std::string> &constants,
@@ -921,6 +976,7 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 			}
 			file.delete_files.push_back(shared);
 		}
+		KeepDeletionVector(positional);
 		FoldDeletes(factory, options, table.table_location, metadata, schema, data_file, positional, equality,
 		            std::string(), IdentityConstants(metadata, schema, data), file, plan.exact_count,
 		            qualify_delete_paths);
@@ -1234,6 +1290,8 @@ struct DataManifestSource {
 struct FoldedFile {
 	std::optional<int64_t> row_count;
 	std::optional<std::string> filter_query;
+	//! The rows the filter query leaves, when the metadata of the deletes tells them
+	std::optional<int64_t> exact_row_count;
 };
 
 struct ScanData {
@@ -1261,6 +1319,9 @@ struct ScanData {
 	std::optional<idx_t> total_data_manifests;
 	//! The number of filters pushed into the scan
 	idx_t filter_count = 0;
+	//! Whether an unfiltered scan counts the rows of a file with deletes from their metadata: for a V4 root manifest,
+	//! or a V4 table the transaction changed
+	bool exact_delete_counts = false;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -3278,6 +3339,7 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 				            "Iceberg");
 			}
 		}
+		KeepDeletionVector(positional);
 		IcebergScanFile folded;
 		folded.path = file.path;
 		bool exact_count = true;
@@ -3286,6 +3348,9 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		            file.qualify_delete_paths);
 		result[f].row_count = folded.row_count;
 		result[f].filter_query = folded.filter_query;
+		auto deletes = positional;
+		deletes.insert(deletes.end(), equality.begin(), equality.end());
+		result[f].exact_row_count = ExactFileRowCount(data_file, deletes);
 	}
 	return result;
 }
@@ -3300,6 +3365,32 @@ void ScanExec(TableFunction::ExecInput &input) {
 	auto files = chunk.GetVector(0);
 	auto count = std::min<idx_t>(scan_files.size() - state.next, chunk.GetCapacity());
 	files.SetSize(count);
+	// as the original (planning/scan_plan/iceberg_scan_planner.cpp:391-426), an unfiltered scan gives the exact row
+	// counts of files with deletes, so that count(*) does not read them
+	std::vector<std::optional<int64_t>> exact_row_counts(count);
+	if (data.exact_delete_counts && data.filter_count == 0) {
+		std::vector<const IcebergScanFile *> deferred_files;
+		std::vector<idx_t> deferred_rows;
+		for (idx_t row = 0; row < count; row++) {
+			auto &file = scan_files[state.next + row];
+			if (file.deletes_deferred && data.deferred) {
+				deferred_files.push_back(&file);
+				deferred_rows.push_back(row);
+			} else if (!file.row_count && !file.delete_files.empty()) {
+				std::vector<const IcebergDataFile *> deletes;
+				for (auto &delete_file : file.delete_files) {
+					deletes.push_back(delete_file.get());
+				}
+				exact_row_counts[row] = ExactFileRowCount(*file.data_file, deletes);
+			}
+		}
+		if (!deferred_files.empty()) {
+			auto folded = FoldDeferredDeletes(input.GetContext(), *data.deferred, deferred_files);
+			for (idx_t i = 0; i < folded.size(); i++) {
+				exact_row_counts[deferred_rows[i]] = folded[i].exact_row_count;
+			}
+		}
+	}
 	auto varchar = factory.ParseType("VARCHAR");
 	// as the original (planning/iceberg_multi_file_reader.cpp ResolveFieldIds), the name mapping applies only to a
 	// file that has no field id in its whole schema
@@ -3316,11 +3407,11 @@ void ScanExec(TableFunction::ExecInput &input) {
 	}
 	for (idx_t row = 0; row < count; row++) {
 		auto &file = scan_files[state.next++];
-		auto row_count = file.row_count;
+		auto row_count = file.row_count ? file.row_count : exact_row_counts[row];
 		auto filter_query = file.filter_query;
 		if (file.deletes_deferred && data.deferred) {
 			// the deletes are folded in once the reader opens the file, as the original loads them
-			row_count.reset();
+			row_count = exact_row_counts[row];
 			filter_query = "SELECT * FROM __iceberg_deferred_deletes(" + SQLString(data.deferred_token) + ", " +
 			               SQLString(file.path) + ")";
 		}
@@ -4211,6 +4302,7 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 				qualify_delete_paths = !snapshot || snapshot->root_manifest.has_value();
 			}
 		}
+		KeepDeletionVector(positional);
 		FoldDeletes(factory, options, metadata.location, metadata, schema, data_file, positional, equality, row_filter,
 		            constants, file, exact_count, qualify_delete_paths);
 		// the counts of a task are its caller's: summed up to the largest BIGINT, and never an upper bound
@@ -4770,6 +4862,8 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	}
 	if (scan.snapshot) {
 		data.total_data_manifests = manifest_plan.total;
+		data.exact_delete_counts = scan.snapshot->root_manifest.has_value() ||
+		                           (table.metadata.format_version >= 4 && table.changed_in_transaction);
 	}
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
