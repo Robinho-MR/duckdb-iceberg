@@ -580,6 +580,8 @@ struct IcebergScanFile {
 	std::map<int32_t, std::string> identity_constants;
 	//! V4: the deletion vector colocated with the file, which replaces its position deletes
 	std::shared_ptr<const IcebergDataFile> deletion_vector;
+	//! Whether the snapshot is a V4 one, whose position deletes match qualified paths
+	bool qualify_delete_paths = false;
 };
 
 struct IcebergScanPlan {

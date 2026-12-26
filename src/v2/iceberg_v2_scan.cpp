@@ -149,12 +149,38 @@ bool SamePartition(const IcebergDataFile &a, const IcebergDataFile &b) {
 	return a.partition == b.partition;
 }
 
-//! Whether a delete file applies to a data file of a spec and data sequence number
+//! The key a position delete matches a data file path by. A V4 snapshot qualifies a bare absolute path as the
+//! local file URI DuckDB opens it as; every other byte, also a repeated separator, is kept.
+std::string DeletePathKey(const std::string &path, bool qualify = true) {
+	if (!qualify || path.empty()) {
+		return path;
+	}
+#ifdef _WIN32
+	if (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
+	    (path[2] == '\\' || (path[2] == '/' && path.compare(1, 3, "://") != 0))) {
+		auto result = path;
+		std::replace(result.begin(), result.end(), '\\', '/');
+		return "file:///" + result;
+	}
+	if (StartsWith(path, "\\\\")) {
+		auto result = path;
+		std::replace(result.begin(), result.end(), '\\', '/');
+		return "file:" + result;
+	}
+#endif
+	if (path.front() == '/') {
+		return "file://" + path;
+	}
+	return path;
+}
+
+//! Whether a delete file applies to a data file of a spec and data sequence number; `qualify` compares paths as a V4
+//! snapshot does
 bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const IcebergDataFile &data_file,
-                     int32_t data_spec_id, int64_t data_sequence_number) {
+                     int32_t data_spec_id, int64_t data_sequence_number, bool qualify = false) {
 	auto &delete_file = deletes.entry->data_file;
 	auto referenced = SingleReferencedDataFile(delete_file);
-	if (referenced && *referenced != data_file.file_path) {
+	if (referenced && DeletePathKey(*referenced, qualify) != DeletePathKey(data_file.file_path, qualify)) {
 		return false;
 	}
 	auto delete_sequence_number = deletes.entry->sequence_number;
@@ -181,9 +207,10 @@ bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &del
 	return true;
 }
 
-bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const BoundEntry &data) {
+bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const BoundEntry &data,
+                   bool qualify = false) {
 	return DeleteAppliesTo(metadata, deletes, data.entry->data_file, EntrySpecId(*data.manifest, *data.entry),
-	                       data.entry->sequence_number);
+	                       data.entry->sequence_number, qualify);
 }
 
 //! The live delete entries of a delete manifest by what a data file must share with them to be deleted from, as the
@@ -200,7 +227,7 @@ public:
 				continue;
 			}
 			if (auto referenced = SingleReferencedDataFile(entry.data_file)) {
-				by_referenced_path[*referenced].push_back(i);
+				by_referenced_path[DeletePathKey(*referenced)].push_back(i);
 				continue;
 			}
 			unreferenced.push_back(i);
@@ -213,7 +240,7 @@ public:
 	//! The entries that may delete from a data file of a spec, in manifest order
 	std::vector<idx_t> Lookup(const IcebergDataFile &data_file, int32_t data_spec_id) const {
 		std::vector<idx_t> result;
-		auto referenced = by_referenced_path.find(data_file.file_path);
+		auto referenced = by_referenced_path.find(DeletePathKey(data_file.file_path));
 		if (referenced != by_referenced_path.end()) {
 			result = referenced->second;
 		}
@@ -450,8 +477,8 @@ FileColumnStatistics(Context &context, const IcebergSchema &schema, const Iceber
 }
 
 std::string DeletedPositionsQuery(const IcebergOptions &options, const std::string &table_location,
-                                  const IcebergDataFile &data_file,
-                                  const std::vector<const IcebergDataFile *> &deletes) {
+                                  const IcebergDataFile &data_file, const std::vector<const IcebergDataFile *> &deletes,
+                                  bool qualify = false) {
 	std::string positions;
 	for (auto delete_file : deletes) {
 		auto path = options.ResolvePath(table_location, delete_file->file_path);
@@ -465,8 +492,12 @@ std::string DeletedPositionsQuery(const IcebergOptions &options, const std::stri
 			         std::to_string(*delete_file->content_offset) + ", " +
 			         std::to_string(*delete_file->content_size_in_bytes) + ")";
 		} else {
-			source = "SELECT pos FROM read_parquet(" + SQLString(path) +
-			         ") WHERE file_path = " + SQLString(data_file.file_path);
+			// a V4 snapshot matches a bare absolute delete path as its local file URI
+			auto key = qualify ? std::string("CASE WHEN starts_with(file_path, '/') THEN 'file://' || file_path ELSE "
+			                                 "file_path END")
+			                   : std::string("file_path");
+			source = "SELECT pos FROM read_parquet(" + SQLString(path) + ") WHERE " + key + " = " +
+			         SQLString(DeletePathKey(data_file.file_path, qualify));
 		}
 		positions += (positions.empty() ? "" : " UNION ") + source;
 	}
@@ -590,8 +621,9 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
                  const IcebergTableMetadata &metadata, const IcebergSchema &schema, const IcebergDataFile &data_file,
                  const std::vector<const IcebergDataFile *> &positional,
                  const std::vector<const IcebergDataFile *> &equality, const std::string &row_filter,
-                 const std::map<int32_t, std::string> &constants, IcebergScanFile &file, bool &exact_count) {
-	auto positions = DeletedPositionsQuery(options, table_location, data_file, positional);
+                 const std::map<int32_t, std::string> &constants, IcebergScanFile &file, bool &exact_count,
+                 bool qualify = false) {
+	auto positions = DeletedPositionsQuery(options, table_location, data_file, positional, qualify);
 	if (!equality.empty() || !row_filter.empty()) {
 		auto filter_schema = FilterQuerySchema(metadata, schema, equality);
 		auto row_filter_schema = filter_schema;
@@ -805,7 +837,8 @@ std::optional<idx_t> ManifestListRows(const std::vector<IcebergManifest> &manife
 //! `plan.manifests`; with `deletes_deferred` each file is left for the scan to fold its deletes into.
 void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const IcebergSchema &schema,
                   const IcebergOptions &options, const std::vector<IcebergManifestWithEntries> &manifests,
-                  const std::vector<idx_t> &indexes, bool deletes_deferred, IcebergScanPlan &plan) {
+                  const std::vector<idx_t> &indexes, bool deletes_deferred, IcebergScanPlan &plan,
+                  bool qualify_delete_paths) {
 	auto &metadata = table.metadata;
 	auto row_lineage = HasRowLineage(metadata, schema);
 	std::optional<std::set<int32_t>> mapped_ids;
@@ -852,6 +885,7 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 		file.manifest_index = manifest_indexes[data.manifest];
 		file.spec_id = EntrySpecId(*data.manifest, *data.entry);
 		file.deletion_vector = data.entry->deletion_vector;
+		file.qualify_delete_paths = qualify_delete_paths;
 		file.data_file = std::make_shared<IcebergDataFile>(data_file);
 		file.sequence_number = data.entry->sequence_number;
 		// an identity partition value is the value of a column the file lacks; a file that has it is read as it is
@@ -898,7 +932,7 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 			file.delete_files.push_back(deletion_vector);
 		}
 		for (auto &deletes : delete_entries) {
-			if (!DeleteApplies(metadata, deletes, data)) {
+			if (!DeleteApplies(metadata, deletes, data, qualify_delete_paths)) {
 				continue;
 			}
 			auto &delete_file = deletes.entry->data_file;
@@ -913,7 +947,8 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 			file.delete_files.push_back(shared);
 		}
 		FoldDeletes(factory, options, table.table_location, metadata, schema, data_file, positional, equality,
-		            std::string(), IdentityConstants(metadata, schema, data), file, plan.exact_count);
+		            std::string(), IdentityConstants(metadata, schema, data), file, plan.exact_count,
+		            qualify_delete_paths);
 		plan.cardinality += static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
 		if (deletion_vector) {
 			auto removed = static_cast<idx_t>(std::max<int64_t>(deletion_vector->record_count, 0));
@@ -1021,7 +1056,12 @@ IcebergScanPlan PlanScanInternal(Context &context, const IcebergResolvedTable &t
 				plan.manifests.push_back(manifest.manifest);
 			}
 		}
-		AddPlanFiles(context, table, schema, options, manifests, indexes, !plan.delete_manifests.empty(), plan);
+		AddPlanFiles(context, table, schema, options, manifests, indexes, !plan.delete_manifests.empty(), plan,
+		             scan.snapshot->root_manifest.has_value());
+	}
+	// as upstream, the estimate of a V4 snapshot is not an upper bound
+	if (scan.snapshot->root_manifest) {
+		plan.exact_count = false;
 	}
 	// live delete files remove their rows from the estimate; they can overlap, so it stops at zero. Deferred delete
 	// manifests count by the row counts of the manifest list, as the original estimates them.
@@ -1211,6 +1251,8 @@ struct DataManifestSource {
 	IcebergResolvedTable table;
 	IcebergOptions options;
 	IcebergSchema schema;
+	//! Whether the snapshot is a V4 one, whose position deletes match qualified paths
+	bool qualify_delete_paths = false;
 };
 
 //! The filter query and row count of a file whose deletes were folded in
@@ -1299,7 +1341,7 @@ std::vector<IcebergScanFile> ReadDataManifestFiles(Context &context, const ScanD
 	}
 	IcebergScanPlan plan;
 	AddPlanFiles(context, source.table, source.schema, source.options, manifests, indexes, data.deferred != nullptr,
-	             plan);
+	             plan, source.qualify_delete_paths);
 	if (data.deferred) {
 		std::lock_guard<std::mutex> guard(data.deferred->lock);
 		for (auto &file : plan.files) {
@@ -3242,7 +3284,8 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 			for (auto entry_index : deferred.indexes[m]->Lookup(data_file, file.spec_id)) {
 				auto &entry = manifest.entries[entry_index];
 				BoundEntry deletes {&manifest.manifest, &entry};
-				if (!DeleteAppliesTo(metadata, deletes, data_file, file.spec_id, file.sequence_number)) {
+				if (!DeleteAppliesTo(metadata, deletes, data_file, file.spec_id, file.sequence_number,
+				                     file.qualify_delete_paths)) {
 					continue;
 				}
 				auto &delete_file = entry.data_file;
@@ -3264,7 +3307,8 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		folded.path = file.path;
 		bool exact_count = true;
 		FoldDeletes(factory, deferred.options, deferred.table.table_location, metadata, deferred.schema, data_file,
-		            positional, equality, std::string(), file.identity_constants, folded, exact_count);
+		            positional, equality, std::string(), file.identity_constants, folded, exact_count,
+		            file.qualify_delete_paths);
 		result[f].row_count = folded.row_count;
 		result[f].filter_query = folded.filter_query;
 	}
@@ -3416,7 +3460,8 @@ constexpr const char *TASK_COLUMNS[][2] = {{"file_path", "VARCHAR"},
                                            {"metadata", "VARIANT"},
                                            {"schema", nullptr},
                                            {"row_filter", "VARCHAR"},
-                                           {"partition_values", nullptr}};
+                                           {"partition_values", nullptr},
+                                           {"qualify_delete_paths", "BOOLEAN"}};
 constexpr idx_t NO_TASK_FIELD = static_cast<idx_t>(-1);
 
 enum TaskColumn : idx_t {
@@ -3435,6 +3480,7 @@ enum TaskColumn : idx_t {
 	TASK_SCHEMA,
 	TASK_ROW_FILTER,
 	TASK_PARTITION_VALUES,
+	TASK_QUALIFY_DELETE_PATHS,
 	TASK_COLUMN_COUNT
 };
 
@@ -3798,8 +3844,12 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 	}
 	input.ReplaceWithQuery(
 	    "SELECT t.* EXCLUDE (partition_values), m.metadata, CAST(NULL AS " + SchemaStructSQL(schema) +
-	    ") AS \"schema\", CAST(" + OptionalLiteral(row_filter) +
-	    " AS VARCHAR) AS row_filter, t.partition_values FROM (VALUES " + values +
+	    ") AS \"schema\", CAST(" + OptionalLiteral(row_filter) + " AS VARCHAR) AS row_filter, t.partition_values" +
+	    (metadata.format_version >= 4
+	         ? std::string(", ") + (scan.snapshot && scan.snapshot->root_manifest ? "true" : "false") +
+	               " AS qualify_delete_paths"
+	         : std::string()) +
+	    " FROM (VALUES " + values +
 	    ") t(file_path, file_format, file_size_in_bytes, record_count, sequence_number, first_row_id, "
 	    "partition_spec_id, partition_constants, delete_files, snapshot_id, schema_id, partition_values), "
 	    "(SELECT CAST(CAST(" +
@@ -3834,7 +3884,8 @@ TaskLayout BindTaskLayout(Factory &factory, const LogicalType &task_type, bool c
 		std::string name = TASK_COLUMNS[c][0];
 		auto entry = indexes.find(name);
 		if (entry == indexes.end()) {
-			if (c == TASK_ROW_FILTER || c == TASK_PARTITION_VALUES || (call_context && IsTaskContextColumn(c))) {
+			if (c == TASK_ROW_FILTER || c == TASK_PARTITION_VALUES || c == TASK_QUALIFY_DELETE_PATHS ||
+			    (call_context && IsTaskContextColumn(c))) {
 				result.fields.push_back(NO_TASK_FIELD);
 				continue;
 			}
@@ -4052,6 +4103,7 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		shared.emplace();
 		ReadTaskMetadata(factory, json, *call_schema_id, snapshot_id, call_schema_type, *shared);
 		shared->json = std::move(json);
+		shared->snapshot_id = snapshot_id.IsNull() ? std::string() : snapshot_id.ToText();
 		if (call_schema_type) {
 			layout.schema_type.emplace(std::move(*call_schema_type));
 		} else {
@@ -4168,8 +4220,24 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 			ValidateRowFilter(context, row_filter);
 			validated_filters[row_filter] = true;
 		}
+		// a V4 snapshot matches position deletes by qualified paths; a task without the column uses the snapshot's
+		bool qualify_delete_paths = false;
+		if (!delete_files.empty() && metadata.format_version >= 4) {
+			auto qualify = TaskValue(factory, task, layout, TASK_QUALIFY_DELETE_PATHS, true);
+			if (!qualify.IsNull()) {
+				qualify_delete_paths = qualify.Get<bool>();
+			} else {
+				const IcebergSnapshot *snapshot = nullptr;
+				if (!shared->snapshot_id.empty()) {
+					snapshot = metadata.FindSnapshot(std::stoll(shared->snapshot_id));
+				} else if (metadata.current_snapshot_id) {
+					snapshot = metadata.FindSnapshot(*metadata.current_snapshot_id);
+				}
+				qualify_delete_paths = !snapshot || snapshot->root_manifest.has_value();
+			}
+		}
 		FoldDeletes(factory, options, metadata.location, metadata, schema, data_file, positional, equality, row_filter,
-		            constants, file, exact_count);
+		            constants, file, exact_count, qualify_delete_paths);
 		// the counts of a task are its caller's: summed up to the largest BIGINT, and never an upper bound
 		auto max_count = static_cast<idx_t>(std::numeric_limits<int64_t>::max());
 		auto file_count = static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
@@ -4721,6 +4789,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 		auto source = std::make_shared<DataManifestSource>();
 		source->table = table;
 		source->options = TableScanOptions(table, options);
+		source->qualify_delete_paths = scan.snapshot && scan.snapshot->root_manifest.has_value();
 		source->schema = schema;
 		data.source = std::move(source);
 	}
