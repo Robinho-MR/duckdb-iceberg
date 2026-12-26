@@ -673,6 +673,8 @@ struct DataManifestPlan {
 	//! Whether the data manifests are left unread, for the scan to read the ones pruning keeps; the plan has no file
 	//! then, and its estimate comes from the manifest list
 	bool entries_deferred = false;
+	//! The data manifests of the snapshot, also those without a live file
+	idx_t total = 0;
 };
 
 //! The live rows the manifest list gives data manifests, nullopt when a manifest lacks them or the sum overflows
@@ -814,6 +816,9 @@ IcebergScanPlan PlanScanInternal(Context &context, const IcebergResolvedTable &t
 		std::vector<IcebergManifest> data_manifests;
 		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
 			CheckManifestSpec(metadata, manifest);
+			if (lazy && manifest.content != ManifestContent::DELETES) {
+				lazy->total++;
+			}
 			// as Iceberg Java's ignoreDeleted: a manifest whose counts prove it holds only DELETED entries adds no
 			// file to the scan, and is not read
 			if (manifest.added_files_count && manifest.existing_files_count && *manifest.added_files_count == 0 &&
@@ -1070,6 +1075,12 @@ struct ScanData {
 	std::set<idx_t> unread_manifests;
 	//! What reading them needs
 	std::shared_ptr<const DataManifestSource> source;
+	//! The data manifests manifest pruning ruled out, by index into `manifests`
+	std::set<idx_t> skipped_manifests;
+	//! The data manifests of the snapshot, also those without a live file; none without a snapshot
+	std::optional<idx_t> total_data_manifests;
+	//! The number of filters pushed into the scan
+	idx_t filter_count = 0;
 };
 
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
@@ -2746,6 +2757,7 @@ void PruneManifests(TableFunction::FilterPushdownInput &input, ScanData &data) {
 	}
 	for (auto m : skipped) {
 		data.unread_manifests.erase(m);
+		data.skipped_manifests.insert(m);
 	}
 	std::vector<IcebergScanFile> kept;
 	for (auto &file : data.files) {
@@ -2758,6 +2770,7 @@ void PruneManifests(TableFunction::FilterPushdownInput &input, ScanData &data) {
 
 void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	auto &data = input.GetBindData<ScanData>();
+	data.filter_count = input.GetFilterCount();
 	auto disabled = input.GetContext().GetConfig().TryGetOption("iceberg_test_disable_file_pruning");
 	if (disabled && !disabled->value.IsNull() && disabled->value.Get<bool>()) {
 		return;
@@ -2795,6 +2808,14 @@ void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		if (!state.files.empty()) {
 			state.mapped_field_ids = NameMappingFieldIds(data.source->table.metadata);
 		}
+	}
+	if (data.total_data_manifests) {
+		context.Log(LogLevel::LOG_INFO,
+		            "Iceberg metadata phase=data_manifest_scan_started selected_data_manifests=" +
+		                std::to_string(data.manifests.size() - data.skipped_manifests.size()) +
+		                " total_data_manifests=" + std::to_string(*data.total_data_manifests) +
+		                " filters=" + std::to_string(data.filter_count),
+		            "Iceberg");
 	}
 	if (data.deferred) {
 		// the filter queries of the files find the deferred deletes until the query ends
@@ -4325,6 +4346,9 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 		source->options = options;
 		source->schema = schema;
 		data.source = std::move(source);
+	}
+	if (scan.snapshot) {
+		data.total_data_manifests = manifest_plan.total;
 	}
 	data.schema = schema;
 	data.specs = table.metadata.partition_specs;
