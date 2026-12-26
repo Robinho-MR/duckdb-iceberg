@@ -3314,6 +3314,8 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	// catalog created the table
 	auto &factory = input.GetContext().GetFactory();
 	input.SetWritePath(DataDirectory(metadata));
+	// the write creates the data directory, but its parents may not exist yet
+	CreateMissingParents(input.GetContext().GetFileSystem(), DataDirectory(metadata));
 	input.SetWriteOption("field_ids", ParquetFieldIdsValue(factory, metadata.GetSchema(metadata.current_schema_id)));
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	BeginStatementChange(input.GetContext(), transaction);
@@ -4010,6 +4012,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 	auto directory = DataDirectory(metadata);
 	auto fs = context.GetFileSystem();
 	if (!fs.Exists(directory)) {
+		CreateMissingParents(fs, directory);
 		fs.CreateDirectory(directory);
 	}
 	IcebergFileChanges changes;
@@ -8061,6 +8064,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 	auto directory = DataDirectory(metadata);
 	auto fs = context.GetFileSystem();
 	if (!fs.Exists(directory)) {
+		CreateMissingParents(fs, directory);
 		fs.CreateDirectory(directory);
 	}
 	auto table_name = SQLIdentifier(object->database->database_name) + "." + SchemaSQL(*object->schema) + "." +

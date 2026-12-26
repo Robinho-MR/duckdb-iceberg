@@ -81,6 +81,8 @@ bool EndsWith(const std::string &text, const std::string &suffix);
 bool StartsWith(const std::string &text, const std::string &prefix);
 std::vector<std::string> Split(const std::string &text, char delimiter);
 std::string JoinPath(const std::string &a, const std::string &b);
+//! Creates the missing parents of a local directory; a failure is left to the write that needs it
+void CreateMissingParents(const FileSystem &fs, const std::string &path);
 //! Formats a printf pattern with %s placeholders only
 std::string FormatPattern(const std::string &pattern, const std::vector<std::string> &values);
 idx_t CountOccurrences(const std::string &text, const std::string &needle);

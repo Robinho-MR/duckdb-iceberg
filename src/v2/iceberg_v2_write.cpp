@@ -2329,6 +2329,7 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 			std::string options = ParquetWriteOptions(table.schema, table.properties) + ", RETURN_STATS";
 			if (target_size != table.properties.end()) {
 				if (!fs.Exists(data_dir)) {
+					CreateMissingParents(fs, data_dir);
 					fs.CreateDirectory(data_dir);
 				}
 				target = data_dir;
@@ -2338,6 +2339,7 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 				options += ", FILE_SIZE_BYTES " + (digits ? size : SQLString(size)) +
 				           ", FILENAME_PATTERN '{uuidv7}', OVERWRITE_OR_IGNORE true";
 			} else {
+				CreateMissingParents(fs, data_dir);
 				fs.CreateDirectory(data_dir);
 				target = JoinPath(data_dir, GenerateUUID() + ".parquet");
 				files_written.push_back(target);

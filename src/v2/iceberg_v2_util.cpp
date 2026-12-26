@@ -84,6 +84,23 @@ std::string JoinPath(const std::string &a, const std::string &b) {
 	return a + "/" + b;
 }
 
+void CreateMissingParents(const FileSystem &fs, const std::string &path) {
+	// as the original (execution/operator/copy/iceberg_copy_to_file.cpp:63-70)
+	if (fs.IsRemote(path)) {
+		return;
+	}
+	try {
+		for (auto pos = path.find_first_of("/\\", 1); pos != std::string::npos;
+		     pos = path.find_first_of("/\\", pos + 1)) {
+			auto parent = path.substr(0, pos);
+			if (parent.back() != ':' && !fs.Exists(parent)) {
+				fs.CreateDirectory(parent);
+			}
+		}
+	} catch (std::exception &) {
+	}
+}
+
 std::string FormatPattern(const std::string &pattern, const std::vector<std::string> &values) {
 	std::string result;
 	idx_t next = 0;
