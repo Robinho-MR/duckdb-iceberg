@@ -8882,6 +8882,15 @@ void RemoveOrphanFilesBind(TableFunction::BindInput &input) {
 	auto parts = ParseQualifiedName(identifier);
 	if (parts.size() < 3) {
 		// the plan reloads the table by name when it runs: keep the name it resolves to now
+		// as DuckDB's search path, a temporary table comes before the tables of the default catalog
+		if (parts.size() == 1) {
+			auto temp = QueryInTransaction(context, "SELECT count(*) FROM duckdb_tables() WHERE database_name = "
+			                                        "'temp' AND table_name = " +
+			                                            SQLString(parts.back()));
+			if (!temp.empty() && GetInt(temp[0][0], 0) > 0) {
+				throw InvalidInputException(OrphanError("'" + identifier + "' is not an Iceberg table"));
+			}
+		}
 		auto object = FindCatalogObject(context, identifier, true);
 		if (!object) {
 			auto rows = QueryInTransaction(context, "SELECT count(*) FROM duckdb_tables() WHERE table_name = " +
