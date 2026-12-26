@@ -6433,12 +6433,15 @@ VirtualViewEntry &IcebergRestSchema::CreateView(ViewCreateInput &input) {
 		throw NotImplementedException("CREATE OR REPLACE not supported for Iceberg views. Run DROP VIEW and CREATE "
 		                              "VIEW in separate transactions");
 	}
-	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
 	auto &database = GetRestDatabase();
 	// the view is only sent at commit, so a catalog without the endpoint is refused now
 	if (!database.create_views) {
 		throw NotImplementedException("This Iceberg REST catalog server does not support creating views");
+	}
+	// a view created without binding its query has no output schema
+	if (input.GetColumnCount() == 0) {
+		throw NotImplementedException("DEFER_BINDING is not supported for Iceberg views: an output schema is required");
 	}
 	auto name = database.FoldIdentifier(std::string(input.GetName()));
 	{
@@ -6446,28 +6449,16 @@ VirtualViewEntry &IcebergRestSchema::CreateView(ViewCreateInput &input) {
 		transaction.CheckViewChange();
 	}
 	std::string sql(input.GetQuery());
-	// the columns of the view, as the CREATE VIEW binds its query, without running it
-	std::vector<std::string> names;
+	// the columns the CREATE VIEW bound its query to, aliases applied
+	std::vector<std::string> column_names;
 	std::vector<LogicalType> types;
-	{
-		auto connection = context.ConnectInTransaction();
-		auto statements = connection.ParseSQL(sql, false);
-		auto statement = statements.Next();
-		auto signature = connection.Bind(statement);
-		for (idx_t i = 0; i < signature.output.GetFieldCount(); i++) {
-			names.emplace_back(signature.output.GetFieldName(i));
-			types.push_back(signature.output.GetFieldType(i));
-		}
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		column_names.emplace_back(input.GetColumnName(i));
+		types.push_back(input.GetColumnType(i));
 	}
 	std::vector<std::string> aliases;
 	for (idx_t i = 0; i < input.GetColumnAliasCount(); i++) {
 		aliases.emplace_back(input.GetColumnAlias(i));
-	}
-	auto column_names = names;
-	for (idx_t i = 0; i < aliases.size() && i < column_names.size(); i++) {
-		if (!aliases[i].empty()) {
-			column_names[i] = aliases[i];
-		}
 	}
 	// Iceberg schemas need unique field names, as a bound view has
 	DeduplicateNames(column_names);
