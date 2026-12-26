@@ -454,6 +454,8 @@ std::string EncodeNamespace(const RestOptions &options, const std::vector<std::s
 
 struct RestResponse {
 	bool missing = false;
+	//! For a missing entry, the error a request that did not allow it would have thrown
+	std::string missing_error;
 	//! The catalog rejected a commit with 409 Conflict: `body` is the error message
 	bool conflict = false;
 	//! The catalog answered 304 Not Modified to an If-None-Match request
@@ -558,19 +560,20 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 	} catch (std::exception &) {
 	}
 	// Glue answers 404 NoSuchIcebergTableException for its tables of other formats: not a missing table
+	auto error_message = method_name + " request to endpoint '" + url + "' returned an error response (HTTP " +
+	                     std::to_string(response.status) + ")";
+	if (!type.empty() || !message.empty()) {
+		error_message += ". " + type + ": " + message;
+	}
 	if (allow_missing && response.status == 404 && type != "NoSuchIcebergTableException") {
 		result.missing = true;
+		result.missing_error = std::move(error_message);
 		return result;
 	}
 	if (allow_conflict && response.status == 409) {
 		result.conflict = true;
 		result.body = "Request to '" + url + "' returned status 409 (Conflict_409): " + message;
 		return result;
-	}
-	auto error_message = method_name + " request to endpoint '" + url + "' returned an error response (HTTP " +
-	                     std::to_string(response.status) + ")";
-	if (!type.empty() || !message.empty()) {
-		error_message += ". " + type + ": " + message;
 	}
 	throw HTTPException::FromResponse(error_message, response.status, std::string(), response.body, response.headers);
 }
@@ -890,6 +893,8 @@ public:
 	std::mutex update_lock;
 	//! The state of the tables the transaction used, by namespace and name; null when there is no such table
 	std::map<TableKey, std::shared_ptr<LoadedTable>> tables;
+	//! The catalog's error response for a table `tables` holds as missing
+	std::map<TableKey, std::string> missing_errors;
 	//! What the transaction changes: updates of tables, or the drop or rename of one table
 	Change change = Change::NONE;
 	std::map<TableKey, PendingTable> pending;
@@ -2129,6 +2134,11 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
+	if (response.missing) {
+		transaction.missing_errors[key] = response.missing_error;
+	} else {
+		transaction.missing_errors.erase(key);
+	}
 	transaction.first_load_statement.emplace(key, counter.count.load());
 	return result;
 }
@@ -9297,9 +9307,18 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 	}
 	if (!object->loaded) {
 		// as the original, which loads the table by its id: the catalog's error response is the error
-		auto &database = *object->database;
-		Request(context, database.options,
-		        database.Url("namespaces/" + object->schema->encoded + "/tables/" + UrlEncode(object->name)), true);
+		std::string error;
+		{
+			auto &transaction = *object->transaction;
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			auto entry = transaction.missing_errors.find(TableKey(object->schema->encoded, object->name));
+			if (entry != transaction.missing_errors.end()) {
+				error = entry->second;
+			}
+		}
+		if (!error.empty()) {
+			throw HTTPException(error);
+		}
 		throw CatalogError("Table with name " + input.name + " does not exist!");
 	}
 	auto &transaction = *object->transaction;
