@@ -882,6 +882,9 @@ public:
 	//! Throws unless the transaction may add a namespace change: the commit could not apply it atomically with
 	//! another request
 	void CheckNamespaceChange() const;
+	//! Throws unless the transaction may add a view change: as the original, each view change is a request of its own
+	//! and has to be the only one
+	void CheckViewChange() const;
 
 	enum class Change : uint8_t { NONE, UPDATE, DROP, RENAME };
 
@@ -941,6 +944,22 @@ public:
 	std::map<TableKey, idx_t> first_load_statement;
 	//! The tables iceberg_expire_snapshots pinned: an expiration may follow only its own first access
 	std::set<TableKey> expiration_initialized;
+
+	//! A view CREATE VIEW staged: its namespace, query and schema, which the commit creates it with
+	struct CreatedView {
+		std::vector<std::string> levels;
+		std::string sql;
+		std::string schema_json;
+	};
+	//! The views the transaction creates and drops when it commits, by namespace and name
+	std::map<TableKey, CreatedView> created_views;
+	std::set<TableKey> deleted_views;
+	//! The views the transaction found or created, by namespace and name
+	std::map<TableKey, VirtualViewEntry *> views;
+	//! Owns every view entry handed out in the transaction, also one dropped since
+	std::vector<std::unique_ptr<VirtualViewEntry>> view_entries;
+	//! The names of the views the catalog listed, by namespace
+	std::map<std::string, std::set<std::string>> listed_views;
 
 	//! A table entry the transaction uses: by schema and entry key, the table and its state, and the statement of the
 	//! connection that last used it
@@ -1121,6 +1140,15 @@ public:
 	void PlanCreateTableAs(ModifyPlanInput &input) override;
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	VirtualViewEntry &CreateView(ViewCreateInput &input) override;
+	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
+	void AlterView(VirtualViewEntry &view, TableAlterInput &input) override;
+	//! The view of this name as the transaction sees it, or null when the schema has none
+	VirtualViewEntry *FindView(Context &context, IcebergRestTransaction &transaction, const std::string &name);
+	//! The names of the views of the schema the catalog lists, listed once per transaction
+	std::set<std::string> ListViewNames(Context &context, IcebergRestTransaction &transaction);
+	//! Adds the tables of the schema to a listing
+	void ListTableEntries(TableListInput &input, Context &context, IcebergRestTransaction &transaction);
 	//! COMMENT ON COLUMN sets the doc of the field
 	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
@@ -1219,6 +1247,10 @@ public:
 	std::string database_name;
 	//! Whether the catalog commits changes of several tables at once
 	bool multi_table_commit = true;
+	//! The view endpoints /config lists: as the original, a catalog without a list of endpoints has none
+	bool list_views = false;
+	bool load_views = false;
+	bool create_views = false;
 	//! Whether a transaction that rolls back deletes the files it wrote; AWS catalogs reject deletes
 	bool remove_files_on_delete = true;
 	//! Whether /config says the catalog is Nessie, which ignores the removal of `main`
@@ -1845,10 +1877,14 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		size_t index, max;
 		yyjson_val *endpoint_entry;
 		yyjson_arr_foreach(endpoints, index, max, endpoint_entry) {
-			if (yyjson_is_str(endpoint_entry) &&
-			    std::string(yyjson_get_str(endpoint_entry)) == "POST /v1/{prefix}/transactions/commit") {
-				multi_table_commit = true;
+			if (!yyjson_is_str(endpoint_entry)) {
+				continue;
 			}
+			std::string endpoint = yyjson_get_str(endpoint_entry);
+			multi_table_commit = multi_table_commit || endpoint == "POST /v1/{prefix}/transactions/commit";
+			list_views = list_views || endpoint == "GET /v1/{prefix}/namespaces/{namespace}/views";
+			load_views = load_views || endpoint == "GET /v1/{prefix}/namespaces/{namespace}/views/{view}";
+			create_views = create_views || endpoint == "POST /v1/{prefix}/namespaces/{namespace}/views";
 		}
 	}
 	multi_table_commit = multi_table_commit && !disable_multi_table_commit;
@@ -2615,6 +2651,10 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 	auto name = database.FoldIdentifier(std::string(input.GetName()));
 	auto loaded = database.LoadTable(context, transaction, *this, name);
 	if (!loaded) {
+		// as the original (IcebergSchemaEntry::LookupEntry), a name that is no table can be a view
+		if (auto view = FindView(context, transaction, name)) {
+			return view;
+		}
 		// as the original, a table that is not found has the catalog asked whether its schema exists
 		auto schema_name = key;
 		bool created;
@@ -2635,11 +2675,29 @@ VirtualCatalogEntry *IcebergRestSchema::FindTable(TableFindInput &input) {
 }
 
 void IcebergRestSchema::ListTables(TableListInput &input) {
-	if (input.GetKind() != TableListInput::Kind::TABLE) {
-		return;
-	}
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	if (input.GetKind() == TableListInput::Kind::TABLE) {
+		ListTableEntries(input, context, transaction);
+	}
+	// as the original (IcebergTableSet::ScanViews), the views the catalog lists and those the transaction created
+	auto names = ListViewNames(context, transaction);
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		for (auto &created : transaction.created_views) {
+			if (created.first.first == encoded) {
+				names.insert(created.first.second);
+			}
+		}
+	}
+	for (auto &name : names) {
+		if (auto view = FindView(context, transaction, name)) {
+			input.Add(*view);
+		}
+	}
+}
+
+void IcebergRestSchema::ListTableEntries(TableListInput &input, Context &context, IcebergRestTransaction &transaction) {
 	auto &database = GetRestDatabase();
 	// the tables of the catalog, as the transaction sees them, and those it created or renamed
 	std::set<std::string> names;
@@ -4787,10 +4845,24 @@ Exception TransactionError(const std::string &message) {
 
 idx_t IcebergRestTransaction::CatalogRequestCount() const {
 	idx_t tables = change != Change::NONE || !pending.empty() || !created_tables.empty() ? 1 : 0;
-	return tables + created_schemas.size() + dropped_schemas.size() + schema_properties.size();
+	return tables + created_schemas.size() + dropped_schemas.size() + schema_properties.size() + created_views.size() +
+	       deleted_views.size();
+}
+
+//! As the original (IcebergRestBackend::ValidateCommit), for any change added to a transaction with a view change
+constexpr const char *VIEW_CHANGE_ERROR = "Iceberg REST Catalog cannot commit view changes atomically with other "
+                                          "catalog changes. Run each view create or drop in a separate transaction";
+
+void IcebergRestTransaction::CheckViewChange() const {
+	if (CatalogRequestCount() > 0) {
+		throw TransactionError(VIEW_CHANGE_ERROR);
+	}
 }
 
 void IcebergRestTransaction::CheckNamespaceChange() const {
+	if (!created_views.empty() || !deleted_views.empty()) {
+		throw TransactionError(VIEW_CHANGE_ERROR);
+	}
 	if (CatalogRequestCount() > 0) {
 		throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because the namespace "
 		                       "operation requires a separate REST request");
@@ -4798,6 +4870,9 @@ void IcebergRestTransaction::CheckNamespaceChange() const {
 }
 
 void IcebergRestTransaction::CheckChange(const TableKey &key, bool drop_or_rename, bool create) {
+	if (!created_views.empty() || !deleted_views.empty()) {
+		throw TransactionError(VIEW_CHANGE_ERROR);
+	}
 	if (!created_schemas.empty() || !dropped_schemas.empty() || !schema_properties.empty()) {
 		throw TransactionError("Iceberg REST Catalog cannot commit this transaction atomically because the namespace "
 		                       "operation requires a separate REST request");
@@ -5496,6 +5571,18 @@ void AddUpdateRequirements(PendingTable &table) {
 	}
 }
 
+//! The CreateViewRequest of a view a transaction created, as the original's (iceberg_rest_commit.cpp)
+std::string CreateViewRequest(const std::string &name, const IcebergRestTransaction::CreatedView &view) {
+	auto now_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	return "{\"name\": " + JsonQuote(name) + ", \"schema\": " + view.schema_json +
+	       ", \"view-version\": {\"version-id\": 1, \"timestamp-ms\": " + std::to_string(now_ms) +
+	       ", \"schema-id\": 0, \"summary\": {\"engine-name\": \"DuckDB\"}, \"default-namespace\": " +
+	       NamespaceJSON(view.levels) + ", \"representations\": [{\"type\": \"sql\", \"sql\": " + JsonQuote(view.sql) +
+	       ", \"dialect\": \"duckdb\"}]}, \"properties\": {}}";
+}
+
 void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransaction &transaction) {
 	if (transaction.change != IcebergRestTransaction::Change::NONE) {
 		for (auto &entry : transaction.tables) {
@@ -5693,6 +5780,15 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 	}
 	case IcebergRestTransaction::Change::NONE:
 		break;
+	}
+	// as the original (IcebergRestCommit::Run), the views are dropped, then created, after the tables
+	for (auto &view : transaction.deleted_views) {
+		Request(context, options, Url("namespaces/" + view.first + "/views/" + UrlEncode(view.second)), false, false,
+		        HttpMethod::HTTP_DELETE);
+	}
+	for (auto &view : transaction.created_views) {
+		Request(context, options, Url("namespaces/" + view.first.first + "/views"), false, false, HttpMethod::HTTP_POST,
+		        CreateViewRequest(view.first.second, view.second));
 	}
 	auto dropped = by_depth(transaction.dropped_schemas);
 	for (auto schema = dropped.rbegin(); schema != dropped.rend(); ++schema) {
@@ -6145,6 +6241,285 @@ void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &inpu
 	transaction.changed_levels = levels;
 	transaction.tables[key] = nullptr;
 	transaction.removed.insert(key);
+}
+
+//===--------------------------------------------------------------------===//
+// Views: loaded from the catalog's view endpoints, created and dropped when the
+// transaction commits, as the original's (IcebergTableSet, IcebergSchemaEntry)
+//===--------------------------------------------------------------------===//
+//! The names of a query's columns made unique as DuckDB makes those of a result (QueryResult::DeduplicateColumns):
+//! a repeated name gets "_<n>"
+void DeduplicateNames(std::vector<std::string> &names) {
+	std::map<std::string, idx_t> counts;
+	for (auto &name : names) {
+		auto found = counts.find(Lower(name));
+		if (found == counts.end()) {
+			counts[Lower(name)]++;
+			continue;
+		}
+		auto base = name;
+		auto renamed = base + "_" + std::to_string(found->second);
+		while (counts.count(Lower(renamed))) {
+			counts[Lower(base)]++;
+			renamed = base + "_" + std::to_string(counts[Lower(base)]);
+		}
+		name = renamed;
+		counts[Lower(renamed)]++;
+	}
+}
+
+std::set<std::string> IcebergRestSchema::ListViewNames(Context &context, IcebergRestTransaction &transaction) {
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto listed = transaction.listed_views.find(encoded);
+		if (listed != transaction.listed_views.end()) {
+			return listed->second;
+		}
+		// the catalog has no schema the transaction creates yet
+		if (transaction.created_schemas.count(key)) {
+			return std::set<std::string>();
+		}
+	}
+	auto &database = GetRestDatabase();
+	std::set<std::string> names;
+	if (database.list_views) {
+		try {
+			std::string page_token;
+			do {
+				auto url = database.Url("namespaces/" + encoded + "/views");
+				if (!page_token.empty()) {
+					url += "?pageToken=" + UrlEncode(page_token);
+				}
+				JsonDocument doc(Request(context, database.options, url).body, "view list");
+				size_t index, max;
+				yyjson_val *entry;
+				yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "identifiers"), index, max, entry) {
+					names.insert(JsonString(entry, "name"));
+				}
+				page_token = JsonString(doc.Root(), "next-page-token");
+			} while (!page_token.empty());
+		} catch (HTTPException &error) {
+			// as the original, a refused view listing lists no views
+			if (error.GetStatusCode() != 403) {
+				throw;
+			}
+			names.clear();
+			context.Log(LogLevel::LOG_WARNING,
+			            "Iceberg catalog refused a listing: " +
+			                (error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage()));
+		}
+	}
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	return transaction.listed_views.emplace(encoded, std::move(names)).first->second;
+}
+
+VirtualViewEntry *IcebergRestSchema::FindView(Context &context, IcebergRestTransaction &transaction,
+                                              const std::string &name) {
+	TableKey view_key(encoded, name);
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		if (transaction.deleted_views.count(view_key)) {
+			return nullptr;
+		}
+		auto cached = transaction.views.find(view_key);
+		if (cached != transaction.views.end()) {
+			return cached->second;
+		}
+	}
+	auto &database = GetRestDatabase();
+	if (!database.load_views) {
+		return nullptr;
+	}
+	// as a table lookup, a name that reads like a file path is a view only when the listing has it
+	if (name.find_first_of("/\\") != std::string::npos && database.list_views &&
+	    !ListViewNames(context, transaction).count(name)) {
+		return nullptr;
+	}
+	auto response = Request(context, database.options,
+	                        database.Url("namespaces/" + encoded + "/views/" + UrlEncode(name)), false, true);
+	if (response.missing) {
+		return nullptr;
+	}
+	// as the original (IcebergTableSet::ApplyViewLoadResult): the duckdb SQL of the current version, with the names of
+	// its schema as the column names
+	JsonDocument doc(response.body, "view load");
+	auto metadata = yyjson_obj_get(doc.Root(), "metadata");
+	auto current_version_id = JsonInt(metadata, "current-version-id", -1);
+	yyjson_val *version = nullptr;
+	size_t index, max;
+	yyjson_val *entry;
+	yyjson_arr_foreach(yyjson_obj_get(metadata, "versions"), index, max, entry) {
+		if (JsonInt(entry, "version-id", -1) == current_version_id) {
+			version = entry;
+			break;
+		}
+	}
+	std::string sql;
+	std::vector<std::string> aliases;
+	if (version) {
+		yyjson_arr_foreach(yyjson_obj_get(version, "representations"), index, max, entry) {
+			if (JsonString(entry, "type") == "sql" && JsonString(entry, "dialect") == "duckdb") {
+				sql = JsonString(entry, "sql");
+				break;
+			}
+		}
+		auto schema_id = JsonInt(version, "schema-id", -1);
+		yyjson_arr_foreach(yyjson_obj_get(metadata, "schemas"), index, max, entry) {
+			if (JsonInt(entry, "schema-id", -1) != schema_id) {
+				continue;
+			}
+			size_t field_index, field_max;
+			yyjson_val *field;
+			yyjson_arr_foreach(yyjson_obj_get(entry, "fields"), field_index, field_max, field) {
+				aliases.push_back(JsonString(field, "name"));
+			}
+			break;
+		}
+	}
+	std::string unsupported;
+	if (sql.empty()) {
+		unsupported = "no SQL representation with dialect 'duckdb'";
+	} else {
+		auto default_catalog = yyjson_obj_get(version, "default-catalog");
+		std::vector<std::string> default_namespace;
+		yyjson_arr_foreach(yyjson_obj_get(version, "default-namespace"), index, max, entry) {
+			if (yyjson_is_str(entry)) {
+				default_namespace.emplace_back(yyjson_get_str(entry), yyjson_get_len(entry));
+			}
+		}
+		if (yyjson_is_str(default_catalog) && Lower(yyjson_get_str(default_catalog)) != Lower(database.database_name)) {
+			unsupported = "a different default catalog is not supported";
+		} else if (default_namespace != levels) {
+			unsupported = "a different default namespace is not supported";
+		}
+	}
+	std::unique_ptr<VirtualViewEntry> view;
+	if (unsupported.empty()) {
+		VirtualViewInfo info(name, sql);
+		for (auto &alias : aliases) {
+			info.AddColumnAlias(alias);
+		}
+		try {
+			view = std::make_unique<VirtualViewEntry>(*this, info);
+		} catch (std::exception &error) {
+			std::string message = error.what();
+			if (message.find("must be a single SELECT statement") != std::string::npos) {
+				unsupported = "its SQL representation must contain a single SELECT statement";
+			} else {
+				unsupported = "its SQL dialect cannot be parsed by DuckDB";
+				context.Log(LogLevel::LOG_WARNING, "View '" + name + "' SQL could not be parsed by DuckDB: " + message,
+				            "Iceberg");
+			}
+		}
+	}
+	if (!unsupported.empty()) {
+		// as the original's UnsupportedIcebergViewEntry, the view fails once it is queried
+		VirtualViewInfo info(name, "SELECT error(" +
+		                               SQLString("Cannot query Iceberg view " + name + ": " + unsupported) + ")");
+		view = std::make_unique<VirtualViewEntry>(*this, info);
+	}
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	auto &slot = transaction.views[view_key];
+	if (!slot) {
+		slot = view.get();
+		transaction.view_entries.push_back(std::move(view));
+	}
+	return slot;
+}
+
+VirtualViewEntry &IcebergRestSchema::CreateView(ViewCreateInput &input) {
+	// as the original (IcebergSchemaEntry::CreateView)
+	if (input.IsReplace()) {
+		throw NotImplementedException("CREATE OR REPLACE not supported for Iceberg views. Run DROP VIEW and CREATE "
+		                              "VIEW in separate transactions");
+	}
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	auto &database = GetRestDatabase();
+	// the view is only sent at commit, so a catalog without the endpoint is refused now
+	if (!database.create_views) {
+		throw NotImplementedException("This Iceberg REST catalog server does not support creating views");
+	}
+	auto name = database.FoldIdentifier(std::string(input.GetName()));
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.CheckViewChange();
+	}
+	std::string sql(input.GetQuery());
+	// the columns of the view, as the CREATE VIEW binds its query, without running it
+	std::vector<std::string> names;
+	std::vector<LogicalType> types;
+	{
+		auto connection = context.ConnectInTransaction();
+		auto statements = connection.ParseSQL(sql, false);
+		auto statement = statements.Next();
+		auto signature = connection.Bind(statement);
+		for (idx_t i = 0; i < signature.output.GetFieldCount(); i++) {
+			names.emplace_back(signature.output.GetFieldName(i));
+			types.push_back(signature.output.GetFieldType(i));
+		}
+	}
+	std::vector<std::string> aliases;
+	for (idx_t i = 0; i < input.GetColumnAliasCount(); i++) {
+		aliases.emplace_back(input.GetColumnAlias(i));
+	}
+	auto column_names = names;
+	for (idx_t i = 0; i < aliases.size() && i < column_names.size(); i++) {
+		if (!aliases[i].empty()) {
+			column_names[i] = aliases[i];
+		}
+	}
+	// Iceberg schemas need unique field names, as a bound view has
+	DeduplicateNames(column_names);
+	int32_t last_column_id = 0;
+	auto schema = BuildIcebergSchema(column_names, types, 2, last_column_id);
+	VirtualViewInfo info(name, sql);
+	for (auto &alias : aliases) {
+		info.AddColumnAlias(alias);
+	}
+	auto view = std::make_unique<VirtualViewEntry>(*this, info);
+	auto &result = *view;
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	transaction.CheckViewChange();
+	TableKey view_key(encoded, name);
+	transaction.created_views[view_key] = IcebergRestTransaction::CreatedView {levels, sql, SchemaToJSON(schema)};
+	transaction.views[view_key] = view.get();
+	transaction.view_entries.push_back(std::move(view));
+	return result;
+}
+
+void IcebergRestSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
+	// as the original (IcebergSchemaEntry::DropEntry)
+	if (input.IsCascade()) {
+		throw NotImplementedException("DROP VIEW <view_name> CASCADE is not supported for Iceberg views currently");
+	}
+	if (input.IsReplace()) {
+		throw NotImplementedException("CREATE OR REPLACE not supported for Iceberg views. Run DROP VIEW and CREATE "
+		                              "VIEW in separate transactions");
+	}
+	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	std::lock_guard<std::mutex> guard(transaction.lock);
+	std::optional<TableKey> view_key;
+	for (auto &cached : transaction.views) {
+		if (cached.second == &view) {
+			view_key = cached.first;
+		}
+	}
+	if (!view_key) {
+		throw InternalException("DROP VIEW of a view the transaction did not find");
+	}
+	// a view the transaction created is only forgotten
+	if (transaction.created_views.erase(*view_key)) {
+		transaction.views.erase(*view_key);
+		return;
+	}
+	transaction.CheckViewChange();
+	transaction.views.erase(*view_key);
+	transaction.deleted_views.insert(*view_key);
+}
+
+void IcebergRestSchema::AlterView(VirtualViewEntry &, TableAlterInput &) {
+	throw NotImplementedException("ALTER VIEW is not supported in Iceberg catalogs");
 }
 
 //===--------------------------------------------------------------------===//
@@ -7311,6 +7686,10 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 }
 
 void IcebergRestSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
+	if (dynamic_cast<VirtualViewEntry *>(&entry)) {
+		// as the original, which alters a view through ALTER VIEW
+		throw NotImplementedException("ALTER VIEW is not supported in Iceberg catalogs");
+	}
 	auto column_name = input.GetColumnName();
 	auto *table_entry = dynamic_cast<IcebergRestTable *>(&entry);
 	if (!column_name || !table_entry) {
