@@ -3719,6 +3719,11 @@ bool IsIntegralType(LogicalTypeId id) {
 Value CastPartitionValue(Factory &factory, const Value &value, const IcebergColumn &column) {
 	auto type = DuckDBType(factory, column);
 	auto type_name = DuckDBTypeSQL(column).value_or(std::string(type.GetName()));
+	if (type.GetTypeId() == LogicalTypeId::DECIMAL) {
+		// as the original names the type: DECIMAL(10,2)
+		type_name =
+		    "DECIMAL(" + std::to_string(type.GetDecimalWidth()) + "," + std::to_string(type.GetDecimalScale()) + ")";
+	}
 	auto refuse = [&](const std::string &reason) {
 		return BinderException("PARTITION value " + value.ToSQLString() + " cannot be used for column \"" +
 		                       column.name + "\" of type " + type_name + ": " + reason);
