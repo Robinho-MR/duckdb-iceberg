@@ -551,6 +551,8 @@ std::string PartitionValueOfDirectory(const IcebergPartitionField &field, const 
 //! The text of a FLOAT partition value: the digits of its exact DOUBLE widening, so that the value stays the same
 //! after a promotion to DOUBLE
 std::string FloatPartitionText(float value);
+//! A partition value of a manifest as text, nullopt for NULL
+std::optional<std::string> PartitionValueText(const Value &value);
 //! Whether every field of the spec is void or the identity of a top-level column: files are then partitioned on
 //! the columns themselves, which stay in the files, as the original writes them
 bool IdentityPartitionsOnly(const IcebergPartitionSpec &spec, const IcebergSchema &schema);

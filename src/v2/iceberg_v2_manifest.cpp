@@ -97,6 +97,8 @@ NamedRows ReadAvro(Context &context, const std::string &path, Connection *connec
 	return rows;
 }
 
+} // namespace
+
 //! A partition value as text, nullopt for NULL. Every NaN encoding is the same Iceberg partition.
 std::optional<std::string> PartitionValueText(const Value &value) {
 	if (value.IsNull()) {
@@ -111,6 +113,8 @@ std::optional<std::string> PartitionValueText(const Value &value) {
 	}
 	return value.ToText();
 }
+
+namespace {
 
 std::optional<int64_t> OptInt(const Value &value) {
 	if (value.IsNull()) {

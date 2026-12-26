@@ -763,6 +763,8 @@ struct StagedSnapshot {
 	std::set<std::string> row_id_manifests;
 	//! See IcebergFileChanges::partial_rewrite
 	bool partial_rewrite = false;
+	//! See IcebergFileChanges::replace_partitions
+	bool replace_partitions = false;
 	//! The format version of the table the snapshot was staged on: from v3 on, its commit assigns row lineage
 	int32_t format_version = 0;
 };
@@ -995,6 +997,8 @@ struct IcebergFileChanges {
 	std::string operation;
 	//! A copy-on-write rewrite that wrote the kept rows of files it removes, for the state it read
 	bool partial_rewrite = false;
+	//! A dynamic INSERT OVERWRITE: the snapshot replaces the partitions it writes
+	bool replace_partitions = false;
 };
 
 //! The names of the row identity of a table among the columns of a DELETE or
@@ -3534,7 +3538,7 @@ public:
 		}
 	}
 
-private:
+protected:
 	IcebergRestTable &table;
 	//! A CREATE TABLE ... AS that replaces a table adds a snapshot also without rows, as the original does
 	bool publish_empty;
@@ -3781,6 +3785,309 @@ IcebergOverwriteClause ResolveOverwriteClause(INPUT &input, const IcebergTableWr
 	return result;
 }
 
+//! Whether the rows of a file may match the static PARTITION values
+enum class OverwriteMatch : uint8_t { CANNOT, MIGHT, MUST };
+
+//! The text of a partition field of a file, by the field's position in its spec
+const std::optional<std::string> *FilePartitionText(const IcebergDataFile &file, const IcebergPartitionSpec &spec,
+                                                    idx_t field_index) {
+	if (file.partition.size() == spec.fields.size()) {
+		return &file.partition[field_index].second;
+	}
+	for (auto &value : file.partition) {
+		if (value.first == spec.fields[field_index].name) {
+			return &value.second;
+		}
+	}
+	return nullptr;
+}
+
+//! Collects the files an INSERT OVERWRITE replaces, as the original's ReplacedFileCollector
+struct IcebergOverwriteCollector {
+	IcebergOverwriteCollector(Context &context, const IcebergResolvedTable &table, const IcebergOptions &options,
+	                          const IcebergOverwriteClause &clause, bool dynamic,
+	                          const std::vector<IcebergDataFileWritten> &written)
+	    : context(context), table(table), metadata(table.metadata), options(options), clause(clause),
+	      write(TableWrite(table.metadata)) {
+		if (!dynamic) {
+			replace_all = clause.static_values.empty();
+			return;
+		}
+		// a void transform is always NULL and cannot tell partitions apart
+		for (idx_t i = 0; i < write.spec.fields.size(); i++) {
+			if (write.spec.fields[i].transform != "void") {
+				key_fields.push_back(i);
+			}
+		}
+		if (key_fields.empty()) {
+			// the table is one partition, which the written rows replace
+			replace_all = !written.empty();
+			return;
+		}
+		by_partition = true;
+		for (auto &file : written) {
+			std::vector<std::optional<std::string>> key;
+			for (auto i : key_fields) {
+				key.push_back(i < file.partition.size() ? file.partition[i] : std::nullopt);
+			}
+			replaced_partitions.insert(std::move(key));
+		}
+	}
+
+	Context &context;
+	const IcebergResolvedTable &table;
+	const IcebergTableMetadata &metadata;
+	const IcebergOptions &options;
+	const IcebergOverwriteClause &clause;
+	IcebergTableWrite write;
+	bool replace_all = false;
+	//! Dynamic mode: the partitions of the current spec that received rows, by its non-void fields
+	bool by_partition = false;
+	std::vector<idx_t> key_fields;
+	std::set<std::vector<std::optional<std::string>>> replaced_partitions;
+
+	//! Dynamic mode: a file of the current spec in a partition that received rows
+	bool InReplacedPartition(const IcebergManifest &manifest, const IcebergDataFile &file) const {
+		if (manifest.partition_spec_id != write.spec.spec_id) {
+			return false;
+		}
+		std::vector<std::optional<std::string>> key;
+		for (auto i : key_fields) {
+			auto text = FilePartitionText(file, write.spec, i);
+			key.push_back(text ? *text : std::nullopt);
+		}
+		return replaced_partitions.count(key) > 0;
+	}
+
+	//! Static mode: the identity partition values of a file against the static values. The positions in
+	//! `clause.static_values` the file's spec does not partition by are added to `undecided`
+	OverwriteMatch MatchPartitionValues(const IcebergManifest &manifest, const IcebergDataFile &file,
+	                                    std::vector<idx_t> *undecided) const {
+		auto &spec = metadata.GetPartitionSpec(manifest.partition_spec_id);
+		bool all_decided = true;
+		for (idx_t s = 0; s < clause.static_values.size(); s++) {
+			auto &static_value = clause.static_values[s];
+			auto &column = write.schema.columns[static_value.first];
+			const std::optional<std::string> *text = nullptr;
+			for (idx_t i = 0; i < spec.fields.size(); i++) {
+				if (spec.fields[i].transform == "identity" && spec.fields[i].source_id == column.id) {
+					text = FilePartitionText(file, spec, i);
+				}
+			}
+			if (!text) {
+				all_decided = false;
+				if (undecided) {
+					undecided->push_back(s);
+				}
+			} else if (*text != PartitionValueText(static_value.second)) {
+				return OverwriteMatch::CANNOT;
+			}
+		}
+		return all_decided ? OverwriteMatch::MUST : OverwriteMatch::MIGHT;
+	}
+
+	//! Static mode: a data file its partition values do not decide, by the column metrics of the undecided columns
+	OverwriteMatch MatchColumnMetrics(Connection &connection, const IcebergDataFile &file,
+	                                  const std::vector<idx_t> &undecided) const {
+		auto &factory = context.GetFactory();
+		auto result = OverwriteMatch::MUST;
+		for (auto s : undecided) {
+			auto &static_value = clause.static_values[s];
+			auto &column = write.schema.columns[static_value.first];
+			auto nulls = file.null_value_counts.find(column.id);
+			std::optional<int64_t> null_count;
+			if (nulls != file.null_value_counts.end()) {
+				null_count = nulls->second;
+			}
+			if (static_value.second.IsNull()) {
+				if (null_count && *null_count == 0) {
+					return OverwriteMatch::CANNOT;
+				}
+				if (!null_count || *null_count != file.record_count) {
+					result = OverwriteMatch::MIGHT;
+				}
+				continue;
+			}
+			if (null_count && *null_count == file.record_count) {
+				return OverwriteMatch::CANNOT;
+			}
+			auto lower = file.lower_bounds.find(column.id);
+			auto upper = file.upper_bounds.find(column.id);
+			std::optional<std::string> low, high;
+			if (lower != file.lower_bounds.end()) {
+				low = DecodeIcebergPruningBound(factory, column, lower->second, false);
+			}
+			if (upper != file.upper_bounds.end()) {
+				high = DecodeIcebergPruningBound(factory, column, upper->second, true);
+			}
+			if (!low && !high) {
+				result = OverwriteMatch::MIGHT;
+				continue;
+			}
+			auto type = DuckDBTypeSQLWithoutCrs(column);
+			auto value = "CAST(" + static_value.second.ToSQLString() + " AS " + type + ")";
+			auto bound = [&](const std::optional<std::string> &text) {
+				return text ? "CAST(" + SQLString(*text) + " AS " + type + ")" : std::string("NULL::" + type);
+			};
+			auto rows = FetchAll(connection.Execute("SELECT coalesce(" + bound(low) + " > " + value + ", false) OR " +
+			                                        "coalesce(" + bound(high) + " < " + value + ", false), coalesce(" +
+			                                        bound(low) + " = " + value + " AND " + bound(high) + " = " + value +
+			                                        ", false)"));
+			if (rows.at(0)[0].Get<bool>()) {
+				return OverwriteMatch::CANNOT;
+			}
+			auto single_value = rows.at(0)[1].Get<bool>() && null_count && *null_count == 0;
+			if (single_value && (column.type == "float" || column.type == "double")) {
+				auto nans = file.nan_value_counts.find(column.id);
+				single_value = nans != file.nan_value_counts.end() && nans->second == 0;
+			}
+			if (!single_value) {
+				result = OverwriteMatch::MIGHT;
+			}
+		}
+		return result;
+	}
+
+	bool ReplacesDataFile(Connection &connection, const IcebergManifest &manifest, const IcebergDataFile &file) const {
+		if (replace_all) {
+			return true;
+		}
+		if (by_partition) {
+			return InReplacedPartition(manifest, file);
+		}
+		std::vector<idx_t> undecided;
+		auto match = MatchPartitionValues(manifest, file, &undecided);
+		if (match == OverwriteMatch::MIGHT) {
+			match = MatchColumnMetrics(connection, file, undecided);
+		}
+		switch (match) {
+		case OverwriteMatch::MUST:
+			return true;
+		case OverwriteMatch::CANNOT:
+			return false;
+		default:
+			throw InvalidInputException(
+			    "Cannot replace the rows that match the PARTITION values: some, but not all, rows of data file \"" +
+			    file.file_path +
+			    "\" may match. The file was written under a partition spec that does not separate these rows.");
+		}
+	}
+
+	//! A deletion vector goes with its data file, another delete file when its partition is replaced. With static
+	//! values only its partition values count: its column bounds describe the deletes, not the rows they delete
+	bool ReplacesDeleteFile(const IcebergManifest &manifest, const IcebergDataFile &file,
+	                        const std::set<std::string> &replaced_data_files) const {
+		if (Lower(file.file_format) == "puffin" && file.referenced_data_file &&
+		    replaced_data_files.count(*file.referenced_data_file)) {
+			return true;
+		}
+		if (replace_all) {
+			return true;
+		}
+		if (by_partition) {
+			return InReplacedPartition(manifest, file);
+		}
+		return MatchPartitionValues(manifest, file, nullptr) == OverwriteMatch::MUST;
+	}
+
+	//! The files of the current snapshot the overwrite removes, data files first: which delete files go depends on
+	//! them
+	void Collect(IcebergFileChanges &changes) {
+		const IcebergSnapshot *current =
+		    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+		if (!current || (!replace_all && !by_partition && clause.static_values.empty())) {
+			return;
+		}
+		if (by_partition && replaced_partitions.empty()) {
+			return;
+		}
+		changes.manifests = std::make_shared<std::vector<IcebergManifestWithEntries>>(
+		    ReadSnapshotManifests(context, table, *current, options));
+		auto connection = context.ConnectInTransaction();
+		std::set<std::string> replaced_data_files;
+		for (auto content : {ManifestContent::DATA, ManifestContent::DELETES}) {
+			for (auto &manifest : *changes.manifests) {
+				if (manifest.manifest.content != content) {
+					continue;
+				}
+				for (auto &entry : manifest.entries) {
+					if (entry.status == EntryStatus::DELETED) {
+						continue;
+					}
+					auto &file = entry.data_file;
+					if (content == ManifestContent::DATA) {
+						if (file.content != FileContent::DATA ||
+						    !ReplacesDataFile(connection, manifest.manifest, file)) {
+							continue;
+						}
+						replaced_data_files.insert(file.file_path);
+					} else if (!ReplacesDeleteFile(manifest.manifest, file, replaced_data_files)) {
+						continue;
+					}
+					changes.removed_files[manifest.manifest.manifest_path].insert(RemovedFileKey(file));
+				}
+			}
+		}
+	}
+};
+
+//! An INSERT OVERWRITE: one snapshot adds the written files and removes the ones they replace
+class IcebergRestOverwrite : public IcebergRestInsert {
+public:
+	IcebergRestOverwrite(IcebergRestTable &table, IcebergOverwriteClause clause_p, bool dynamic_p)
+	    : IcebergRestInsert(table, false, "INSERT_OVERWRITE"), clause(std::move(clause_p)), dynamic(dynamic_p) {
+	}
+
+	//! With static values the files that go are known before the query runs, as the original plans them
+	void PlanStatic(Context &context, IcebergRestTransaction &transaction) {
+		if (dynamic || clause.static_values.empty()) {
+			return;
+		}
+		std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+		auto state = transaction.GetState(TableKey(table.GetRestSchema().encoded, table.name), table.loaded);
+		planned_snapshot_id = state->table.metadata.current_snapshot_id;
+		planned.emplace();
+		IcebergOverwriteCollector(context, state->table, table.options, clause, false, {}).Collect(*planned);
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		auto &context = input.GetContext();
+		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		auto written = FilesWithRows(files);
+		RecordWrittenFiles(context, transaction, WrittenFilesTableName(table), operation, written);
+		if (dynamic && written.empty()) {
+			// no partition received rows
+			return;
+		}
+		std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+		auto state = transaction.GetState(TableKey(table.GetRestSchema().encoded, table.name), table.loaded);
+		IcebergFileChanges changes;
+		if (planned && planned_snapshot_id == state->table.metadata.current_snapshot_id) {
+			changes = std::move(*planned);
+		} else {
+			IcebergOverwriteCollector(context, state->table, table.options, clause, dynamic, written).Collect(changes);
+		}
+		if (written.empty() && changes.removed_files.empty()) {
+			// no snapshot, but the transaction is not applied again to a newer table either
+			transaction.StageUpdates(table.GetRestSchema(), table.name, table.loaded, {}, {});
+			return;
+		}
+		changes.data_files = std::move(written);
+		// without written rows the snapshot only removes files, which is a delete
+		changes.operation = changes.data_files.empty() ? "delete" : "overwrite";
+		// a concurrent commit fails the transaction: the overwrite decided what to replace on the state it read
+		changes.partial_rewrite = true;
+		changes.replace_partitions = dynamic;
+		StageFileChanges(context, transaction, table.GetRestSchema(), table.name, table.loaded, table.options, changes);
+	}
+
+private:
+	IcebergOverwriteClause clause;
+	bool dynamic;
+	std::optional<IcebergFileChanges> planned;
+	std::optional<int64_t> planned_snapshot_id;
+};
+
 void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 	VerifyEncryption(*loaded, name, true);
 	auto &metadata = loaded->table.metadata;
@@ -3871,9 +4178,6 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	if (!input.WritesFiles()) {
 		throw InternalException("An insert into the Iceberg table '" + name + "' was planned without a write stage");
 	}
-	if (input.IsOverwrite()) {
-		throw NotImplementedException("INSERT OVERWRITE into Iceberg tables is not yet supported");
-	}
 	auto &metadata = loaded->table.metadata;
 	CheckWritable(metadata, name);
 	// a CREATE TABLE ... AS learns the location and the field ids once the
@@ -3884,6 +4188,13 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	CreateMissingParents(input.GetContext().GetFileSystem(), DataDirectory(metadata));
 	input.SetWriteOption("field_ids", ParquetFieldIdsValue(factory, metadata.GetSchema(metadata.current_schema_id)));
 	auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+	if (input.IsOverwrite()) {
+		auto clause = ResolveOverwriteClause(input, TableWrite(metadata), name);
+		auto result =
+		    std::make_unique<IcebergRestOverwrite>(*this, std::move(clause), DynamicOverwrite(input.GetContext()));
+		result->PlanStatic(input.GetContext(), transaction);
+		return std::move(result);
+	}
 	BeginStatementChange(input.GetContext(), transaction);
 	bool publish_empty = false;
 	if (input.GetStatementType() == StatementType::CREATE) {
@@ -4024,6 +4335,9 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	if (staged.removed_data_files > 0 || staged.removed_delete_files > 0) {
 		snapshot.summary.emplace_back("removed-files-size",
 		                              std::to_string(staged.removed_data_size + staged.removed_delete_size));
+	}
+	if (staged.replace_partitions) {
+		snapshot.summary.emplace_back("replace-partitions", "true");
 	}
 	snapshot.summary.emplace_back("changed-partition-count", std::to_string(staged.changed_partitions));
 	auto total_delta = [&](const char *key, int64_t added, int64_t removed) {
@@ -4361,6 +4675,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	staged.snapshot_id = GenerateSnapshotId();
 	staged.operation = changes.operation;
 	staged.partial_rewrite = changes.partial_rewrite;
+	staged.replace_partitions = changes.replace_partitions;
 	staged.format_version = write.format_version;
 	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
 	for (auto &file : files) {
