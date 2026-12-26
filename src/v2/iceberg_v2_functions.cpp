@@ -732,22 +732,16 @@ void MetricsFields(const IcebergColumn &column, const std::string &prefix,
 }
 
 //! iceberg_files: the live files of a snapshot with their metrics, as the manifests record them
-//! The fields of the `partition` struct: those of every spec, by field id, with their names and types; a name two
-//! specs use for other fields gets the field id
+//! The fields of the `partition` struct, by field id: as upstream IcebergPartitionStruct::GetFields, the newest spec
+//! names a field, a field whose source column is gone is left out, and a name two fields share gets the field id
 using PartitionStructFields = std::map<int32_t, std::pair<std::string, std::string>>;
 
 PartitionStructFields GetPartitionStructFields(const IcebergTableMetadata &metadata, const IcebergSchema &schema) {
-	PartitionStructFields partition_fields;
-	std::set<std::string> partition_names;
-	for (auto &spec : metadata.partition_specs) {
-		for (auto &field : spec.second.fields) {
-			if (partition_fields.count(field.field_id)) {
+	std::map<int32_t, std::pair<const IcebergPartitionField *, std::string>> fields;
+	for (auto spec = metadata.partition_specs.rbegin(); spec != metadata.partition_specs.rend(); ++spec) {
+		for (auto &field : spec->second.fields) {
+			if (!schema.FindColumn(field.source_id)) {
 				continue;
-			}
-			auto name = field.name;
-			if (!partition_names.insert(Lower(name)).second) {
-				name += "_" + std::to_string(field.field_id);
-				partition_names.insert(Lower(name));
 			}
 			std::string type;
 			try {
@@ -755,8 +749,24 @@ PartitionStructFields GetPartitionStructFields(const IcebergTableMetadata &metad
 			} catch (std::exception &) {
 				type = "VARCHAR";
 			}
-			partition_fields.emplace(field.field_id, std::make_pair(name, type));
+			auto existing = fields.find(field.field_id);
+			if (existing == fields.end()) {
+				fields.emplace(field.field_id, std::make_pair(&field, type));
+			} else if (existing->second.first->transform == "void" && field.transform != "void") {
+				// a field dropped from a v1 table becomes void: use the field from before it was dropped
+				existing->second = std::make_pair(&field, type);
+			}
 		}
+	}
+	PartitionStructFields partition_fields;
+	std::set<std::string> partition_names;
+	for (auto &entry : fields) {
+		auto name = entry.second.first->name;
+		if (!partition_names.insert(Lower(name)).second) {
+			name += "_" + std::to_string(entry.first);
+			partition_names.insert(Lower(name));
+		}
+		partition_fields.emplace(entry.first, std::make_pair(name, entry.second.second));
 	}
 	return partition_fields;
 }
