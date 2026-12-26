@@ -8388,6 +8388,20 @@ std::string NormalizeOrphanPath(const std::string &path) {
 	return IsLocalOrphanPath(path) ? NormalizeLocalOrphanPath(path) : path;
 }
 
+//! A path without segments below its root, a bucket root included (upstream Path::GetPathSegments)
+bool IsStorageRoot(const std::string &path) {
+	auto normalized = NormalizeOrphanPath(path);
+	auto scheme = normalized.find("://");
+	if (scheme != std::string::npos) {
+		auto authority_end = normalized.find('/', scheme + 3);
+		normalized = authority_end == std::string::npos ? std::string() : normalized.substr(authority_end);
+	} else if (normalized.size() >= 2 && std::isalpha(static_cast<unsigned char>(normalized[0])) &&
+	           normalized[1] == ':') {
+		normalized = normalized.substr(2);
+	}
+	return normalized.find_first_not_of("/\\") == std::string::npos;
+}
+
 bool HasNormalizedPathPrefix(const std::string &path, const std::string &prefix) {
 	if (path == prefix) {
 		return true;
@@ -9008,7 +9022,7 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 		return result;
 	}
 	RequireAbsoluteOrphanPath(scan_root, "scan location");
-	if (!input.dry_run && NormalizeOrphanPath(scan_root).find_first_not_of('/') == std::string::npos) {
+	if (!input.dry_run && IsStorageRoot(scan_root)) {
 		throw InvalidConfigurationException(
 		    OrphanError("physical deletion requires a directory below the storage root"));
 	}
