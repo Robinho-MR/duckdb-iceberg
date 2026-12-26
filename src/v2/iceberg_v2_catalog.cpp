@@ -432,6 +432,8 @@ struct RestOptions {
 	bool stage_create_tables = true;
 	//! Whether table metadata is read from the metadata-location file instead of the inline metadata of a response
 	bool use_metadata_location = false;
+	//! Whether a table the catalog creates without stage-create gets no metadata updates at commit
+	bool skip_create_table_metadata_updates = false;
 	//! Whether the prefix is one path segment even when it has slashes
 	bool encode_entire_prefix = false;
 	//! Headers every request carries, by lower-case name
@@ -1279,25 +1281,27 @@ OptionLayer ConfigOptionLayer(yyjson_val *section) {
 	if (!yyjson_is_obj(section)) {
 		return result;
 	}
-	static constexpr const char *NAMES[][2] = {{"rest.auth.type", "authorization_type"},
-	                                           {"authorization_type", "authorization_type"},
-	                                           {"rest.signing-region", "sigv4_region"},
-	                                           {"sigv4_region", "sigv4_region"},
-	                                           {"rest.signing-name", "sigv4_service"},
-	                                           {"sigv4_service", "sigv4_service"},
-	                                           {"token", "token"},
-	                                           {"uri", "uri"},
-	                                           {"default_schema", "default_schema"},
-	                                           {"client.region", "default_region"},
-	                                           {"namespace-separator", "namespace_separator"},
-	                                           {"namespace_separator", "namespace_separator"},
-	                                           {"prefix", "prefix"},
-	                                           {"encode_entire_prefix", "encode_entire_prefix"},
-	                                           {"stage_create_tables", "stage_create_tables"},
-	                                           {"use_metadata_location", "use_metadata_location"},
-	                                           {"s3.delete-enabled", "remove_files_on_delete"},
-	                                           {"remove_files_on_delete", "remove_files_on_delete"},
-	                                           {"default_region", "default_region"}};
+	static constexpr const char *NAMES[][2] = {
+	    {"rest.auth.type", "authorization_type"},
+	    {"authorization_type", "authorization_type"},
+	    {"rest.signing-region", "sigv4_region"},
+	    {"sigv4_region", "sigv4_region"},
+	    {"rest.signing-name", "sigv4_service"},
+	    {"sigv4_service", "sigv4_service"},
+	    {"token", "token"},
+	    {"uri", "uri"},
+	    {"default_schema", "default_schema"},
+	    {"client.region", "default_region"},
+	    {"namespace-separator", "namespace_separator"},
+	    {"namespace_separator", "namespace_separator"},
+	    {"prefix", "prefix"},
+	    {"encode_entire_prefix", "encode_entire_prefix"},
+	    {"stage_create_tables", "stage_create_tables"},
+	    {"use_metadata_location", "use_metadata_location"},
+	    {"skip_create_table_metadata_updates", "skip_create_table_metadata_updates"},
+	    {"s3.delete-enabled", "remove_files_on_delete"},
+	    {"remove_files_on_delete", "remove_files_on_delete"},
+	    {"default_region", "default_region"}};
 	size_t index, max;
 	yyjson_val *key, *value;
 	yyjson_obj_foreach(section, index, max, key, value) {
@@ -1586,6 +1590,10 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		}
 	}
 	// as the other options, the server's defaults apply below ATTACH, and the AWS presets below them
+	if (auto skip_updates = input.GetOption("skip_create_table_metadata_updates")) {
+		client["skip_create_table_metadata_updates"] =
+		    !skip_updates->IsNull() && OptionBool(*skip_updates) ? "true" : "false";
+	}
 	if (auto use_location = input.GetOption("use_metadata_location")) {
 		client["use_metadata_location"] = !use_location->IsNull() && OptionBool(*use_location) ? "true" : "false";
 	}
@@ -1604,8 +1612,7 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		client["remove_files_on_delete"] = !remove_files->IsNull() && OptionBool(*remove_files) ? "true" : "false";
 	}
 	// Options of writes this implementation does not use
-	for (auto name : {"skip_create_table_metadata_updates", "default_table_location_from_namespace", "table_resolution",
-	                  "max_table_staleness"}) {
+	for (auto name : {"default_table_location_from_namespace", "table_resolution", "max_table_staleness"}) {
 		input.GetOption(name);
 	}
 	if (auto encode = input.GetOption("encode_entire_prefix")) {
@@ -1793,6 +1800,9 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	}
 	if (auto use_location = LayerValue(resolved, "use_metadata_location")) {
 		options.use_metadata_location = Lower(*use_location) == "true";
+	}
+	if (auto skip_updates = LayerValue(resolved, "skip_create_table_metadata_updates")) {
+		options.skip_create_table_metadata_updates = Lower(*skip_updates) == "true";
 	}
 	if (set_stage_create_tables && !remove_files) {
 		remove_files_on_delete = false;
@@ -5887,6 +5897,20 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		transaction.created_tables.push_back(
 		    {levels, name, loaded->metadata_location, loaded->table.metadata.table_uuid});
+		// as the original (iceberg_table_set.cpp), the commit sends the create updates, with the requirements of the
+		// state the catalog created
+		if (!database.options.skip_create_table_metadata_updates) {
+			auto &table = transaction.pending[key];
+			transaction.change = IcebergRestTransaction::Change::UPDATE;
+			table.levels = levels;
+			table.name = name;
+			table.base = loaded;
+			table.append_only = false;
+			table.requirements.push_back(
+			    "{\"type\": \"assert-table-uuid\", \"uuid\": " + JsonQuote(loaded->table.metadata.table_uuid) + "}");
+			table.requirement_types.insert("assert-table-uuid");
+			table.updates = CreateTableUpdates(loaded->metadata_json);
+		}
 	}
 	if (stage) {
 		// the transaction creates the staged table when it commits, with the metadata the catalog staged
