@@ -8512,24 +8512,6 @@ std::string ExpireError(const std::string &message) {
 	return std::string(EXPIRE_SNAPSHOTS_NAME) + ": " + message;
 }
 
-bool IsIntegralType(LogicalTypeId id) {
-	switch (id) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UHUGEINT:
-		return true;
-	default:
-		return false;
-	}
-}
-
 bool IsFiniteTimestamp(int64_t micros) {
 	return micros != std::numeric_limits<int64_t>::max() && micros != -std::numeric_limits<int64_t>::max();
 }
