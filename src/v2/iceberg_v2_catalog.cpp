@@ -840,7 +840,8 @@ public:
 			}
 		}
 	}
-	void CleanupWrittenFiles(Context &context);
+	//! `rejected`: the commit failed with a known outcome, so the catalog references none of the files
+	void CleanupWrittenFiles(Context &context, bool rejected = false);
 
 	//! Makes the changes of a statement to a table part of the transaction, and the transaction see them
 	void StageUpdates(IcebergRestSchema &schema, const std::string &name, const std::shared_ptr<LoadedTable> &loaded,
@@ -5090,6 +5091,8 @@ void IcebergRestTransaction::Commit(Context &context) {
 	} catch (Exception &error) {
 		ReleaseTableEntries();
 		if (commit_outcome_known) {
+			// as the original (IcebergTransaction::CleanupFiles), a rejected commit leaves no file referenced
+			CleanupWrittenFiles(context, true);
 			DropCreatedTables(context);
 		}
 		auto message = error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage();
@@ -5131,11 +5134,11 @@ void IcebergRestTransaction::Commit(Context &context) {
 	}
 }
 
-void IcebergRestTransaction::CleanupWrittenFiles(Context &context) {
+void IcebergRestTransaction::CleanupWrittenFiles(Context &context, bool rejected) {
 	std::map<TableKey, std::vector<std::string>> files;
 	{
 		std::lock_guard<std::mutex> guard(written_lock);
-		if (commit_attempted || !database.remove_files_on_delete) {
+		if ((commit_attempted && !rejected) || !database.remove_files_on_delete) {
 			return;
 		}
 		files = std::move(written_files);
