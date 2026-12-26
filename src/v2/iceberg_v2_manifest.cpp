@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -1270,6 +1271,7 @@ TrackedFile ReadLeafEntry(const Record &row) {
 
 //! A node of the result of parquet_schema
 struct ParquetSchemaNode {
+	std::string name;
 	std::optional<int32_t> field_id;
 	bool list = false;
 	bool repeated = false;
@@ -1282,6 +1284,9 @@ ParquetSchemaNode ParseSchemaNode(const std::vector<std::vector<Value>> &rows, i
 	}
 	auto &row = rows[next++];
 	ParquetSchemaNode node;
+	if (row.size() > 5 && !row[5].IsNull()) {
+		node.name = row[5].ToText();
+	}
 	if (!row[1].IsNull()) {
 		node.field_id = static_cast<int32_t>(GetInt(row[1]));
 	}
@@ -2358,6 +2363,841 @@ void RegisterMumblingFunctions(Extension &extension, Factory &factory) {
 		read.SetExecCallback(ReadMumblingExec);
 		extension.Register(read);
 	}
+}
+
+//===--------------------------------------------------------------------===//
+// V4: writing Parquet root and leaf manifests, as upstream's iceberg_root_manifest_writer.cpp,
+// iceberg_leaf_manifest_writer.cpp and iceberg_parquet_manifest_writer.cpp
+//===--------------------------------------------------------------------===//
+namespace {
+
+//! A top-level column of the parent root, as its file stores it
+struct ParentColumn {
+	std::string name;
+	LogicalType type;
+	ParquetSchemaNode node;
+	std::optional<int32_t> id;
+};
+
+//! A column of the manifest a write produces
+struct ManifestColumn {
+	int32_t id = 0;
+	std::string name;
+	std::string type;
+	std::string field_ids;
+	//! The value of a row the parent root has, over its row `p`
+	std::string carried;
+};
+
+//! The manifest_info a new manifest reference records
+struct NewManifestInfo {
+	int32_t format_version = 0;
+	int64_t added_files = 0;
+	int64_t existing_files = 0;
+	int64_t deleted_files = 0;
+	int64_t added_rows = 0;
+	int64_t existing_rows = 0;
+	int64_t deleted_rows = 0;
+	int64_t min_sequence_number = 0;
+};
+
+//! A row of a manifest the write produces: a live entry of the parent root, a new data file, or a new reference
+struct ManifestRow {
+	enum class Kind : uint8_t { CARRIED, DATA_FILE, REFERENCE };
+	Kind kind = Kind::CARRIED;
+	idx_t parent_row = 0;
+	const IcebergV4DataFile *file = nullptr;
+	//! For the placement: the content, record count, spec, sequence number and first row ID
+	int32_t content = tracked_file::DATA;
+	int64_t record_count = 0;
+	std::optional<int32_t> spec_id;
+	int64_t sequence_number = 0;
+	std::optional<int64_t> first_row_id;
+	//! A reference
+	std::string location;
+	std::string file_format;
+	int64_t file_size = 0;
+	int32_t status = 1;
+	std::optional<int64_t> snapshot_id;
+	std::optional<int64_t> timestamp_ms;
+	NewManifestInfo info;
+};
+
+std::string OptionalSQL(const std::optional<int64_t> &value) {
+	return value ? std::to_string(*value) : std::string("NULL");
+}
+
+//! A commit time in ms as a TIMESTAMPTZ literal, independent of the session's time zone
+std::string TimestampLiteral(int64_t ms) {
+	auto days = ms >= 0 ? ms / 86400000 : -((-ms + 86399999) / 86400000);
+	auto in_day = ms - days * 86400000;
+	// civil_from_days (Howard Hinnant)
+	auto z = days + 719468;
+	auto era = (z >= 0 ? z : z - 146096) / 146097;
+	auto doe = z - era * 146097;
+	auto yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	auto y = yoe + era * 400;
+	auto doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	auto mp = (5 * doy + 2) / 153;
+	auto d = doy - (153 * mp + 2) / 5 + 1;
+	auto m = mp < 10 ? mp + 3 : mp - 9;
+	y += m <= 2 ? 1 : 0;
+	char buffer[64];
+	snprintf(buffer, sizeof(buffer), "%04lld-%02lld-%02lld %02lld:%02lld:%02lld.%03lld+00", static_cast<long long>(y),
+	         static_cast<long long>(m), static_cast<long long>(d), static_cast<long long>(in_day / 3600000),
+	         static_cast<long long>(in_day / 60000 % 60), static_cast<long long>(in_day / 1000 % 60),
+	         static_cast<long long>(in_day % 1000));
+	return "'" + std::string(buffer) + "'::TIMESTAMPTZ";
+}
+
+std::string FieldIdsOf(const ParquetSchemaNode &node) {
+	if (node.list && node.children.size() == 1) {
+		auto &middle = node.children[0];
+		auto &element = middle.repeated && middle.children.size() == 1 ? middle.children[0] : middle;
+		std::string result = "{'element': " + FieldIdsOf(element);
+		if (node.field_id) {
+			result += ", '__duckdb_field_id': " + std::to_string(*node.field_id);
+		}
+		return result + "}";
+	}
+	if (node.children.empty()) {
+		return node.field_id ? std::to_string(*node.field_id) : std::string("NULL");
+	}
+	std::string result;
+	if (node.field_id) {
+		result = "'__duckdb_field_id': " + std::to_string(*node.field_id);
+	}
+	for (auto &child : node.children) {
+		result += (result.empty() ? "" : ", ") + SQLString(child.name) + ": " + FieldIdsOf(child);
+	}
+	return "{" + result + "}";
+}
+
+std::string StructFieldIds(int32_t id, const std::vector<std::pair<std::string, std::string>> &children) {
+	std::string result = "{'__duckdb_field_id': " + std::to_string(id);
+	for (auto &child : children) {
+		result += ", " + SQLString(child.first) + ": " + child.second;
+	}
+	return result + "}";
+}
+
+//! The child of a struct node with a field ID
+const ParquetSchemaNode *ChildById(const ParquetSchemaNode &node, int32_t id, idx_t *index = nullptr) {
+	for (idx_t i = 0; i < node.children.size(); i++) {
+		if (node.children[i].field_id == id) {
+			if (index) {
+				*index = i;
+			}
+			return &node.children[i];
+		}
+	}
+	return nullptr;
+}
+
+//! Iceberg type promotions for values copied into a Parquet manifest
+bool IsTypePromotion(const LogicalType &from, const LogicalType &to) {
+	switch (from.GetTypeId()) {
+	case LogicalTypeId::INTEGER:
+		return to.GetTypeId() == LogicalTypeId::BIGINT;
+	case LogicalTypeId::FLOAT:
+		return to.GetTypeId() == LogicalTypeId::DOUBLE;
+	case LogicalTypeId::DATE:
+		return to.GetTypeId() == LogicalTypeId::TIMESTAMP || to.GetTypeId() == LogicalTypeId::TIMESTAMP_NS;
+	case LogicalTypeId::DECIMAL:
+		return to.GetTypeId() == LogicalTypeId::DECIMAL && to.GetDecimalScale() == from.GetDecimalScale() &&
+		       to.GetDecimalWidth() > from.GetDecimalWidth();
+	default:
+		return false;
+	}
+}
+
+//! The base ID of a stats struct of a table column or a stats-only field
+std::optional<int32_t> ColumnIdFromStatsId(int32_t base) {
+	if (base >= 10000 && base < 200000000 && (base - 10000) % 200 == 0) {
+		return (base - 10000) / 200;
+	}
+	return std::nullopt;
+}
+
+class V4ManifestWriter {
+public:
+	V4ManifestWriter(Context &context, const IcebergV4RootInput &input, std::vector<std::string> &created)
+	    : context(context), factory(context.GetFactory()), input(input), metadata(*input.metadata), write(*input.write),
+	      created(created), connection(context.ConnectInTransaction()) {
+	}
+
+	IcebergV4RootWritten Write();
+
+private:
+	std::optional<LogicalType> TypeOf(const std::string &sql) {
+		if (sql.empty()) {
+			return std::nullopt;
+		}
+		try {
+			return factory.ParseType(sql);
+		} catch (std::exception &) {
+			return std::nullopt;
+		}
+	}
+	//! The result type of a partition field in every spec it is in, or empty when they differ or none is known
+	std::string PartitionFieldResultType(int32_t field_id);
+	std::string StatsOnlyBoundType(const IcebergStatsField &definition);
+	void ReadParent();
+	void BuildColumns();
+	std::string ContentStatsColumn(const ParentColumn &parent, std::string &type, std::string &field_ids);
+	std::string NewRowValue(const ManifestColumn &column, const ManifestRow &row, bool root);
+	std::string TrackingSQL(const ManifestRow &row, bool root);
+	int64_t WriteManifest(const std::string &path, const std::vector<const ManifestRow *> &rows, bool root);
+	ManifestRow WriteLeaf(const std::vector<const ManifestRow *> &rows, int64_t first_new_row_id);
+
+	Context &context;
+	Factory &factory;
+	const IcebergV4RootInput &input;
+	const IcebergTableMetadata &metadata;
+	const IcebergTableWrite &write;
+	std::vector<std::string> &created;
+	Connection connection;
+	std::vector<ParentColumn> parent_columns;
+	std::unordered_map<int32_t, idx_t> parent_index;
+	ParsedV4Manifest parent;
+	std::vector<ManifestColumn> columns;
+	//! Partition field ID to the name and type of its child of the partition column
+	std::map<int32_t, std::string> partition_types;
+};
+
+std::string V4ManifestWriter::PartitionFieldResultType(int32_t field_id) {
+	std::string result;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			if (field.field_id != field_id || field.transform == "void") {
+				continue;
+			}
+			std::string type;
+			try {
+				type = PartitionResultType(field, write.PartitionSchema());
+			} catch (std::exception &) {
+				continue;
+			}
+			if (!result.empty() && result != type) {
+				// a table upgraded from V1 can reuse a partition field ID for different types
+				return std::string();
+			}
+			result = type;
+		}
+	}
+	return result;
+}
+
+std::string V4ManifestWriter::StatsOnlyBoundType(const IcebergStatsField &definition) {
+	if (definition.data_type) {
+		IcebergColumn column;
+		column.type = *definition.data_type;
+		try {
+			return DuckDBTypeSQLWithoutCrs(column);
+		} catch (std::exception &) {
+			return std::string();
+		}
+	}
+	if (definition.type == "partition-value" && definition.partition_field_id) {
+		return PartitionFieldResultType(*definition.partition_field_id);
+	}
+	// copied stats of a registered type this writer does not understand keep their types
+	return std::string();
+}
+
+void V4ManifestWriter::ReadParent() {
+	if (!input.parent_root) {
+		return;
+	}
+	auto &path = *input.parent_root;
+	parent = ReadParquetManifest(context, path, true);
+	(void)metadata.GetSchema(parent.schema_id);
+	auto schema_rows = FetchAll(connection.Execute(
+	    "SELECT num_children, field_id, converted_type::VARCHAR, logical_type::VARCHAR, repetition_type::VARCHAR, "
+	    "name FROM parquet_schema(" +
+	    SQLString(path) + ")"));
+	idx_t next = 0;
+	auto root = ParseSchemaNode(schema_rows, next);
+	auto described = connection.Execute("SELECT * FROM read_parquet(" + SQLString(path) +
+	                                    ", binary_as_string = false, hive_partitioning = false) LIMIT 0");
+	auto schema = described.GetSchema();
+	if (schema.GetFieldCount() != root.children.size()) {
+		throw InvalidInputException("Unexpected columns in Parquet manifest '" + path + "'");
+	}
+	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+		ParentColumn column {std::string(schema.GetFieldName(i)), schema.GetFieldType(i), root.children[i],
+		                     root.children[i].field_id};
+		if (column.id) {
+			parent_index.emplace(*column.id, parent_columns.size());
+		}
+		parent_columns.push_back(std::move(column));
+	}
+}
+
+std::string V4ManifestWriter::ContentStatsColumn(const ParentColumn &parent_column, std::string &type,
+                                                 std::string &field_ids) {
+	auto &schema = metadata.GetSchema(input.schema_id);
+	auto source = "p." + SQLIdentifier(parent_column.name);
+	std::string pack, types;
+	std::vector<std::pair<std::string, std::string>> ids;
+	for (idx_t i = 0; i < parent_column.node.children.size() && i < parent_column.type.GetStructChildCount(); i++) {
+		auto &node = parent_column.node.children[i];
+		auto name = parent_column.type.GetStructChildName(i);
+		auto child_type = parent_column.type.GetStructChildType(i);
+		auto child = source + "." + SQLIdentifier(name);
+		auto child_sql = child;
+		auto child_type_sql = child_type.ToText();
+		auto base = node.field_id ? ColumnIdFromStatsId(*node.field_id) : std::nullopt;
+		if (base) {
+			auto column = schema.FindColumn(*base);
+			auto definition = metadata.stats_fields.find(*base);
+			if (!column && definition == metadata.stats_fields.end()) {
+				continue;
+			}
+			std::string target_sql;
+			if (column) {
+				try {
+					target_sql = DuckDBTypeSQLWithoutCrs(*column);
+				} catch (std::exception &) {
+				}
+			} else {
+				target_sql = StatsOnlyBoundType(definition->second);
+			}
+			auto target = TypeOf(target_sql);
+			if (target && child_type.GetTypeId() == LogicalTypeId::STRUCT) {
+				// the lower and upper bounds take a promoted type; one outside of its range makes the field's stats
+				// unknown
+				std::string promoted_types, overflow;
+				bool promoted = false;
+				for (idx_t j = 0; j < child_type.GetStructChildCount(); j++) {
+					auto stat_name = child_type.GetStructChildName(j);
+					auto stat_type = child_type.GetStructChildType(j);
+					auto stat_id = j < node.children.size() ? node.children[j].field_id : std::nullopt;
+					auto stat_sql = stat_type.ToText();
+					if (stat_id && (*stat_id == *node.field_id + 1 || *stat_id == *node.field_id + 2) &&
+					    IsTypePromotion(stat_type, *target)) {
+						stat_sql = target_sql;
+						promoted = true;
+						auto value = child + "." + SQLIdentifier(stat_name);
+						overflow += (overflow.empty() ? "" : " OR ") + std::string("(") + value +
+						            " IS NOT NULL AND TRY_CAST(" + value + " AS " + target_sql + ") IS NULL)";
+					}
+					promoted_types += (promoted_types.empty() ? "" : ", ") + SQLIdentifier(stat_name) + " " + stat_sql;
+				}
+				if (promoted) {
+					child_type_sql = "STRUCT(" + promoted_types + ")";
+					child_sql =
+					    "CASE WHEN " + overflow + " THEN NULL ELSE CAST(" + child + " AS " + child_type_sql + ") END";
+				}
+			}
+		}
+		pack += (pack.empty() ? "" : ", ") + SQLIdentifier(name) + " := " + child_sql;
+		types += (types.empty() ? "" : ", ") + SQLIdentifier(name) + " " + child_type_sql;
+		ids.emplace_back(name, FieldIdsOf(node));
+	}
+	if (pack.empty()) {
+		return std::string();
+	}
+	type = "STRUCT(" + types + ")";
+	field_ids = StructFieldIds(tracked_file::CONTENT_STATS, ids);
+	return "CASE WHEN " + source + " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END";
+}
+
+void V4ManifestWriter::BuildColumns() {
+	using namespace tracked_file;
+	auto parent_child = [&](int32_t column_id, int32_t child_id) -> std::string {
+		auto entry = parent_index.find(column_id);
+		if (entry == parent_index.end()) {
+			return "NULL";
+		}
+		auto &column = parent_columns[entry->second];
+		idx_t index = 0;
+		if (!ChildById(column.node, child_id, &index) || index >= column.type.GetStructChildCount()) {
+			return "NULL";
+		}
+		return "p." + SQLIdentifier(column.name) + "." + SQLIdentifier(column.type.GetStructChildName(index));
+	};
+	auto parent_column = [&](int32_t id) -> std::string {
+		auto entry = parent_index.find(id);
+		return entry == parent_index.end() ? std::string("NULL")
+		                                   : "p." + SQLIdentifier(parent_columns[entry->second].name);
+	};
+	auto scalar = [&](int32_t id, const char *name, const char *type) {
+		columns.push_back({id, name, type, std::to_string(id), parent_column(id)});
+	};
+	scalar(CONTENT_TYPE, "content_type", "INTEGER");
+	// the tracking of a carried entry is EXISTING, with the commit time it inherited from the parent
+	{
+		static constexpr std::pair<int32_t, const char *> TRACKING_FIELDS[] = {
+		    {STATUS, "status"},
+		    {SNAPSHOT_ID, "snapshot_id"},
+		    {5, "modified_snapshot_id"},
+		    {SEQUENCE_NUMBER, "sequence_number"},
+		    {FILE_SEQUENCE_NUMBER, "file_sequence_number"},
+		    {FIRST_ROW_ID, "first_row_id"},
+		    {SNAPSHOT_TIMESTAMP, "snapshot_timestamp"}};
+		std::vector<std::pair<std::string, std::string>> ids;
+		std::string pack;
+		for (auto &field : TRACKING_FIELDS) {
+			ids.emplace_back(field.second, std::to_string(field.first));
+			std::string value;
+			if (field.first == STATUS) {
+				value = "0";
+			} else if (field.first == SNAPSHOT_TIMESTAMP) {
+				value = "coalesce(" + parent_child(TRACKING, SNAPSHOT_TIMESTAMP) + ", " +
+				        (input.parent_timestamp_ms ? TimestampLiteral(*input.parent_timestamp_ms) : "NULL") + ")";
+			} else {
+				value = parent_child(TRACKING, field.first);
+			}
+			pack += (pack.empty() ? "" : ", ") + std::string(field.second) + " := " + value;
+		}
+		columns.push_back({TRACKING, "tracking",
+		                   "STRUCT(status INTEGER, snapshot_id BIGINT, modified_snapshot_id BIGINT, sequence_number "
+		                   "BIGINT, file_sequence_number BIGINT, first_row_id BIGINT, snapshot_timestamp TIMESTAMPTZ)",
+		                   StructFieldIds(TRACKING, ids), "struct_pack(" + pack + ")"});
+	}
+	scalar(LOCATION, "location", "VARCHAR");
+	scalar(FILE_FORMAT, "file_format", "VARCHAR");
+	scalar(FILE_SIZE, "file_size_in_bytes", "BIGINT");
+	scalar(RECORD_COUNT, "record_count", "BIGINT");
+	scalar(SPEC_ID, "spec_id", "INTEGER");
+	scalar(SORT_ORDER_ID, "sort_order_id", "INTEGER");
+
+	// the partition fields of the default spec, and those of the copied files
+	for (auto &field : write.spec.fields) {
+		try {
+			partition_types[field.field_id] = PartitionResultType(field, write.PartitionSchema());
+		} catch (std::exception &) {
+		}
+	}
+	auto partition = parent_index.find(PARTITION);
+	const ParentColumn *parent_partition =
+	    partition == parent_index.end() ? nullptr : &parent_columns[partition->second];
+	if (parent_partition && parent_partition->type.GetTypeId() == LogicalTypeId::STRUCT) {
+		for (idx_t i = 0; i < parent_partition->node.children.size(); i++) {
+			auto id = parent_partition->node.children[i].field_id;
+			if (!id || partition_types.count(*id) || i >= parent_partition->type.GetStructChildCount()) {
+				continue;
+			}
+			// copied files can use a field retired from the default spec
+			auto child_type = parent_partition->type.GetStructChildType(i);
+			auto type = PartitionFieldResultType(*id);
+			auto target = TypeOf(type);
+			partition_types[*id] = target && IsTypePromotion(child_type, *target) ? type : child_type.ToText();
+		}
+	}
+	if (!partition_types.empty()) {
+		std::string types, pack;
+		std::vector<std::pair<std::string, std::string>> ids;
+		for (auto &field : partition_types) {
+			auto name = "r" + std::to_string(field.first);
+			types += (types.empty() ? "" : ", ") + SQLIdentifier(name) + " " + field.second;
+			ids.emplace_back(name, std::to_string(field.first));
+			auto value = parent_partition ? parent_child(PARTITION, field.first) : std::string("NULL");
+			pack +=
+			    (pack.empty() ? "" : ", ") + SQLIdentifier(name) + " := CAST(" + value + " AS " + field.second + ")";
+		}
+		auto carried = parent_partition ? "CASE WHEN " + parent_column(PARTITION) +
+		                                      " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"
+		                                : std::string("NULL");
+		columns.push_back({PARTITION, "partition", "STRUCT(" + types + ")", StructFieldIds(PARTITION, ids), carried});
+	}
+
+	// copied in their original physical types, except that content_stats conform to the schema of the new manifest
+	static constexpr std::pair<int32_t, const char *> PASSTHROUGH[] = {{KEY_METADATA, "key_metadata"},
+	                                                                   {SPLIT_OFFSETS, "split_offsets"},
+	                                                                   {CONTENT_STATS, "content_stats"},
+	                                                                   {TIGHT_STATS, "tight_stats"},
+	                                                                   {COLUMN_FILES, "column_files"}};
+	bool has_key_metadata = false;
+	bool has_deletion_vectors = false;
+	for (auto &column : parent_columns) {
+		if (column.id == DELETION_VECTOR) {
+			has_deletion_vectors = true;
+		}
+		for (auto &field : PASSTHROUGH) {
+			if (column.id != field.first) {
+				continue;
+			}
+			if (field.first == CONTENT_STATS) {
+				std::string type, field_ids;
+				auto carried = ContentStatsColumn(column, type, field_ids);
+				if (carried.empty()) {
+					// Parquet cannot store a struct without fields
+					continue;
+				}
+				columns.push_back({field.first, field.second, type, field_ids, carried});
+				continue;
+			}
+			has_key_metadata = has_key_metadata || field.first == KEY_METADATA;
+			auto ids = FieldIdsOf(column.node);
+			columns.push_back({field.first, field.second, column.type.ToText(), ids, parent_column(field.first)});
+		}
+	}
+	if (!input.legacy_manifests.empty() && !has_key_metadata) {
+		columns.push_back({KEY_METADATA, "key_metadata", "BLOB", std::to_string(KEY_METADATA), "NULL"});
+	}
+	if (has_deletion_vectors) {
+		static constexpr std::pair<int32_t, const char *> DV_FIELDS[] = {
+		    {155, "location"}, {144, "offset"}, {145, "size_in_bytes"}, {156, "cardinality"}, {149, "key_metadata"}};
+		std::vector<std::pair<std::string, std::string>> ids;
+		std::string pack;
+		for (auto &field : DV_FIELDS) {
+			ids.emplace_back(field.second, std::to_string(field.first));
+			pack += (pack.empty() ? "" : ", ") + SQLIdentifier(field.second) +
+			        " := " + parent_child(DELETION_VECTOR, field.first);
+		}
+		columns.push_back(
+		    {DELETION_VECTOR, "deletion_vector",
+		     "STRUCT(\"location\" VARCHAR, \"offset\" BIGINT, size_in_bytes BIGINT, cardinality BIGINT, "
+		     "key_metadata BLOB)",
+		     StructFieldIds(DELETION_VECTOR, ids),
+		     "CASE WHEN " + parent_column(DELETION_VECTOR) + " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"});
+	}
+
+	// the root's last column: a reference's counts, mapped by field ID, also optional ones of another writer
+	struct InfoField {
+		int32_t id;
+		const char *name;
+		const char *type;
+	};
+	static constexpr InfoField INFO_FIELDS[] = {
+	    {521, "format_version", "INTEGER"},       {504, "added_files_count", "INTEGER"},
+	    {505, "existing_files_count", "INTEGER"}, {525, "modified_files_count", "INTEGER"},
+	    {506, "deleted_files_count", "INTEGER"},  {523, "replaced_files_count", "INTEGER"},
+	    {512, "added_rows_count", "BIGINT"},      {513, "existing_rows_count", "BIGINT"},
+	    {526, "modified_rows_count", "BIGINT"},   {514, "deleted_rows_count", "BIGINT"},
+	    {524, "replaced_rows_count", "BIGINT"},   {516, "min_sequence_number", "BIGINT"}};
+	std::vector<std::pair<std::string, std::string>> ids;
+	std::string types, pack;
+	for (auto &field : INFO_FIELDS) {
+		ids.emplace_back(field.name, std::to_string(field.id));
+		types += (types.empty() ? "" : ", ") + std::string(field.name) + " " + field.type;
+		pack += (pack.empty() ? "" : ", ") + std::string(field.name) + " := " + parent_child(MANIFEST_INFO, field.id);
+	}
+	auto info = parent_index.find(MANIFEST_INFO);
+	if (info != parent_index.end()) {
+		auto &column = parent_columns[info->second];
+		for (idx_t i = 0; i < column.node.children.size() && i < column.type.GetStructChildCount(); i++) {
+			auto id = column.node.children[i].field_id;
+			bool known = false;
+			for (auto &field : INFO_FIELDS) {
+				known = known || id == field.id;
+			}
+			if (known || !id) {
+				continue;
+			}
+			auto name = *id == 522 ? std::string("dv") : "field_" + std::to_string(*id);
+			ids.emplace_back(name, FieldIdsOf(column.node.children[i]));
+			types += ", " + SQLIdentifier(name) + " " + column.type.GetStructChildType(i).ToText();
+			pack += ", " + SQLIdentifier(name) + " := p." + SQLIdentifier(column.name) + "." +
+			        SQLIdentifier(column.type.GetStructChildName(i));
+		}
+	}
+	columns.push_back({MANIFEST_INFO, "manifest_info", "STRUCT(" + types + ")", StructFieldIds(MANIFEST_INFO, ids),
+	                   info == parent_index.end() ? std::string("NULL")
+	                                              : "CASE WHEN " + parent_column(MANIFEST_INFO) +
+	                                                    " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"});
+}
+
+std::string V4ManifestWriter::TrackingSQL(const ManifestRow &row, bool root) {
+	if (row.kind == ManifestRow::Kind::DATA_FILE) {
+		if (!root) {
+			// a new entry of a leaf inherits its sequence numbers and row IDs from the leaf's reference
+			return "{'status': 1, 'snapshot_id': " + std::to_string(input.snapshot_id) +
+			       ", 'modified_snapshot_id': NULL, 'sequence_number': NULL, 'file_sequence_number': NULL, "
+			       "'first_row_id': NULL, 'snapshot_timestamp': NULL}";
+		}
+		auto sequence = std::to_string(input.sequence_number);
+		return "{'status': 1, 'snapshot_id': " + std::to_string(input.snapshot_id) +
+		       ", 'modified_snapshot_id': NULL, 'sequence_number': " + sequence +
+		       ", 'file_sequence_number': " + sequence + ", 'first_row_id': " + OptionalSQL(row.first_row_id) +
+		       ", 'snapshot_timestamp': NULL}";
+	}
+	return "{'status': " + std::to_string(row.status) + ", 'snapshot_id': " + OptionalSQL(row.snapshot_id) +
+	       ", 'modified_snapshot_id': NULL, 'sequence_number': " + std::to_string(row.sequence_number) +
+	       ", 'file_sequence_number': " + std::to_string(row.sequence_number) +
+	       ", 'first_row_id': " + OptionalSQL(row.first_row_id) +
+	       ", 'snapshot_timestamp': " + (row.timestamp_ms ? TimestampLiteral(*row.timestamp_ms) : std::string("NULL")) +
+	       "}";
+}
+
+std::string V4ManifestWriter::NewRowValue(const ManifestColumn &column, const ManifestRow &row, bool root) {
+	using namespace tracked_file;
+	bool data = row.kind == ManifestRow::Kind::DATA_FILE;
+	switch (column.id) {
+	case CONTENT_TYPE:
+		return std::to_string(row.content);
+	case TRACKING:
+		return TrackingSQL(row, root);
+	case LOCATION:
+		return SQLString(data ? RelativizeLocation(metadata.location, row.file->path) : row.location);
+	case FILE_FORMAT:
+		return SQLString(data ? row.file->file_format : row.file_format);
+	case FILE_SIZE:
+		return std::to_string(data ? row.file->file_size : row.file_size);
+	case RECORD_COUNT:
+		return std::to_string(row.record_count);
+	case SPEC_ID:
+		return row.spec_id ? std::to_string(*row.spec_id) : std::string("NULL");
+	case SORT_ORDER_ID:
+		return data && row.file->sort_order_id ? std::to_string(*row.file->sort_order_id) : std::string("NULL");
+	case PARTITION: {
+		if (!data || !row.file->spec_id) {
+			return "NULL";
+		}
+		std::string pack;
+		for (auto &field : partition_types) {
+			std::string value = "NULL";
+			for (auto &entry : row.file->partition) {
+				if (entry.first == field.first && entry.second) {
+					value = SQLString(*entry.second);
+				}
+			}
+			pack += (pack.empty() ? "" : ", ") + SQLIdentifier("r" + std::to_string(field.first)) + " := CAST(" +
+			        value + " AS " + field.second + ")";
+		}
+		return "struct_pack(" + pack + ")";
+	}
+	case MANIFEST_INFO: {
+		if (data) {
+			return "NULL";
+		}
+		auto &info = row.info;
+		auto result = "struct_pack(format_version := " + std::to_string(info.format_version) +
+		              ", added_files_count := " + std::to_string(info.added_files) +
+		              ", existing_files_count := " + std::to_string(info.existing_files) +
+		              ", modified_files_count := 0, deleted_files_count := " + std::to_string(info.deleted_files) +
+		              ", replaced_files_count := 0, added_rows_count := " + std::to_string(info.added_rows) +
+		              ", existing_rows_count := " + std::to_string(info.existing_rows) +
+		              ", modified_rows_count := 0, deleted_rows_count := " + std::to_string(info.deleted_rows) +
+		              ", replaced_rows_count := 0, min_sequence_number := " + std::to_string(info.min_sequence_number);
+		// the optional fields another writer added are unset for a new reference
+		auto type = factory.ParseType(column.type);
+		for (idx_t i = 12; i < type.GetStructChildCount(); i++) {
+			result += ", " + SQLIdentifier(type.GetStructChildName(i)) + " := NULL";
+		}
+		return result + ")";
+	}
+	default:
+		return "NULL";
+	}
+}
+
+int64_t V4ManifestWriter::WriteManifest(const std::string &path, const std::vector<const ManifestRow *> &rows,
+                                        bool root) {
+	// a leaf has no manifest_info, which is the root's last column
+	auto column_count = root ? columns.size() : columns.size() - 1;
+	std::string carried_rows, parts;
+	for (idx_t ord = 0; ord < rows.size(); ord++) {
+		auto &row = *rows[ord];
+		if (row.kind == ManifestRow::Kind::CARRIED) {
+			carried_rows += (carried_rows.empty() ? "" : ", ") + std::string("(") + std::to_string(row.parent_row) +
+			                ", " + std::to_string(ord) + ")";
+			continue;
+		}
+		std::string select;
+		for (idx_t i = 0; i < column_count; i++) {
+			auto &column = columns[i];
+			select += "CAST(" + NewRowValue(column, row, root) + " AS " + column.type + ") AS " +
+			          SQLIdentifier(column.name) + ", ";
+		}
+		parts += (parts.empty() ? "" : " UNION ALL ") + std::string("SELECT ") + select + std::to_string(ord) +
+		         " AS __iceberg_ord";
+	}
+	if (!carried_rows.empty()) {
+		std::string select;
+		for (idx_t i = 0; i < column_count; i++) {
+			auto &column = columns[i];
+			select += "CAST(" + column.carried + " AS " + column.type + ") AS " + SQLIdentifier(column.name) + ", ";
+		}
+		parts += (parts.empty() ? "" : " UNION ALL ") + std::string("SELECT ") + select +
+		         "v.ord AS __iceberg_ord FROM read_parquet(" + SQLString(*input.parent_root) +
+		         ", binary_as_string = false, hive_partitioning = false, file_row_number = true) p JOIN (VALUES " +
+		         carried_rows + ") v(row_number, ord) ON p.file_row_number = v.row_number";
+	}
+	std::string field_ids;
+	for (idx_t i = 0; i < column_count; i++) {
+		field_ids += (field_ids.empty() ? "" : ", ") + SQLString(columns[i].name) + ": " + columns[i].field_ids;
+	}
+	auto sql = "COPY (SELECT * EXCLUDE (__iceberg_ord) FROM (" + parts + ") ORDER BY __iceberg_ord) TO " +
+	           SQLString(path) + " (FORMAT parquet, FIELD_IDS {" + field_ids +
+	           "}, KV_METADATA {'schema-id': " + SQLString(std::to_string(input.schema_id)) +
+	           ", 'format-version': " + SQLString(std::to_string(PARQUET_MANIFEST_FORMAT_VERSION)) +
+	           ", 'snapshot-id': " + SQLString(std::to_string(input.snapshot_id)) + "})";
+	// registered before it is written, so that a failed attempt removes it
+	created.push_back(path);
+	FetchAll(connection.Execute(sql));
+	return static_cast<int64_t>(context.GetFileSystem().OpenFile(path, {FileFlags::READ}).Size());
+}
+
+ManifestRow V4ManifestWriter::WriteLeaf(const std::vector<const ManifestRow *> &rows, int64_t first_new_row_id) {
+	if (rows.empty() || rows.size() > MUMBLING_MAX_POSITIONS) {
+		throw InternalException("Iceberg leaf manifest must contain between 1 and " +
+		                        std::to_string(MUMBLING_MAX_POSITIONS) + " entries");
+	}
+	auto path = JoinPath(input.metadata_directory, "leaf-" + GenerateUUID() + ".parquet");
+	ManifestRow ref;
+	ref.kind = ManifestRow::Kind::REFERENCE;
+	ref.content = tracked_file::DATA_MANIFEST;
+	ref.spec_id = rows[0]->spec_id;
+	ref.info.format_version = PARQUET_MANIFEST_FORMAT_VERSION;
+	ref.info.min_sequence_number = rows[0]->sequence_number;
+	for (auto row : rows) {
+		ref.info.min_sequence_number = std::min(ref.info.min_sequence_number, row->sequence_number);
+		if (row->spec_id != ref.spec_id) {
+			ref.spec_id.reset();
+		}
+		bool added = row->kind == ManifestRow::Kind::DATA_FILE;
+		if (added) {
+			ref.info.added_files++;
+			ref.info.added_rows += row->record_count;
+			if (!ref.first_row_id) {
+				ref.first_row_id = row->first_row_id;
+			}
+		} else {
+			ref.info.existing_files++;
+			ref.info.existing_rows += row->record_count;
+		}
+	}
+	ref.file_size = WriteManifest(path, rows, false);
+	ref.file_format = "parquet";
+	ref.location = RelativizeLocation(metadata.location, path);
+	ref.record_count = static_cast<int64_t>(rows.size());
+	ref.status = 1;
+	ref.snapshot_id = input.snapshot_id;
+	ref.sequence_number = input.sequence_number;
+	// a leaf of existing files consumes no new IDs: all of its entries carry explicit identities
+	if (!ref.first_row_id) {
+		ref.first_row_id = first_new_row_id;
+	}
+	return ref;
+}
+
+IcebergV4RootWritten V4ManifestWriter::Write() {
+	ReadParent();
+	BuildColumns();
+	auto fs = context.GetFileSystem();
+	if (!fs.IsRemote(input.metadata_directory) && !fs.Exists(input.metadata_directory)) {
+		CreateMissingParents(fs, input.metadata_directory);
+		fs.CreateDirectory(input.metadata_directory);
+	}
+	auto max_inline = input.max_inlined_data_files;
+	const idx_t group_size = max_inline ? max_inline : DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES;
+	const auto first_new_id = input.files.empty() ? input.first_row_id : input.files.front().first_row_id;
+	// rows are kept by address: reserve them all
+	std::vector<ManifestRow> rows;
+	rows.reserve(parent.entries.size() * 2 + input.legacy_manifests.size() + input.files.size() * 2 + 1);
+	std::vector<const ManifestRow *> root, pending;
+	auto flush_leaves = [&]() {
+		for (idx_t start = 0; start < pending.size();) {
+			// every physical entry must be addressable by a future manifest DV
+			auto count = std::min<idx_t>(pending.size() - start, MUMBLING_MAX_POSITIONS);
+			std::vector<const ManifestRow *> leaf(pending.begin() + static_cast<std::ptrdiff_t>(start),
+			                                      pending.begin() + static_cast<std::ptrdiff_t>(start + count));
+			rows.push_back(WriteLeaf(leaf, first_new_id));
+			root.push_back(&rows.back());
+			start += count;
+		}
+		pending.clear();
+	};
+	auto append_data = [&](const ManifestRow &row) {
+		if (pending.size() == group_size) {
+			flush_leaves();
+		}
+		pending.push_back(&row);
+	};
+	for (idx_t i = 0; i < parent.entries.size(); i++) {
+		auto &entry = parent.entries[i];
+		if (!entry.tracking.IsLive()) {
+			continue;
+		}
+		ManifestRow row;
+		row.kind = ManifestRow::Kind::CARRIED;
+		row.parent_row = i;
+		row.content = entry.content;
+		row.record_count = entry.record_count;
+		row.spec_id = entry.spec_id;
+		row.sequence_number = entry.tracking.sequence_number.value_or(0);
+		row.first_row_id = entry.tracking.first_row_id;
+		rows.push_back(row);
+		if (entry.content == tracked_file::DATA) {
+			append_data(rows.back());
+		} else {
+			root.push_back(&rows.back());
+		}
+	}
+	for (auto &manifest : input.legacy_manifests) {
+		if (manifest.manifest_length < 0 || manifest.sequence_number < 0 || manifest.min_sequence_number < 0) {
+			throw InvalidConfigurationException("Invalid length or sequence number on manifest '" +
+			                                    manifest.manifest_path + "'");
+		}
+		if (!manifest.added_files_count || !manifest.existing_files_count || !manifest.deleted_files_count ||
+		    !manifest.added_rows_count || !manifest.existing_rows_count || !manifest.deleted_rows_count) {
+			throw InvalidConfigurationException("Manifest '" + manifest.manifest_path +
+			                                    "' requires its file and row counts for Iceberg V4");
+		}
+		ManifestRow row;
+		row.kind = ManifestRow::Kind::REFERENCE;
+		auto data = manifest.content == ManifestContent::DATA;
+		row.content = data ? tracked_file::DATA_MANIFEST : tracked_file::DELETE_MANIFEST;
+		row.location = RelativizeLocation(metadata.location, manifest.manifest_path);
+		row.file_format = "avro";
+		row.file_size = manifest.manifest_length;
+		if (row.file_size == 0) {
+			// V1 snapshots can embed just a list of manifest paths
+			row.file_size = static_cast<int64_t>(fs.OpenFile(manifest.manifest_path, {FileFlags::READ}).Size());
+		}
+		row.record_count = *manifest.added_files_count + *manifest.existing_files_count + *manifest.deleted_files_count;
+		row.spec_id = manifest.partition_spec_id;
+		row.status = 0;
+		row.snapshot_id = manifest.added_snapshot_id;
+		row.sequence_number = manifest.sequence_number;
+		if (data) {
+			row.first_row_id = manifest.first_row_id;
+		}
+		// pre-v4 manifests have no tracking timestamp: Iceberg uses the parent snapshot's commit time on upgrade
+		row.timestamp_ms = input.parent_timestamp_ms;
+		row.info.format_version = AVRO_MANIFEST_INFO_FORMAT_VERSION;
+		row.info.added_files = *manifest.added_files_count;
+		row.info.existing_files = *manifest.existing_files_count;
+		row.info.deleted_files = *manifest.deleted_files_count;
+		row.info.added_rows = *manifest.added_rows_count;
+		row.info.existing_rows = *manifest.existing_rows_count;
+		row.info.deleted_rows = *manifest.deleted_rows_count;
+		row.info.min_sequence_number = manifest.min_sequence_number;
+		rows.push_back(std::move(row));
+		root.push_back(&rows.back());
+	}
+	for (auto &file : input.files) {
+		ManifestRow row;
+		row.kind = ManifestRow::Kind::DATA_FILE;
+		row.file = &file;
+		row.content = tracked_file::DATA;
+		row.record_count = file.record_count;
+		row.spec_id = file.spec_id;
+		row.sequence_number = input.sequence_number;
+		row.first_row_id = file.first_row_id;
+		rows.push_back(row);
+		append_data(rows.back());
+	}
+	if (max_inline == 0) {
+		flush_leaves();
+	} else {
+		root.insert(root.end(), pending.begin(), pending.end());
+	}
+	IcebergV4RootWritten result;
+	result.path = JoinPath(input.metadata_directory,
+	                       "snap-" + std::to_string(input.snapshot_id) + "-" + GenerateUUID() + ".parquet");
+	result.size = WriteManifest(result.path, root, true);
+	return result;
+}
+
+} // namespace
+
+IcebergV4RootWritten WriteV4RootManifest(Context &context, const IcebergV4RootInput &input,
+                                         std::vector<std::string> &created) {
+	return V4ManifestWriter(context, input, created).Write();
 }
 
 } // namespace iceberg_v2
