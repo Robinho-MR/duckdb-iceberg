@@ -435,7 +435,7 @@ void LogManifestRead(Context &context, idx_t parses, idx_t entries, idx_t hits, 
 std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
                                                const IcebergManifest &manifest, const IcebergOptions &options,
                                                std::vector<std::pair<std::string, LogicalTypeId>> *fields = nullptr,
-                                               Connection *connection = nullptr) {
+                                               Connection *connection = nullptr, std::string *key = nullptr) {
 	auto path = options.ResolvePath(table.table_location, manifest.manifest_path);
 	// as the original (AvroManifestCache), a manifest file is immutable: a decoded one is reused across queries
 	// a read with its own connection runs outside the context's transaction (a commit): it is not cached
@@ -443,6 +443,9 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 	std::string cache_key;
 	if (cache_enabled) {
 		cache_key = ManifestCacheKey(context, table, manifest, path);
+		if (key) {
+			*key = cache_key;
+		}
 		if (auto cached = context.GetObjectCache().Get<ParsedManifest>(PARSED_MANIFEST_CACHE_TYPE, cache_key)) {
 			LogManifestRead(context, 0, 0, 1, 0);
 			if (fields) {
@@ -594,7 +597,8 @@ IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const Icebe
                                                    IcebergManifest manifest, const IcebergOptions &options,
                                                    Connection *connection) {
 	IcebergManifestWithEntries result;
-	result.entries = ReadManifest(context, table, manifest, options, &result.data_file_fields, connection);
+	result.entries =
+	    ReadManifest(context, table, manifest, options, &result.data_file_fields, connection, &result.cache_key);
 	result.manifest = std::move(manifest);
 	return result;
 }

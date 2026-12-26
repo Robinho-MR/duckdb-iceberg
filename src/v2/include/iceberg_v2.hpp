@@ -386,6 +386,8 @@ struct IcebergManifestWithEntries {
 	std::vector<IcebergManifestEntry> entries;
 	//! The fields of the `data_file` struct of the manifest, with their types
 	std::vector<std::pair<std::string, LogicalTypeId>> data_file_fields;
+	//! The key of its entries in the manifest cache, empty when they are not cached
+	std::string cache_key;
 };
 
 //! Reads the manifest list of a snapshot

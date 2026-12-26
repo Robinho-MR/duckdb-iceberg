@@ -15,6 +15,7 @@
 #include <set>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 
 namespace iceberg_v2 {
 
@@ -180,6 +181,109 @@ bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &del
 bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const BoundEntry &data) {
 	return DeleteAppliesTo(metadata, deletes, data.entry->data_file, data.manifest->partition_spec_id,
 	                       data.entry->sequence_number);
+}
+
+//! The live delete entries of a delete manifest by what a data file must share with them to be deleted from, as the
+//! original's IcebergDeleteCandidateIndex: the data file an entry references, else the partition of the manifest's
+//! spec. A lookup returns every entry DeleteAppliesTo can accept, and DeleteAppliesTo still decides.
+class DeleteCandidateIndex {
+public:
+	DeleteCandidateIndex(const IcebergTableMetadata &metadata, const IcebergManifestWithEntries &manifest)
+	    : spec_id(manifest.manifest.partition_spec_id),
+	      partitioned(!metadata.GetPartitionSpec(manifest.manifest.partition_spec_id).IsUnpartitioned()) {
+		for (idx_t i = 0; i < manifest.entries.size(); i++) {
+			auto &entry = manifest.entries[i];
+			if (entry.status == EntryStatus::DELETED || entry.data_file.content == FileContent::DATA) {
+				continue;
+			}
+			if (auto referenced = SingleReferencedDataFile(entry.data_file)) {
+				by_referenced_path[*referenced].push_back(i);
+				continue;
+			}
+			unreferenced.push_back(i);
+			if (partitioned) {
+				by_partition[PartitionKey(entry.data_file)].push_back(i);
+			}
+		}
+	}
+
+	//! The entries that may delete from a data file of a spec, in manifest order
+	std::vector<idx_t> Lookup(const IcebergDataFile &data_file, int32_t data_spec_id) const {
+		std::vector<idx_t> result;
+		auto referenced = by_referenced_path.find(data_file.file_path);
+		if (referenced != by_referenced_path.end()) {
+			result = referenced->second;
+		}
+		// an unpartitioned spec's deletes are checked against every file, a partitioned spec's only against its own
+		const std::vector<idx_t> *candidates = nullptr;
+		if (!partitioned) {
+			candidates = &unreferenced;
+		} else if (data_spec_id == spec_id) {
+			auto partition = by_partition.find(PartitionKey(data_file));
+			if (partition != by_partition.end()) {
+				candidates = &partition->second;
+			}
+		}
+		if (candidates) {
+			auto referenced_count = result.size();
+			result.insert(result.end(), candidates->begin(), candidates->end());
+			if (referenced_count > 0) {
+				std::inplace_merge(result.begin(), result.begin() + referenced_count, result.end());
+			}
+		}
+		return result;
+	}
+
+	idx_t EstimatedMemory() const {
+		idx_t size = sizeof(*this) + unreferenced.capacity() * sizeof(idx_t);
+		for (auto map : {&by_referenced_path, &by_partition}) {
+			size += map->bucket_count() * sizeof(void *);
+			for (auto &bucket : *map) {
+				size += sizeof(bucket) + 3 * sizeof(void *) + bucket.first.capacity() + 1 +
+				        bucket.second.capacity() * sizeof(idx_t);
+			}
+		}
+		return size;
+	}
+
+private:
+	//! The partition of a file as SamePartition compares it
+	static std::string PartitionKey(const IcebergDataFile &file) {
+		std::string key;
+		for (auto &part : file.partition) {
+			key += std::to_string(part.first.size()) + ":" + part.first;
+			key += part.second ? std::to_string(part.second->size()) + ":" + *part.second : std::string("-");
+		}
+		return key;
+	}
+
+	int32_t spec_id;
+	bool partitioned;
+	std::unordered_map<std::string, std::vector<idx_t>> by_referenced_path;
+	std::unordered_map<std::string, std::vector<idx_t>> by_partition;
+	std::vector<idx_t> unreferenced;
+};
+
+//! The object cache entry type of the index of a delete manifest whose entries the manifest cache holds, keyed as they
+//! are
+constexpr const char *DELETE_CANDIDATE_INDEX_CACHE_TYPE = "iceberg_delete_candidate_index";
+
+//! The index of a loaded delete manifest, reused across scans of the same cached entries; counts the builds
+std::shared_ptr<const DeleteCandidateIndex> GetDeleteCandidateIndex(Context &context,
+                                                                    const IcebergTableMetadata &metadata,
+                                                                    const IcebergManifestWithEntries &manifest,
+                                                                    idx_t &builds) {
+	if (manifest.cache_key.empty()) {
+		builds++;
+		return std::make_shared<DeleteCandidateIndex>(metadata, manifest);
+	}
+	return context.GetObjectCache().GetOrCreate<DeleteCandidateIndex>(
+	    DELETE_CANDIDATE_INDEX_CACHE_TYPE, manifest.cache_key, [&](idx_t &size_bytes) {
+		    auto index = std::make_shared<DeleteCandidateIndex>(metadata, manifest);
+		    size_bytes = 2 * manifest.cache_key.size() + index->EstimatedMemory();
+		    builds++;
+		    return index;
+	    });
 }
 
 //! The values of the identity partition columns of a data file, which the file
@@ -995,6 +1099,8 @@ struct DeferredDeletes {
 	std::vector<IcebergManifest> manifests;
 	//! The entries of each delete manifest, once loaded
 	std::vector<std::unique_ptr<IcebergManifestWithEntries>> loaded;
+	//! The index of the entries of each loaded delete manifest
+	std::vector<std::shared_ptr<const DeleteCandidateIndex>> indexes;
 	//! The number of filters pushed into the scan
 	idx_t filter_count = 0;
 	//! The files whose deletes are deferred, by path
@@ -2954,10 +3060,27 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		                std::to_string(load.size()) + " total_delete_manifests=" +
 		                std::to_string(deferred.manifests.size()) + " filters=" + std::to_string(deferred.filter_count),
 		            "Iceberg");
+		std::vector<std::unique_ptr<IcebergManifestWithEntries>> manifests;
 		for (auto m : load) {
-			deferred.loaded[m] = std::make_unique<IcebergManifestWithEntries>(
-			    ReadManifestWithEntries(context, deferred.table, deferred.manifests[m], deferred.options));
+			manifests.push_back(std::make_unique<IcebergManifestWithEntries>(
+			    ReadManifestWithEntries(context, deferred.table, deferred.manifests[m], deferred.options)));
 		}
+		// as the original, the whole load is indexed before any of it is used
+		std::vector<std::shared_ptr<const DeleteCandidateIndex>> indexes;
+		idx_t builds = 0;
+		for (auto &manifest : manifests) {
+			indexes.push_back(GetDeleteCandidateIndex(context, metadata, *manifest, builds));
+		}
+		idx_t i = 0;
+		for (auto m : load) {
+			deferred.loaded[m] = std::move(manifests[i]);
+			deferred.indexes[m] = std::move(indexes[i]);
+			i++;
+		}
+		context.Log(LogLevel::LOG_INFO,
+		            "Iceberg metadata phase=delete_candidate_index scope=manifest_load delete_index_builds=" +
+		                std::to_string(builds),
+		            "Iceberg");
 	}
 	std::vector<FoldedFile> result(files.size());
 	for (idx_t f = 0; f < files.size(); f++) {
@@ -2967,10 +3090,8 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		std::vector<const IcebergDataFile *> equality;
 		for (auto m : candidates[f]) {
 			auto &manifest = *deferred.loaded[m];
-			for (auto &entry : manifest.entries) {
-				if (entry.status == EntryStatus::DELETED || entry.data_file.content == FileContent::DATA) {
-					continue;
-				}
+			for (auto entry_index : deferred.indexes[m]->Lookup(data_file, file.spec_id)) {
+				auto &entry = manifest.entries[entry_index];
 				BoundEntry deletes {&manifest.manifest, &entry};
 				if (!DeleteAppliesTo(metadata, deletes, data_file, file.spec_id, file.sequence_number)) {
 					continue;
@@ -4367,6 +4488,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 		deferred->options = options;
 		deferred->schema = schema;
 		deferred->loaded.resize(plan.delete_manifests.size());
+		deferred->indexes.resize(plan.delete_manifests.size());
 		deferred->manifests = std::move(plan.delete_manifests);
 		for (auto &file : data.files) {
 			if (file.deletes_deferred) {
