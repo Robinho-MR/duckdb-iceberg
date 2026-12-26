@@ -1311,13 +1311,17 @@ private:
 		std::string location;
 		//! Milliseconds since the epoch: a transaction that began later revalidates it
 		int64_t expire_ms = std::numeric_limits<int64_t>::min();
+		//! The table the response describes, before a transaction pins it: a reuse copies it instead of parsing
+		std::shared_ptr<const LoadedTable> parsed;
 	};
 	std::map<TableKey, CachedLoad> load_cache;
 	//! The latest load of each table that may still store its response: a change, or a later load, supersedes it
 	std::map<TableKey, uint64_t> latest_loads;
 	uint64_t load_count = 0;
 	//! Caches a LoadTable response, with the expiry of MAX_TABLE_STALENESS
-	void StoreLoad(const TableKey &key, std::string etag, std::string body, std::string location);
+	void StoreLoad(const TableKey &key, std::string etag, std::string body, std::shared_ptr<const LoadedTable> parsed);
+	//! The table of a cached response, for one transaction
+	std::shared_ptr<LoadedTable> ReuseLoadResult(Context &context, const CachedLoad &cached);
 
 public:
 	//! Forgets the cached LoadTable responses of the tables a transaction changes
@@ -1329,10 +1333,11 @@ public:
 		latest_loads.erase(key);
 	}
 	//! Caches the response the catalog created a table with: other transactions see the table already
-	void StoreCreatedLoad(const TableKey &key, const std::string &body, const std::string &location) {
+	void StoreCreatedLoad(const TableKey &key, const std::string &body, const LoadedTable &created) {
+		auto parsed = std::make_shared<const LoadedTable>(created);
 		std::lock_guard<std::mutex> guard(lock);
 		latest_loads.erase(key);
-		StoreLoad(key, std::string(), body, location);
+		StoreLoad(key, std::string(), body, std::move(parsed));
 	}
 };
 
@@ -2187,7 +2192,8 @@ void PinToTransactionStart(Context &context, int64_t start_ms, LoadedTable &tabl
 	table.table.table_location = table.table.metadata.location;
 }
 
-void IcebergRestDatabase::StoreLoad(const TableKey &key, std::string etag, std::string body, std::string location) {
+void IcebergRestDatabase::StoreLoad(const TableKey &key, std::string etag, std::string body,
+                                    std::shared_ptr<const LoadedTable> parsed) {
 	// as the original (LoadTableResultCache::Store), without MAX_TABLE_STALENESS a response is kept only to revalidate
 	auto expire_ms = std::numeric_limits<int64_t>::min();
 	if (options.max_table_staleness_micros) {
@@ -2200,7 +2206,22 @@ void IcebergRestDatabase::StoreLoad(const TableKey &key, std::string etag, std::
 		                         : now_micros + staleness;
 		expire_ms = expire_micros / 1000;
 	}
-	load_cache[key] = CachedLoad {std::move(etag), std::move(body), std::move(location), expire_ms};
+	auto location = parsed->table.table_location;
+	load_cache[key] = CachedLoad {std::move(etag), std::move(body), std::move(location), expire_ms, std::move(parsed)};
+}
+
+std::shared_ptr<LoadedTable> IcebergRestDatabase::ReuseLoadResult(Context &context, const CachedLoad &cached) {
+	// as the original (IcebergLoadTableResponse::GetMetadata), the vended credentials are registered on every use
+	JsonDocument doc(cached.body, "table load response");
+	auto config = yyjson_obj_get(doc.Root(), "config");
+	if (yyjson_is_obj(config)) {
+		CreateVendedSecret(context, options, cached.parsed->table.table_location, config);
+	}
+	context.Log(LogLevel::LOG_INFO,
+	            "Iceberg metadata phase=table_metadata_cache scope=catalog_initialization parsed_metadata_hits=1 "
+	            "table_metadata_conversions=0 snapshots_converted=0",
+	            "Iceberg");
+	return std::make_shared<LoadedTable>(*cached.parsed);
 }
 
 std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, IcebergRestTransaction &transaction,
@@ -2246,7 +2267,7 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 				latest_loads.erase(latest);
 			}
 		}
-		auto result = ParseLoadResult(context, cached->body, name);
+		auto result = ReuseLoadResult(context, *cached);
 		PinToTransactionStart(context, transaction.start_ms, *result, qualified + name);
 		return record(std::move(result));
 	}
@@ -2270,7 +2291,14 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	}
 	std::shared_ptr<LoadedTable> result;
 	if (!response.missing) {
-		result = ParseLoadResult(context, response.body, name);
+		std::shared_ptr<const LoadedTable> parsed;
+		if (response.not_modified) {
+			result = ReuseLoadResult(context, *cached);
+			parsed = cached->parsed;
+		} else {
+			result = ParseLoadResult(context, response.body, name);
+			parsed = std::make_shared<const LoadedTable>(*result);
+		}
 		{
 			// as the original (LoadTableResultCache::TryPublish), only the latest load since a change stores its
 			// response
@@ -2278,7 +2306,7 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 			auto latest = latest_loads.find(key);
 			if (latest != latest_loads.end() && latest->second == load_id) {
 				latest_loads.erase(latest);
-				StoreLoad(key, response.etag, response.body, result->table.table_location);
+				StoreLoad(key, response.etag, response.body, std::move(parsed));
 			}
 		}
 		PinToTransactionStart(context, transaction.start_ms, *result, qualified + name);
@@ -6768,7 +6796,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	auto loaded = database.ParseLoadResult(context, response.body, name);
 	if (!stage) {
 		// as the original (OnTableCreated), the table the catalog holds already is cached for other transactions
-		database.StoreCreatedLoad(key, response.body, loaded->table.table_location);
+		database.StoreCreatedLoad(key, response.body, *loaded);
 		// the catalog holds the table already: a transaction that doesn't commit drops it again
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		transaction.created_tables.push_back(
