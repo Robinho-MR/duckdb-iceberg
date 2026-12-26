@@ -954,6 +954,8 @@ public:
 	//! The files a static INSERT OVERWRITE replaces, found when it was planned, by table: its execution takes them
 	//! while the table is at the same snapshot
 	std::map<TableKey, IcebergPlannedOverwrite> planned_overwrites;
+	//! The manifest lists of the snapshots the statements stage theirs on, read once
+	IcebergManifestListCache manifest_lists;
 	//! The statement of the connection that first loaded each table in the transaction
 	std::map<TableKey, idx_t> first_load_statement;
 	//! The tables iceberg_expire_snapshots pinned: an expiration may follow only its own first access
@@ -4063,7 +4065,7 @@ struct IcebergOverwriteCollector {
 
 	//! The files of the current snapshot the overwrite removes, data files first: which delete files go depends on
 	//! them
-	void Collect(IcebergFileChanges &changes) {
+	void Collect(IcebergFileChanges &changes, IcebergManifestListCache &lists) {
 		const IcebergSnapshot *current =
 		    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
 		if (!current || (!replace_all && !by_partition && clause.static_values.empty())) {
@@ -4075,7 +4077,7 @@ struct IcebergOverwriteCollector {
 		auto connection = context.ConnectInTransaction();
 		// only the manifests that can hold a replaced file are read
 		changes.manifests = std::make_shared<std::vector<IcebergManifestWithEntries>>();
-		for (auto &manifest : ReadSnapshotManifestList(context, table, *current, options)) {
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *current, options, &lists)) {
 			if (MayHoldReplacedFiles(connection, manifest)) {
 				changes.manifests->push_back(ReadManifestWithEntries(context, table, std::move(manifest), options));
 			}
@@ -4146,7 +4148,8 @@ public:
 			}
 		}
 		planned.emplace();
-		IcebergOverwriteCollector(context, state->table, table.options, clause, false, {}).Collect(*planned);
+		IcebergOverwriteCollector(context, state->table, table.options, clause, false, {})
+		    .Collect(*planned, transaction.manifest_lists);
 	}
 
 	void Finalize(FinalizeInput &input) override {
@@ -4164,7 +4167,8 @@ public:
 		if (planned && planned_snapshot_id == state->table.metadata.current_snapshot_id) {
 			changes = std::move(*planned);
 		} else {
-			IcebergOverwriteCollector(context, state->table, table.options, clause, dynamic, written).Collect(changes);
+			IcebergOverwriteCollector(context, state->table, table.options, clause, dynamic, written)
+			    .Collect(changes, transaction.manifest_lists);
 		}
 		if (written.empty() && changes.removed_files.empty()) {
 			// no snapshot, but the transaction is not applied again to a newer table either
@@ -4202,7 +4206,8 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 			std::lock_guard<std::mutex> update_guard(transaction.update_lock);
 			auto state = transaction.GetState(key, loaded);
 			auto changes = std::make_shared<IcebergFileChanges>();
-			IcebergOverwriteCollector(input.GetContext(), state->table, options, clause, false, {}).Collect(*changes);
+			IcebergOverwriteCollector(input.GetContext(), state->table, options, clause, false, {})
+			    .Collect(*changes, transaction.manifest_lists);
 			std::lock_guard<std::mutex> guard(transaction.lock);
 			transaction.planned_overwrites[key] = {state->table.metadata.current_snapshot_id,
 			                                       OverwriteClauseKey(clause), std::move(changes)};
@@ -4349,10 +4354,12 @@ void IcebergRestTable::StageUpdates(IcebergRestTransaction &transaction, const s
 }
 
 //! Adds the staged snapshot to the table in `metadata`: writes its manifest list on the current snapshot of the table,
-//! and returns the requirement on that snapshot and the updates that add the new one
-std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &connection, const std::string &name,
-                                                                 const IcebergTableMetadata &metadata,
-                                                                 StagedSnapshot &staged) {
+//! and returns the requirement on that snapshot and the updates that add the new one. Reads `previous_rows`, the rows
+//! of the manifest list of the current snapshot, instead when given, and sets `written_rows` to the rows it writes.
+std::pair<std::string, std::vector<std::string>>
+SnapshotUpdates(Connection &connection, const std::string &name, const IcebergTableMetadata &metadata,
+                StagedSnapshot &staged, const IcebergNamedRows *previous_rows = nullptr,
+                std::shared_ptr<const IcebergNamedRows> *written_rows = nullptr) {
 	auto write = TableWrite(metadata);
 	const IcebergSnapshot *current =
 	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
@@ -4367,7 +4374,7 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	std::optional<std::map<std::string, int64_t>> previous_row_ids;
 	if (write.format_version >= 3 && current) {
 		// every data manifest gets its range, also those this snapshot rewrote, whose files keep their row ids
-		previous_row_ids = PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id);
+		previous_row_ids = PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id, previous_rows);
 		if (previous_row_ids) {
 			for (auto &entry : *previous_row_ids) {
 				staged.row_id_manifests.insert(entry.first);
@@ -4467,8 +4474,12 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	    "total-position-deletes",
 	    total_delta("total-position-deletes", staged.deleted_positions, staged.removed_positions));
 	snapshot.summary.emplace_back("total-equality-deletes", total("total-equality-deletes", 0));
-	WriteManifestList(connection, write, staged.manifests, snapshot.manifest_list,
-	                  current ? current->manifest_list : "", staged.replaced_manifests, previous_row_ids);
+	auto rows = WriteManifestList(connection, write, staged.manifests, snapshot.manifest_list,
+	                              current ? current->manifest_list : "", staged.replaced_manifests, previous_row_ids,
+	                              previous_rows, written_rows != nullptr);
+	if (written_rows) {
+		*written_rows = std::move(rows);
+	}
 	staged.manifest_list = snapshot.manifest_list;
 
 	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
@@ -4564,14 +4575,16 @@ std::vector<std::vector<idx_t>> PackManifests(const std::vector<int64_t> &weight
 
 //! The row ids a commit to a v3 table gives the data manifests of the current snapshot after an upgrade, in list order,
 //! as the original assigns them before it rewrites any; nullopt when the manifest list has its own
-std::optional<std::map<std::string, int64_t>>
-UpgradeRowIds(Connection &connection, const IcebergTableMetadata &metadata, const IcebergTableWrite &write) {
+std::optional<std::map<std::string, int64_t>> UpgradeRowIds(Connection &connection,
+                                                            const IcebergTableMetadata &metadata,
+                                                            const IcebergTableWrite &write,
+                                                            const IcebergNamedRows *previous_rows) {
 	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
 	if (write.format_version < 3 || !current || current->manifest_list.empty()) {
 		return std::nullopt;
 	}
 	auto next_row_id = metadata.next_row_id.value_or(0);
-	return PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id);
+	return PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id, previous_rows);
 }
 
 //! The row id of a data manifest in this commit: its own, or the one the commit gives it after an upgrade
@@ -4611,7 +4624,8 @@ IcebergManifest ManifestOfWritten(const IcebergWrittenManifest &written) {
 //! bins of at least commit.manifest.min-count-to-merge manifests
 void MergeBaseManifests(Context &context, Connection &connection, const IcebergResolvedTable &table,
                         const IcebergTableWrite &write, const IcebergOptions &options, StagedSnapshot &staged,
-                        const std::optional<std::map<std::string, int64_t>> &upgrade_row_ids) {
+                        const std::optional<std::map<std::string, int64_t>> &upgrade_row_ids,
+                        IcebergManifestListCache &lists) {
 	auto &metadata = table.metadata;
 	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
 	if (!current || current->manifest_list.empty() || !current->sequence_number) {
@@ -4621,7 +4635,7 @@ void MergeBaseManifests(Context &context, Connection &connection, const IcebergR
 	if (!config.enabled) {
 		return;
 	}
-	auto list = ReadSnapshotManifestList(context, table, *current, options);
+	auto list = ReadSnapshotManifestList(context, table, *current, options, &lists);
 	// as the original, the manifests this snapshot rewrote to delete files are merged in place of the ones they
 	// replace, with the tombstones of this snapshot
 	std::map<std::string, idx_t> rewrites;
@@ -4807,7 +4821,13 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	}
 	auto connection = context.ConnectInTransaction();
 	auto sequence_number = metadata.last_sequence_number + 1;
-	auto upgrade_row_ids = UpgradeRowIds(connection, metadata, write);
+	// the manifest list of the snapshot this one follows is read once, and the one written is kept for the next
+	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+	std::shared_ptr<const IcebergNamedRows> base_list;
+	if (current && !current->manifest_list.empty()) {
+		base_list = ReadManifestListRows(context, state->table, *current, options, &transaction.manifest_lists);
+	}
+	auto upgrade_row_ids = UpgradeRowIds(connection, metadata, write, base_list.get());
 	// the manifests listing removed files are written again, with those files DELETED
 	for (auto &removed : changes.removed_files) {
 		const IcebergManifestWithEntries *source = nullptr;
@@ -4858,7 +4878,8 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		first_snapshot = pending == transaction.pending.end() || pending->second.appends.empty();
 	}
 	if (first_snapshot) {
-		MergeBaseManifests(context, connection, state->table, write, options, staged, upgrade_row_ids);
+		MergeBaseManifests(context, connection, state->table, write, options, staged, upgrade_row_ids,
+		                   transaction.manifest_lists);
 	}
 	if (!files.empty()) {
 		auto manifest = WriteDataManifest(context, connection, write, staged.snapshot_id, sequence_number,
@@ -4880,7 +4901,10 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		}
 		staged.manifests.push_back(std::move(manifest));
 	}
-	auto updates = SnapshotUpdates(connection, name, metadata, staged);
+	std::shared_ptr<const IcebergNamedRows> written_list;
+	auto updates = SnapshotUpdates(connection, name, metadata, staged, base_list.get(), &written_list);
+	transaction.manifest_lists.Replace(current ? current->manifest_list : "", staged.manifest_list,
+	                                   std::move(written_list));
 	transaction.StageUpdates(schema, name, loaded, {updates.first}, updates.second, &staged);
 }
 
@@ -6328,6 +6352,8 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 			std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
 			waited_ms += wait_ms;
 			previous_wait_ms = wait_ms;
+			// the snapshots are staged again on the table as the catalog has it now
+			transaction.manifest_lists.Clear();
 			auto connection = context.Connect();
 			for (auto &entry : transaction.pending) {
 				if (!entry.second.appends.empty()) {

@@ -1557,11 +1557,13 @@ std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
 
 static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSummary> &summaries);
 
-//! `previous_positions`: the position of each manifest in the manifest list of the snapshot before
+//! `previous_positions`: the position of each manifest in the manifest list of the snapshot before.
+//! `previous_source`: the relation the rows of that list are read from, read_avro of `previous_list` when empty
 std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<IcebergWrittenManifest> &manifests,
                               const std::string &previous_list, const std::set<std::string> &replaced,
                               const std::optional<std::map<std::string, int64_t>> &previous_row_ids,
-                              const std::map<std::string, int64_t> &previous_positions) {
+                              const std::map<std::string, int64_t> &previous_positions,
+                              const std::string &previous_source = "") {
 	std::string rows;
 	if (!previous_list.empty()) {
 		// the manifests of the snapshot before stay in the new one
@@ -1607,7 +1609,8 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 		}
 		rows += ", 0 AS __list_part, " +
 		        (positions.empty() ? std::string("NULL") : "CASE manifest_path" + positions + " END") +
-		        "::BIGINT AS __list_position FROM read_avro(" + SQLString(previous_list) + ")";
+		        "::BIGINT AS __list_position FROM " +
+		        (previous_source.empty() ? "read_avro(" + SQLString(previous_list) + ")" : previous_source);
 		if (!replaced.empty()) {
 			std::string paths;
 			for (auto &path : replaced) {
@@ -1882,32 +1885,125 @@ IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connectio
 	return result;
 }
 
-void WriteManifestList(Connection &connection, const IcebergTableWrite &table,
-                       const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
-                       const std::string &previous_list, const std::set<std::string> &replaced,
-                       const std::optional<std::map<std::string, int64_t>> &previous_row_ids) {
+//! `rows` as a collection of their types
+static ColumnDataCollection RowsCollection(Factory &factory, const IcebergNamedRows &rows) {
+	ColumnDataCollection result(factory, rows.types);
+	auto append = result.CreateAppendState();
+	DataChunk chunk(factory, rows.types);
+	auto capacity = chunk.GetCapacity();
+	for (idx_t start = 0; start < rows.rows.size(); start += capacity) {
+		auto count = std::min<idx_t>(capacity, rows.rows.size() - start);
+		chunk.Clear();
+		for (idx_t c = 0; c < rows.types.size(); c++) {
+			auto vector = chunk.GetVector(c);
+			vector.SetSize(count);
+			for (idx_t r = 0; r < count; r++) {
+				vector.SetValue(r, rows.rows[start + r][c]);
+			}
+		}
+		result.Append(append, chunk);
+	}
+	return result;
+}
+
+std::shared_ptr<const IcebergNamedRows>
+WriteManifestList(Connection &connection, const IcebergTableWrite &table,
+                  const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
+                  const std::string &previous_list, const std::set<std::string> &replaced,
+                  const std::optional<std::map<std::string, int64_t>> &previous_row_ids,
+                  const IcebergNamedRows *previous_rows, bool keep_rows) {
+	static constexpr const char *PREVIOUS_LIST = "__iceberg_previous_manifest_list";
+	static constexpr const char *NEW_LIST = "__iceberg_manifest_list";
+	if (previous_list.empty() || (previous_rows && !previous_rows->Find("manifest_path"))) {
+		previous_rows = nullptr;
+	}
 	// the manifests of the snapshot before, in the order of its list: a scan of one file without ORDER BY returns its
 	// rows in file order (insertion order is preserved)
 	std::map<std::string, int64_t> previous_positions;
-	if (!previous_list.empty()) {
+	if (previous_rows) {
+		auto path_column = *previous_rows->Find("manifest_path");
+		for (auto &row : previous_rows->rows) {
+			previous_positions.emplace(GetText(row[path_column]), static_cast<int64_t>(previous_positions.size()));
+		}
+	} else if (!previous_list.empty()) {
 		auto rows =
 		    FetchAll(connection.Execute("SELECT manifest_path FROM read_avro(" + SQLString(previous_list) + ")"));
 		for (auto &row : rows) {
 			previous_positions.emplace(GetText(row[0]), static_cast<int64_t>(previous_positions.size()));
 		}
 	}
-	auto sql = "COPY (" +
-	           ManifestListQuery(table, manifests, previous_list, replaced, previous_row_ids, previous_positions) +
-	           ") TO " + SQLString(path) + " (" + ManifestListCopyOptions(table) + ")";
-	FetchAll(connection.Execute(sql));
+	auto query = ManifestListQuery(table, manifests, previous_list, replaced, previous_row_ids, previous_positions,
+	                               previous_rows ? PREVIOUS_LIST : "");
+	auto &factory = connection.GetFactory();
+	std::optional<ColumnDataCollection> previous;
+	if (previous_rows) {
+		previous.emplace(RowsCollection(factory, *previous_rows));
+	}
+	auto parse = [&](const std::string &sql) {
+		auto statement = connection.ParseSQL(sql).Next();
+		if (previous) {
+			statement.AddCollection(PREVIOUS_LIST, *previous, previous_rows->names);
+		}
+		return statement;
+	};
+	auto copy_options = " (" + ManifestListCopyOptions(table) + ")";
+	if (!keep_rows) {
+		FetchAll(connection.Execute(parse("COPY (" + query + ") TO " + SQLString(path) + copy_options)));
+		return nullptr;
+	}
+	// the rows of the new list are kept, and written as they are kept
+	auto result = connection.Execute(parse(query));
+	auto rows = std::make_shared<IcebergNamedRows>();
+	auto schema = result.GetSchema();
+	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+		rows->names.emplace_back(schema.GetFieldName(i));
+		rows->types.push_back(schema.GetFieldType(i));
+	}
+	rows->rows = FetchAll(std::move(result));
+	auto written = RowsCollection(factory, *rows);
+	auto statement =
+	    connection.ParseSQL("COPY (SELECT * FROM " + std::string(NEW_LIST) + ") TO " + SQLString(path) + copy_options)
+	        .Next();
+	statement.AddCollection(NEW_LIST, written, rows->names);
+	FetchAll(connection.Execute(statement));
+	return rows;
 }
 
-std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection &connection,
-                                                                     const std::string &previous_list,
-                                                                     const std::set<std::string> &replaced,
-                                                                     int64_t &next_row_id) {
+std::optional<std::map<std::string, int64_t>>
+PreviousManifestRowIds(Connection &connection, const std::string &previous_list, const std::set<std::string> &replaced,
+                       int64_t &next_row_id, const IcebergNamedRows *previous_rows) {
 	if (previous_list.empty()) {
 		return std::nullopt;
+	}
+	if (previous_rows) {
+		auto path_column = previous_rows->Find("manifest_path");
+		auto content_column = previous_rows->Find("content");
+		auto added_column = previous_rows->Find("added_rows_count");
+		auto existing_column = previous_rows->Find("existing_rows_count");
+		if (previous_rows->Find("first_row_id")) {
+			return std::nullopt;
+		}
+		if (path_column && content_column && added_column && existing_column) {
+			std::map<std::string, int64_t> result;
+			for (auto &row : previous_rows->rows) {
+				auto &content = row[*content_column];
+				if (content.IsNull() || GetInt(content) != 0) {
+					continue;
+				}
+				auto path = GetText(row[*path_column]);
+				if (replaced.count(path)) {
+					continue;
+				}
+				auto &added = row[*added_column];
+				auto &existing = row[*existing_column];
+				result[path] = next_row_id;
+				// a NULL count makes the sum NULL, as the query below adds them
+				next_row_id += added.IsNull()      ? GetInt(added)
+				               : existing.IsNull() ? GetInt(existing)
+				                                   : GetInt(added) + GetInt(existing);
+			}
+			return result;
+		}
 	}
 	auto list = "read_avro(" + SQLString(previous_list) + ")";
 	for (auto &row : FetchAll(connection.Execute("SELECT column_name FROM (DESCRIBE SELECT * FROM " + list + ")"))) {

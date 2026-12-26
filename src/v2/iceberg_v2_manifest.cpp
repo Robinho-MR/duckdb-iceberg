@@ -34,20 +34,7 @@ std::string FileContentToString(FileContent content) {
 
 namespace {
 
-//! The rows of a query, with its column names
-struct NamedRows {
-	std::vector<std::string> names;
-	std::vector<std::vector<Value>> rows;
-
-	std::optional<idx_t> Find(const std::string &name) const {
-		for (idx_t i = 0; i < names.size(); i++) {
-			if (names[i] == name) {
-				return i;
-			}
-		}
-		return std::nullopt;
-	}
-};
+using NamedRows = IcebergNamedRows;
 
 //! Whether a file starts with the magic of an encrypted Iceberg file, as the original's IsEncryptedFile
 //! (storage/metadata/avro/iceberg_avro_multi_file_reader.cpp:575-610)
@@ -80,6 +67,7 @@ NamedRows ReadAvro(Context &context, const std::string &path, Connection *connec
 		auto schema = result.GetSchema();
 		for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
 			rows.names.emplace_back(schema.GetFieldName(i));
+			rows.types.push_back(schema.GetFieldType(i));
 		}
 		rows.rows = FetchAll(std::move(result));
 	} catch (InvalidInputException &) {
@@ -228,7 +216,8 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 }
 
 std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergResolvedTable &table,
-                                              const IcebergSnapshot &snapshot, const IcebergOptions &options) {
+                                              const IcebergSnapshot &snapshot, const IcebergOptions &options,
+                                              IcebergManifestListCache *lists = nullptr) {
 	auto &metadata = table.metadata;
 	std::vector<IcebergManifest> result;
 	if (!snapshot.manifests.empty()) {
@@ -243,10 +232,8 @@ std::vector<IcebergManifest> ReadManifestList(Context &context, const IcebergRes
 		}
 		return result;
 	}
-	if (snapshot.manifest_list.empty()) {
-		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
-	}
-	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list), nullptr, true);
+	auto list = ReadManifestListRows(context, table, snapshot, options, lists);
+	auto &rows = *list;
 	auto path_column = rows.Find("manifest_path");
 	if (!path_column) {
 		throw InvalidConfigurationException("Manifest list " + snapshot.manifest_list + " has no 'manifest_path'");
@@ -592,9 +579,30 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 
 } // namespace
 
+std::shared_ptr<const IcebergNamedRows> ReadManifestListRows(Context &context, const IcebergResolvedTable &table,
+                                                             const IcebergSnapshot &snapshot,
+                                                             const IcebergOptions &options,
+                                                             IcebergManifestListCache *lists) {
+	if (snapshot.manifest_list.empty()) {
+		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
+	}
+	if (lists) {
+		if (auto found = lists->Get(snapshot.manifest_list)) {
+			return found;
+		}
+	}
+	auto rows = std::make_shared<const IcebergNamedRows>(
+	    ReadAvro(context, options.ResolvePath(table.table_location, snapshot.manifest_list), nullptr, true));
+	if (lists) {
+		lists->Put(snapshot.manifest_list, rows);
+	}
+	return rows;
+}
+
 std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
-                                                      const IcebergSnapshot &snapshot, const IcebergOptions &options) {
-	return ReadManifestList(context, table, snapshot, options);
+                                                      const IcebergSnapshot &snapshot, const IcebergOptions &options,
+                                                      IcebergManifestListCache *lists) {
+	return ReadManifestList(context, table, snapshot, options, lists);
 }
 
 IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,

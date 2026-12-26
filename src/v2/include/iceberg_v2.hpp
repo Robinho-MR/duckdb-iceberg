@@ -390,9 +390,60 @@ struct IcebergManifestWithEntries {
 	std::string cache_key;
 };
 
-//! Reads the manifest list of a snapshot
+//! The rows of a query, with the names and types of its columns
+struct IcebergNamedRows {
+	std::vector<std::string> names;
+	std::vector<LogicalType> types;
+	std::vector<std::vector<Value>> rows;
+
+	std::optional<idx_t> Find(const std::string &name) const {
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (names[i] == name) {
+				return i;
+			}
+		}
+		return std::nullopt;
+	}
+};
+
+//! The rows of the manifest lists a transaction stages snapshots on, by the manifest-list path of their snapshot: the
+//! list of a base snapshot is read once, and the list a staged snapshot writes is not read back
+class IcebergManifestListCache {
+public:
+	std::shared_ptr<const IcebergNamedRows> Get(const std::string &manifest_list) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto found = lists.find(manifest_list);
+		return found == lists.end() ? nullptr : found->second;
+	}
+	void Put(const std::string &manifest_list, std::shared_ptr<const IcebergNamedRows> rows) {
+		std::lock_guard<std::mutex> guard(lock);
+		lists[manifest_list] = std::move(rows);
+	}
+	//! The table moved from the snapshot of `previous` to the one of `next`
+	void Replace(const std::string &previous, const std::string &next, std::shared_ptr<const IcebergNamedRows> rows) {
+		std::lock_guard<std::mutex> guard(lock);
+		lists.erase(previous);
+		lists[next] = std::move(rows);
+	}
+	void Clear() {
+		std::lock_guard<std::mutex> guard(lock);
+		lists.clear();
+	}
+
+private:
+	std::mutex lock;
+	std::map<std::string, std::shared_ptr<const IcebergNamedRows>> lists;
+};
+
+//! Reads the manifest list of a snapshot, through `lists` when given
 std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
-                                                      const IcebergSnapshot &snapshot, const IcebergOptions &options);
+                                                      const IcebergSnapshot &snapshot, const IcebergOptions &options,
+                                                      IcebergManifestListCache *lists = nullptr);
+//! The rows of the manifest list of a snapshot, read once while `lists` holds them
+std::shared_ptr<const IcebergNamedRows> ReadManifestListRows(Context &context, const IcebergResolvedTable &table,
+                                                             const IcebergSnapshot &snapshot,
+                                                             const IcebergOptions &options,
+                                                             IcebergManifestListCache *lists);
 //! Reads the manifest list and the manifests of a snapshot
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,
@@ -710,18 +761,20 @@ IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connectio
                                          std::optional<int64_t> data_sequence_number = std::nullopt);
 //! Writes a manifest list of the manifests of the snapshot before, at
 //! `previous_list` unless empty, and `manifests`. A v3 list gives the manifests of the list before the first row ids
-//! of `previous_row_ids` when set, and the ones the list before records otherwise
-void WriteManifestList(Connection &connection, const IcebergTableWrite &table,
-                       const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
-                       const std::string &previous_list, const std::set<std::string> &replaced = {},
-                       const std::optional<std::map<std::string, int64_t>> &previous_row_ids = std::nullopt);
+//! of `previous_row_ids` when set, and the ones the list before records otherwise. With `previous_rows`, the rows of
+//! `previous_list`, that list is not read. Returns the rows written for `keep_rows`, and nullptr otherwise
+std::shared_ptr<const IcebergNamedRows>
+WriteManifestList(Connection &connection, const IcebergTableWrite &table,
+                  const std::vector<IcebergWrittenManifest> &manifests, const std::string &path,
+                  const std::string &previous_list, const std::set<std::string> &replaced = {},
+                  const std::optional<std::map<std::string, int64_t>> &previous_row_ids = std::nullopt,
+                  const IcebergNamedRows *previous_rows = nullptr, bool keep_rows = false);
 //! For a manifest list written before an upgrade to v3, which records no first row ids: the first row ids of its
 //! data manifests, from `next_row_id` on in list order, leaving out the `replaced` ones. Unset for a list that
-//! records them
-std::optional<std::map<std::string, int64_t>> PreviousManifestRowIds(Connection &connection,
-                                                                     const std::string &previous_list,
-                                                                     const std::set<std::string> &replaced,
-                                                                     int64_t &next_row_id);
+//! records them. Reads `previous_rows` instead of `previous_list` when given.
+std::optional<std::map<std::string, int64_t>>
+PreviousManifestRowIds(Connection &connection, const std::string &previous_list, const std::set<std::string> &replaced,
+                       int64_t &next_row_id, const IcebergNamedRows *previous_rows = nullptr);
 //! Writes a manifest again for a snapshot that removes files: the entries of the `removed` paths become DELETED by
 //! `snapshot_id`, the other live entries EXISTING with their sequence numbers and row ids, and its earlier DELETED
 //! entries stay. `table` has the spec of the manifest. `first_row_id` is the row id of the manifest in this commit,
