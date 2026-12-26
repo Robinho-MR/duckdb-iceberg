@@ -4668,7 +4668,8 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 		snapshot.summary.emplace_back("deleted-data-files", std::to_string(staged.removed_data_files));
 		snapshot.summary.emplace_back("deleted-records", std::to_string(staged.removed_rows));
 	}
-	if (staged.removed_delete_files > 0) {
+	// as the original, a snapshot that adds delete files counts the ones it removes, also when none
+	if (staged.removed_delete_files > 0 || staged.delete_files > 0) {
 		snapshot.summary.emplace_back("removed-delete-files", std::to_string(staged.removed_delete_files));
 		auto position_files = staged.removed_delete_files - staged.removed_dvs;
 		snapshot.summary.emplace_back("removed-position-delete-files", std::to_string(position_files));
