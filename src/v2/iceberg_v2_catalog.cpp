@@ -797,6 +797,8 @@ struct IcebergStatementChanges {
 	IcebergRestTable *table = nullptr;
 	std::vector<IcebergRowChangePart> parts;
 	std::vector<IcebergDataFileWritten> inserted;
+	//! The row-change files recorded in temp.main.iceberg_written_files, which a second staging takes back
+	std::vector<std::string> recorded_paths;
 	//! Whether the changes were staged, and what the transaction held for the table before
 	bool staged = false;
 	std::shared_ptr<LoadedTable> before_visible;
@@ -1062,7 +1064,8 @@ public:
 	void StageChanges(Context &context, IcebergRestTransaction &transaction, const IcebergFileChanges &changes);
 	//! Writes the delete files of the rows of a DELETE or UPDATE, and the new rows of an UPDATE, and stages them
 	void StageRowChanges(Context &context, IcebergRestTransaction &transaction,
-	                     const std::vector<IcebergRowChangePart> &parts, std::vector<IcebergDataFileWritten> inserted);
+	                     const std::vector<IcebergRowChangePart> &parts, std::vector<IcebergDataFileWritten> inserted,
+	                     std::vector<std::string> *recorded_paths = nullptr);
 	//! A modification of the statement running begins
 	void BeginStatementChange(Context &context, IcebergRestTransaction &transaction);
 	//! A modification of the statement running ends with its rows or files: the last one stages them all
@@ -3240,8 +3243,37 @@ std::string WrittenFilesTableName(IcebergRestTable &table) {
 	return schema.GetRestDatabase().database_name + "." + schema.key + "." + table.name;
 }
 
+//! Creates temp.main.iceberg_written_files, or checks the schema of the one there: rows are added by position
+void PrepareWrittenFilesTable(Connection &connection) {
+	FetchAll(connection.Execute(
+	    "CREATE TEMP TABLE IF NOT EXISTS iceberg_written_files (query_id UBIGINT, \"table\" VARCHAR, file_path "
+	    "VARCHAR, record_count BIGINT, file_size_in_bytes BIGINT, operation VARCHAR, written_at TIMESTAMPTZ)"));
+	// the user can create or alter the table: the rows are added by position
+	static constexpr const char *EXPECTED[][2] = {{"query_id", "UBIGINT"},
+	                                              {"table", "VARCHAR"},
+	                                              {"file_path", "VARCHAR"},
+	                                              {"record_count", "BIGINT"},
+	                                              {"file_size_in_bytes", "BIGINT"},
+	                                              {"operation", "VARCHAR"},
+	                                              {"written_at", "TIMESTAMP WITH TIME ZONE"}};
+	auto columns = FetchAll(connection.Execute(
+	    "SELECT column_name, data_type, is_generated FROM information_schema.columns WHERE table_catalog = 'temp' "
+	    "AND table_schema = 'main' AND table_name = 'iceberg_written_files' ORDER BY ordinal_position"));
+	bool compatible = columns.size() == 7;
+	for (idx_t i = 0; compatible && i < columns.size(); i++) {
+		compatible = columns[i][0].ToText() == EXPECTED[i][0] && columns[i][1].ToText() == EXPECTED[i][1] &&
+		             columns[i][2].ToText() == "NEVER";
+	}
+	if (!compatible) {
+		throw InvalidInputException(std::string("temp.main.iceberg_written_files has an incompatible schema. Drop "
+		                                        "or rename it before enabling ") +
+		                            STORE_WRITTEN_FILES_SETTING + ".");
+	}
+}
+
 void RecordWrittenFiles(Context &context, IcebergRestTransaction &transaction, const std::string &table_name,
-                        const std::string &operation, const std::vector<IcebergDataFileWritten> &files) {
+                        const std::string &operation, const std::vector<IcebergDataFileWritten> &files,
+                        std::vector<std::string> *recorded_paths = nullptr) {
 	if (files.empty()) {
 		return;
 	}
@@ -3252,30 +3284,7 @@ void RecordWrittenFiles(Context &context, IcebergRestTransaction &transaction, c
 	if (StoreWrittenFiles(context)) {
 		std::lock_guard<std::mutex> guard(transaction.record_lock);
 		auto connection = context.ConnectInTransaction();
-		FetchAll(connection.Execute(
-		    "CREATE TEMP TABLE IF NOT EXISTS iceberg_written_files (query_id UBIGINT, \"table\" VARCHAR, file_path "
-		    "VARCHAR, record_count BIGINT, file_size_in_bytes BIGINT, operation VARCHAR, written_at TIMESTAMPTZ)"));
-		// the user can create or alter the table: the rows are added by position
-		static constexpr const char *EXPECTED[][2] = {{"query_id", "UBIGINT"},
-		                                              {"table", "VARCHAR"},
-		                                              {"file_path", "VARCHAR"},
-		                                              {"record_count", "BIGINT"},
-		                                              {"file_size_in_bytes", "BIGINT"},
-		                                              {"operation", "VARCHAR"},
-		                                              {"written_at", "TIMESTAMP WITH TIME ZONE"}};
-		auto columns = FetchAll(connection.Execute(
-		    "SELECT column_name, data_type, is_generated FROM information_schema.columns WHERE table_catalog = 'temp' "
-		    "AND table_schema = 'main' AND table_name = 'iceberg_written_files' ORDER BY ordinal_position"));
-		bool compatible = columns.size() == 7;
-		for (idx_t i = 0; compatible && i < columns.size(); i++) {
-			compatible = columns[i][0].ToText() == EXPECTED[i][0] && columns[i][1].ToText() == EXPECTED[i][1] &&
-			             columns[i][2].ToText() == "NEVER";
-		}
-		if (!compatible) {
-			throw InvalidInputException(std::string("temp.main.iceberg_written_files has an incompatible schema. Drop "
-			                                        "or rename it before enabling ") +
-			                            STORE_WRITTEN_FILES_SETTING + ".");
-		}
+		PrepareWrittenFilesTable(connection);
 		auto query_id = context.GetQueryId();
 		auto query_id_sql = query_id ? std::to_string(*query_id) : std::string("NULL");
 		auto written_at_sql =
@@ -3285,6 +3294,9 @@ void RecordWrittenFiles(Context &context, IcebergRestTransaction &transaction, c
 			values += (values.empty() ? "(" : ", (") + query_id_sql + ", " + SQLString(table_name) + ", " +
 			          SQLString(file.path) + ", " + std::to_string(file.record_count) + ", " +
 			          std::to_string(file.file_size) + ", " + SQLString(operation) + ", " + written_at_sql + ")";
+			if (recorded_paths) {
+				recorded_paths->push_back(file.path);
+			}
 		}
 		FetchAll(connection.Execute("INSERT INTO temp.main.iceberg_written_files VALUES " + values));
 	}
@@ -3299,6 +3311,25 @@ void RecordWrittenFiles(Context &context, IcebergRestTransaction &transaction, c
 		fields.emplace_back("written_at", Value::Create(factory, timestamp_tz_t {written_at}));
 		context.Log(LogLevel::LOG_INFO, Value::CreateStruct(factory, fields).ToText(), "IcebergDataFileWritten");
 	}
+}
+
+//! Takes back the rows a statement recorded for files a second staging of it replaces. Its log entries stay
+void RetractWrittenFiles(Context &context, IcebergRestTransaction &transaction, const std::string &table_name,
+                         const std::vector<std::string> &paths) {
+	if (paths.empty() || !StoreWrittenFiles(context)) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(transaction.record_lock);
+	auto connection = context.ConnectInTransaction();
+	PrepareWrittenFilesTable(connection);
+	auto query_id = context.GetQueryId();
+	std::string list;
+	for (auto &path : paths) {
+		list += (list.empty() ? "" : ", ") + SQLString(path);
+	}
+	FetchAll(connection.Execute("DELETE FROM temp.main.iceberg_written_files WHERE query_id IS NOT DISTINCT FROM " +
+	                            (query_id ? std::to_string(*query_id) + "::UBIGINT" : std::string("NULL")) +
+	                            " AND \"table\" = " + SQLString(table_name) + " AND file_path IN (" + list + ")"));
 }
 
 std::vector<IcebergDataFileWritten> FilesWithRows(const std::vector<IcebergDataFileWritten> &files) {
@@ -4166,6 +4197,7 @@ void IcebergRestTable::EndStatementChange(Context &context, IcebergRestTransacti
                                           std::vector<IcebergDataFileWritten> inserted) {
 	TableKey key(GetRestSchema().encoded, name);
 	IcebergStatementChanges *changes;
+	std::vector<std::string> retracted;
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		changes = &transaction.statement_changes[key];
@@ -4205,6 +4237,9 @@ void IcebergRestTable::EndStatementChange(Context &context, IcebergRestTransacti
 				transaction.pending.erase(key);
 			}
 			transaction.change = static_cast<IcebergRestTransaction::Change>(changes->before_change);
+			// the files the first staging wrote are replaced: their rows go, their log entries stay
+			retracted = std::move(changes->recorded_paths);
+			changes->recorded_paths.clear();
 		} else {
 			auto visible = transaction.tables.find(key);
 			changes->before_visible = visible == transaction.tables.end() ? nullptr : visible->second;
@@ -4218,8 +4253,10 @@ void IcebergRestTable::EndStatementChange(Context &context, IcebergRestTransacti
 	}
 	// the actions of a statement run one after the other, so nothing else changes them while they are staged
 	auto &table = changes->table ? *changes->table : *this;
+	// an error here fails the statement, as an error recording the files does
+	RetractWrittenFiles(context, transaction, WrittenFilesTableName(table), retracted);
 	if (!changes->parts.empty()) {
-		table.StageRowChanges(context, transaction, changes->parts, changes->inserted);
+		table.StageRowChanges(context, transaction, changes->parts, changes->inserted, &changes->recorded_paths);
 	} else {
 		IcebergFileChanges file_changes;
 		file_changes.data_files = changes->inserted;
@@ -4229,7 +4266,8 @@ void IcebergRestTable::EndStatementChange(Context &context, IcebergRestTransacti
 
 void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction &transaction,
                                        const std::vector<IcebergRowChangePart> &parts,
-                                       std::vector<IcebergDataFileWritten> inserted) {
+                                       std::vector<IcebergDataFileWritten> inserted,
+                                       std::vector<std::string> *recorded_paths) {
 	auto &metadata = loaded->table.metadata;
 	const IcebergSnapshot *current =
 	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
@@ -4395,7 +4433,7 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 			}
 		}
 		RecordWrittenFiles(context, transaction, WrittenFilesTableName(*this),
-		                   updated.empty() ? "COPY_ON_WRITE_DELETE" : "UPDATE", rewritten);
+		                   updated.empty() ? "COPY_ON_WRITE_DELETE" : "UPDATE", rewritten, recorded_paths);
 	} else if (metadata.format_version >= 3) {
 		// one deletion vector for each data file rows are deleted from, with the positions deleted before: it
 		// replaces the deletion vector the file had
@@ -4587,7 +4625,8 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		auto written = WriteDataFiles(connection, metadata, directory, "__iceberg_rows", &*part.rows, part.names,
 		                              std::nullopt, row_ids);
 		RecordWrittenFiles(context, transaction, WrittenFilesTableName(*this),
-		                   part.statement == "MERGE" ? "MERGE_UPDATE" : "UPDATE", FilesWithRows(written));
+		                   part.statement == "MERGE" ? "MERGE_UPDATE" : "UPDATE", FilesWithRows(written),
+		                   recorded_paths);
 		for (auto &file : written) {
 			changes.data_files.push_back(std::move(file));
 		}
