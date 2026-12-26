@@ -1,0 +1,248 @@
+# name: test/sql/local/native_catalog/rest_views.test
+# description: REST catalog views are loaded, listed, created and dropped through the view endpoints
+# group: [native_catalog]
+
+require-env CATALOG_TEST_CONFIG_SETUP mock
+
+include test/sql/init_requires
+
+require json
+
+statement ok
+CREATE MACRO script(method_name, path, payload, status_code := 200) AS TABLE
+SELECT status FROM iceberg_test_catalog_request('POST', '/__test/response', json_object(
+	'method', method_name, 'path', path, 'status', status_code, 'body', payload::JSON)::VARCHAR);
+
+# Unscripted view routes are unknown to the mock (501): the names looked up as views here are missing (404).
+statement ok
+CREATE MACRO missing_view(view_name) AS TABLE
+SELECT status FROM iceberg_test_catalog_request('POST', '/__test/response', json_object(
+	'method', 'GET', 'path', '/v1/namespaces/default/views/' || view_name, 'status', 404, 'body',
+	'{"error":{"code":404,"type":"NoSuchViewException","message":"View does not exist"}}'::JSON)::VARCHAR);
+
+query I
+SELECT sum(status) FROM (
+	FROM missing_view('view_base') UNION ALL FROM missing_view('pending_view') UNION ALL
+	FROM missing_view('second_view') UNION ALL FROM missing_view('other_table') UNION ALL
+	FROM missing_view('new_view') UNION ALL FROM missing_view('no_such_view') UNION ALL FROM missing_view('other'));
+----
+1428
+
+statement ok
+SET VARIABLE catalog_config = (SELECT body::JSON FROM iceberg_test_catalog_request('GET', '/v1/config', NULL));
+
+query I
+SELECT status FROM iceberg_test_catalog_request('POST', '/__test/response',
+	json_object('method', 'GET', 'path', '/v1/config', 'status', 200, 'body',
+		json_merge_patch(getvariable('catalog_config'), json_object('endpoints', list_concat(
+			(getvariable('catalog_config')->'endpoints')::VARCHAR[],
+			['GET /v1/{prefix}/namespaces/{namespace}/views', 'GET /v1/{prefix}/namespaces/{namespace}/views/{view}',
+			 'POST /v1/{prefix}/namespaces/{namespace}/views',
+			 'DELETE /v1/{prefix}/namespaces/{namespace}/views/{view}']))))::VARCHAR);
+----
+204
+
+query I
+SELECT * FROM script('GET', '/v1/namespaces/default/views', '{"identifiers":[
+	{"namespace":["default"],"name":"loaded_view"},{"namespace":["default"],"name":"spark_view"}]}');
+----
+204
+
+# The schema of the current version names the column.
+query I
+SELECT * FROM script('GET', '/v1/namespaces/default/views/loaded_view', '{"metadata-location":"view.metadata.json",
+	"metadata":{"view-uuid":"6309cc64-16ad-4937-a9f1-783a03cc8433","format-version":1,"location":"warehouse/view",
+		"current-version-id":2,"versions":[
+			{"version-id":1,"timestamp-ms":1,"schema-id":0,"summary":{},
+				"representations":[{"type":"sql","dialect":"duckdb","sql":"SELECT 6 AS old"}],"default-namespace":["default"]},
+			{"version-id":2,"timestamp-ms":2,"schema-id":1,"summary":{},
+				"representations":[{"type":"sql","dialect":"spark","sql":"SELECT 8"},
+					{"type":"sql","dialect":"duckdb","sql":"SELECT 7 AS id"}],"default-namespace":["default"]}],
+		"version-log":[{"timestamp-ms":1,"version-id":1},{"timestamp-ms":2,"version-id":2}],
+		"schemas":[{"schema-id":0,"type":"struct","fields":[{"id":1,"name":"old","type":"int","required":true}]},
+			{"schema-id":1,"type":"struct","fields":[{"id":1,"name":"renamed","type":"int","required":true}]}]}}');
+----
+204
+
+query I
+SELECT * FROM script('GET', '/v1/namespaces/default/views/spark_view', '{"metadata-location":"view.metadata.json",
+	"metadata":{"view-uuid":"7309cc64-16ad-4937-a9f1-783a03cc8433","format-version":1,"location":"warehouse/view2",
+		"current-version-id":1,"versions":[{"version-id":1,"timestamp-ms":1,"schema-id":0,"summary":{},
+			"representations":[{"type":"sql","dialect":"spark","sql":"SELECT 8 AS id"}],"default-namespace":["default"]}],
+		"version-log":[{"timestamp-ms":1,"version-id":1}],
+		"schemas":[{"schema-id":0,"type":"struct","fields":[{"id":1,"name":"id","type":"int","required":true}]}]}}');
+----
+204
+
+statement ok
+ATTACH OR REPLACE '' AS my_datalake (TYPE ICEBERG, URI 'http://iceberg-mock.invalid',
+	AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none');
+
+statement ok
+CREATE TABLE my_datalake.default.view_base AS SELECT 5 AS n;
+
+query I
+SELECT renamed FROM my_datalake.default.loaded_view;
+----
+7
+
+statement error
+SELECT * FROM my_datalake.default.spark_view;
+----
+Cannot query Iceberg view spark_view: no SQL representation with dialect 'duckdb'
+
+query T
+SELECT view_name FROM duckdb_views() WHERE database_name = 'my_datalake' ORDER BY ALL;
+----
+loaded_view
+spark_view
+
+query T
+SELECT table_name FROM information_schema.tables WHERE table_catalog = 'my_datalake' ORDER BY ALL;
+----
+loaded_view
+spark_view
+view_base
+
+statement error
+CREATE OR REPLACE VIEW my_datalake.default.loaded_view AS SELECT 1;
+----
+CREATE OR REPLACE not supported for Iceberg views
+
+statement error
+CREATE OR REPLACE VIEW my_datalake.default.no_such_view AS SELECT 1;
+----
+CREATE OR REPLACE not supported for Iceberg views
+
+statement error
+DROP VIEW my_datalake.default.loaded_view CASCADE;
+----
+DROP VIEW <view_name> CASCADE is not supported for Iceberg views currently
+
+statement error
+ALTER VIEW my_datalake.default.loaded_view RENAME TO other;
+----
+ALTER VIEW is not supported in Iceberg catalogs
+
+statement error
+DROP VIEW my_datalake.default.view_base;
+----
+trying to drop type View
+
+# A transaction-local view: usable, listed, with deduplicated columns; a second view change is refused.
+statement ok
+BEGIN;
+
+statement ok
+CREATE VIEW my_datalake.default.pending_view AS SELECT n, n FROM my_datalake.default.view_base;
+
+query II
+SELECT * FROM my_datalake.default.pending_view;
+----
+5	5
+
+query T
+SELECT view_name FROM duckdb_views() WHERE database_name = 'my_datalake' ORDER BY ALL;
+----
+loaded_view
+pending_view
+spark_view
+
+statement error
+CREATE VIEW my_datalake.default.second_view AS SELECT 1;
+----
+cannot commit view changes atomically
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE VIEW my_datalake.default.pending_view AS SELECT 1 AS a;
+
+statement error
+CREATE TABLE my_datalake.default.other_table (i INTEGER);
+----
+cannot commit view changes atomically
+
+statement ok
+ROLLBACK;
+
+# Created then dropped in one transaction: nothing reaches the catalog.
+statement ok
+CALL enable_logging('HTTP');
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE VIEW my_datalake.default.pending_view AS SELECT 1 AS a;
+
+statement ok
+DROP VIEW my_datalake.default.pending_view;
+
+# An error would abort the transaction, so the dropped view is checked through the listing.
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = 'my_datalake' AND view_name = 'pending_view';
+----
+0
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.type IN ('POST', 'DELETE') AND request.url LIKE '%/views%';
+----
+0
+
+# CREATE VIEW commits with one POST.
+query I
+SELECT * FROM script('POST', '/v1/namespaces/default/views', '{"metadata-location":"view.metadata.json",
+	"metadata":{"view-uuid":"8309cc64-16ad-4937-a9f1-783a03cc8433","format-version":1,"location":"warehouse/v3",
+		"current-version-id":1,"versions":[{"version-id":1,"timestamp-ms":1,"schema-id":0,"summary":{},
+			"representations":[{"type":"sql","dialect":"duckdb","sql":"SELECT 1 AS a"}],"default-namespace":["default"]}],
+		"version-log":[{"timestamp-ms":1,"version-id":1}],
+		"schemas":[{"schema-id":0,"type":"struct","fields":[{"id":1,"name":"a","type":"int","required":false}]}]}}');
+----
+204
+
+statement ok
+CREATE VIEW my_datalake.default.new_view (x) AS SELECT 1 AS a;
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.type = 'POST' AND request.url LIKE '%/v1/namespaces/default/views';
+----
+1
+
+# DROP VIEW commits with one DELETE; until then the transaction no longer sees the view.
+query I
+SELECT status FROM iceberg_test_catalog_request('POST', '/__test/response',
+	'{"method":"DELETE","path":"/v1/namespaces/default/views/loaded_view","status":204,"body":null}');
+----
+204
+
+statement ok
+BEGIN;
+
+statement ok
+DROP VIEW my_datalake.default.loaded_view;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = 'my_datalake' AND view_name = 'loaded_view';
+----
+0
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.type = 'DELETE' AND request.url LIKE '%/views/loaded_view';
+----
+1
+
+query I
+SELECT status FROM iceberg_test_catalog_request('DELETE', '/__test/response', NULL);
+----
+204
