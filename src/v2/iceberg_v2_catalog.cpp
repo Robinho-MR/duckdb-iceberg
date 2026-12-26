@@ -1285,6 +1285,7 @@ OptionLayer ConfigOptionLayer(yyjson_val *section) {
 	                                           {"namespace_separator", "namespace_separator"},
 	                                           {"prefix", "prefix"},
 	                                           {"encode_entire_prefix", "encode_entire_prefix"},
+	                                           {"stage_create_tables", "stage_create_tables"},
 	                                           {"s3.delete-enabled", "remove_files_on_delete"},
 	                                           {"remove_files_on_delete", "remove_files_on_delete"},
 	                                           {"default_region", "default_region"}};
@@ -1575,10 +1576,11 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			    "DEFAULT_SCHEMA_POLICY 'error' or 'create' requires a non-empty DEFAULT_SCHEMA");
 		}
 	}
+	// as the other options, the server's defaults apply below ATTACH, and the AWS presets below them
 	if (auto stage = input.GetOption("stage_create_tables")) {
-		options.stage_create_tables = !stage->IsNull() && stage->Get<bool>();
+		client["stage_create_tables"] = !stage->IsNull() && OptionBool(*stage) ? "true" : "false";
 	} else if (set_stage_create_tables) {
-		options.stage_create_tables = false;
+		fallback["stage_create_tables"] = "false";
 	}
 	bool disable_multi_table_commit = false;
 	if (auto disable = input.GetOption("disable_multi_table_commit")) {
@@ -1773,6 +1775,9 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	}
 	if (auto encode = LayerValue(resolved, "encode_entire_prefix")) {
 		options.encode_entire_prefix = Lower(*encode) == "true";
+	}
+	if (auto stage = LayerValue(resolved, "stage_create_tables")) {
+		options.stage_create_tables = Lower(*stage) == "true";
 	}
 	if (set_stage_create_tables && !remove_files) {
 		remove_files_on_delete = false;
