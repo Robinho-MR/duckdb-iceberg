@@ -430,6 +430,8 @@ struct RestOptions {
 	bool purge_requested = false;
 	//! Whether CREATE TABLE stages the table, which the transaction then commits
 	bool stage_create_tables = true;
+	//! Whether table metadata is read from the metadata-location file instead of the inline metadata of a response
+	bool use_metadata_location = false;
 	//! Whether the prefix is one path segment even when it has slashes
 	bool encode_entire_prefix = false;
 	//! Headers every request carries, by lower-case name
@@ -1159,7 +1161,9 @@ public:
 	std::shared_ptr<LoadedTable> LoadTable(Context &context, IcebergRestTransaction &transaction,
 	                                       IcebergRestSchema &schema, const std::string &name);
 	//! The table a load, create or commit response describes
-	std::shared_ptr<LoadedTable> ParseLoadResult(Context &context, const std::string &body, const std::string &name);
+	//! Without `allow_fallback`, a metadata-location file that cannot be read fails instead of using inline metadata
+	std::shared_ptr<LoadedTable> ParseLoadResult(Context &context, const std::string &body, const std::string &name,
+	                                             bool allow_fallback = true);
 	//! Makes the transaction see the table as it is now, or as missing for null
 	void CacheTable(IcebergRestTransaction &transaction, IcebergRestSchema &schema, const std::string &name,
 	                std::shared_ptr<LoadedTable> table);
@@ -1289,6 +1293,7 @@ OptionLayer ConfigOptionLayer(yyjson_val *section) {
 	                                           {"prefix", "prefix"},
 	                                           {"encode_entire_prefix", "encode_entire_prefix"},
 	                                           {"stage_create_tables", "stage_create_tables"},
+	                                           {"use_metadata_location", "use_metadata_location"},
 	                                           {"s3.delete-enabled", "remove_files_on_delete"},
 	                                           {"remove_files_on_delete", "remove_files_on_delete"},
 	                                           {"default_region", "default_region"}};
@@ -1580,6 +1585,9 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		}
 	}
 	// as the other options, the server's defaults apply below ATTACH, and the AWS presets below them
+	if (auto use_location = input.GetOption("use_metadata_location")) {
+		client["use_metadata_location"] = !use_location->IsNull() && OptionBool(*use_location) ? "true" : "false";
+	}
 	if (auto stage = input.GetOption("stage_create_tables")) {
 		client["stage_create_tables"] = !stage->IsNull() && OptionBool(*stage) ? "true" : "false";
 	} else if (set_stage_create_tables) {
@@ -1595,8 +1603,8 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		client["remove_files_on_delete"] = !remove_files->IsNull() && OptionBool(*remove_files) ? "true" : "false";
 	}
 	// Options of writes this implementation does not use
-	for (auto name : {"skip_create_table_metadata_updates", "default_table_location_from_namespace",
-	                  "use_metadata_location", "table_resolution", "max_table_staleness"}) {
+	for (auto name : {"skip_create_table_metadata_updates", "default_table_location_from_namespace", "table_resolution",
+	                  "max_table_staleness"}) {
 		input.GetOption(name);
 	}
 	if (auto encode = input.GetOption("encode_entire_prefix")) {
@@ -1781,6 +1789,9 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	}
 	if (auto stage = LayerValue(resolved, "stage_create_tables")) {
 		options.stage_create_tables = Lower(*stage) == "true";
+	}
+	if (auto use_location = LayerValue(resolved, "use_metadata_location")) {
+		options.use_metadata_location = Lower(*use_location) == "true";
 	}
 	if (set_stage_create_tables && !remove_files) {
 		remove_files_on_delete = false;
@@ -2095,7 +2106,7 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 }
 
 std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &context, const std::string &body,
-                                                                  const std::string &name) {
+                                                                  const std::string &name, bool allow_fallback) {
 	JsonDocument doc(body, "table load response");
 	auto result = std::make_shared<LoadedTable>();
 	result->metadata_location = JsonString(doc.Root(), "metadata-location");
@@ -2110,6 +2121,27 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &conte
 	auto config = yyjson_obj_get(doc.Root(), "config");
 	if (yyjson_is_obj(config)) {
 		CreateVendedSecret(context, options, result->table.table_location, config);
+	}
+	// as the original (iceberg_table_metadata_cache.cpp), the file wins over the inline metadata; the table location
+	// stays the inline one
+	if (options.use_metadata_location && !result->metadata_location.empty()) {
+		try {
+			auto &path = result->metadata_location;
+			auto json =
+			    EndsWith(path, "gz.metadata.json") ? ReadGzipFile(context, path) : ReadFile(context, path, true);
+			auto file_metadata = ParseTableMetadata(json);
+			result->metadata_json = std::move(json);
+			result->table.metadata = std::move(file_metadata);
+			result->table.metadata.location = result->table.table_location;
+		} catch (std::exception &ex) {
+			if (!allow_fallback) {
+				throw;
+			}
+			context.Log(LogLevel::LOG_INFO,
+			            "Could not load table metadata from metadata-location '" + result->metadata_location +
+			                "': " + ex.what() + " - falling back to the metadata embedded in the catalog response",
+			            "Iceberg");
+		}
 	}
 	// only S3 locations: anything but a GCS or Azure location
 	auto &location = result->table.metadata.location;
@@ -5078,7 +5110,7 @@ void IcebergRestTransaction::Commit(Context &context) {
 			    Request(context, database.options,
 			            database.Url("namespaces/" + expiration.encoded + "/tables/" + UrlEncode(expiration.name)),
 			            true, false);
-			auto after = database.ParseLoadResult(context, response.body, expiration.name);
+			auto after = database.ParseLoadResult(context, response.body, expiration.name, false);
 			if (after->table.metadata.table_uuid != expiration.before_uuid) {
 				throw InvalidConfigurationException("The table UUID changed after snapshot expiration");
 			}
