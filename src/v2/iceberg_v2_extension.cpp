@@ -166,6 +166,40 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "iceberg_written_files, with their operation and written_at time, in the write's transaction");
 }
 
+//! INSERT OVERWRITE [TABLE] t [PARTITION (...)] ... stands for DuckDB's INSERT INTO t OVERWRITE [PARTITION (...)] ...
+void RewriteInsertOverwrite(GrammarExtension::StatementInput &input) {
+	auto match = input.GetMatch();
+	if (match.GetChildCount() != 9) {
+		throw InternalException("IcebergInsertOverwrite matched " + std::to_string(match.GetChildCount()) +
+		                        " elements instead of 9");
+	}
+	auto values = match.GetChild(8);
+	if (values.Find("DefaultValues")) {
+		throw Exception(DUCKDB_V2_ERROR_QUERY_PARSER,
+		                "INSERT OVERWRITE needs a query, DEFAULT VALUES is not supported");
+	}
+	// the WITH clause, the table, the PARTITION clause, BY NAME or POSITION, the column list and the query
+	std::string sql(match.GetChild(0).GetText());
+	sql += " INSERT INTO " + std::string(match.GetChild(4).GetText()) + " OVERWRITE";
+	for (idx_t i = 5; i < 9; i++) {
+		sql += " " + std::string(match.GetChild(i).GetText());
+	}
+	input.SetSql(sql);
+}
+
+void RegisterInsertOverwriteGrammar(Extension &extension, Factory &factory) {
+	auto grammar = GrammarExtension::Create(factory);
+	grammar.SetName("iceberg_insert_overwrite")
+	    .SetDescription("INSERT OVERWRITE for Iceberg tables")
+	    .AddRule("IcebergOverwritePartitionClause <- 'PARTITION' Parens(List(IcebergOverwritePartitionEntry))")
+	    .AddRule("IcebergOverwritePartitionEntry <- ColId IcebergOverwritePartitionValue?")
+	    .AddRule("IcebergOverwritePartitionValue <- '=' Expression")
+	    .AddStatement("IcebergInsertOverwrite <- WithClause? 'INSERT' 'OVERWRITE' 'TABLE'? BaseTableName "
+	                  "IcebergOverwritePartitionClause? ByNameOrPosition? InsertColumnList? InsertValues",
+	                  RewriteInsertOverwrite);
+	extension.Register(grammar);
+}
+
 } // namespace
 
 } // namespace iceberg_v2
@@ -196,4 +230,5 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	iceberg_v2::RegisterTransformFunctions(extension, factory);
 	iceberg_v2::RegisterCatalog(extension, factory);
 	iceberg_v2::RegisterWriteFunctions(extension, factory);
+	iceberg_v2::RegisterInsertOverwriteGrammar(extension, factory);
 }
