@@ -2379,6 +2379,13 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &conte
 			            "Iceberg");
 		}
 	}
+	// as the original (catalog/rest/iceberg_table_metadata_cache.cpp:70-75), once per converted load response; a reused
+	// response logs phase=table_metadata_cache instead (ReuseLoadResult)
+	context.Log(LogLevel::LOG_INFO,
+	            "Iceberg metadata phase=table_metadata_conversion scope=catalog_initialization "
+	            "table_metadata_conversions=1 snapshots_converted=" +
+	                std::to_string(result->table.metadata.snapshots.size()),
+	            "Iceberg");
 	// only S3 locations: anything but a GCS or Azure location
 	auto &location = result->table.metadata.location;
 	auto gcs = StartsWith(location, "gs://") || location.find("storage.googleapis.com") != std::string::npos;
