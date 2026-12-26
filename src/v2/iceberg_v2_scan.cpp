@@ -506,8 +506,10 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 				std::string path;
 				auto chain = EqualityFieldChain(metadata, filter_schema, delete_file, field_id);
 				if (chain.empty() || !FieldPath(filter_schema.columns, field_id, path)) {
-					throw InvalidConfigurationException("Equality delete field id " + std::to_string(field_id) +
-					                                    " is not a field of the table schema");
+					// as the original (execution/scan/deletes/iceberg_delete_file_scanner.cpp:308-312)
+					throw InvalidConfigurationException("Equality-delete file '" + delete_file.file_path +
+					                                    "' references field id " + std::to_string(field_id) +
+					                                    ", but no table schema contains that field");
 				}
 				// as the original, delete values have the field's newest type, and one the scan's type can't hold
 				// matches nothing (iceberg_table_metadata.cpp:43-55, iceberg_multi_file_reader.cpp:555-563)
