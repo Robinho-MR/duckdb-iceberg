@@ -4420,6 +4420,75 @@ bool HasRowLineage(const IcebergTableMetadata &metadata, const IcebergSchema &sc
 	return true;
 }
 
+//! The distinct counts the table statistics file of the scanned snapshot records, as the column_statistics of the
+//! reader (IcebergScanPlanner::GetColumnStatistics); nullopt when there are none
+std::optional<Value> TableStatisticsOption(Context &context, const IcebergResolvedTable &table,
+                                           const IcebergSnapshotScan &scan, const IcebergSchema &schema) {
+	using namespace duckdb_yyjson; // NOLINT
+	// changes made earlier in this transaction are not in any statistics file
+	if (!scan.snapshot || !table.pending_snapshot_ids.empty()) {
+		return std::nullopt;
+	}
+	auto setting = context.GetConfig().TryGetOption(ENABLE_TABLE_STATISTICS_CONFIG_VARIABLE);
+	if (setting && !setting->value.IsNull() && !setting->value.Get<bool>()) {
+		return std::nullopt;
+	}
+	auto &json = table.metadata.metadata_json;
+	auto doc = yyjson_read(json.data(), json.size(), YYJSON_READ_NOFLAG);
+	if (!doc) {
+		return std::nullopt;
+	}
+	std::map<int32_t, int64_t> counts;
+	size_t index, max;
+	yyjson_val *file;
+	yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(doc), "statistics"), index, max, file) {
+		auto snapshot = yyjson_obj_get(file, "snapshot-id");
+		if (!yyjson_is_int(snapshot) || yyjson_get_sint(snapshot) != scan.snapshot->snapshot_id) {
+			continue;
+		}
+		size_t b_index, b_max;
+		yyjson_val *blob;
+		yyjson_arr_foreach(yyjson_obj_get(file, "blob-metadata"), b_index, b_max, blob) {
+			// a theta sketch of one field records its estimate in the 'ndv' property
+			auto type = yyjson_obj_get(blob, "type");
+			auto fields = yyjson_obj_get(blob, "fields");
+			if (!yyjson_is_str(type) || std::string(yyjson_get_str(type)) != "apache-datasketches-theta-v1" ||
+			    yyjson_arr_size(fields) != 1 || !yyjson_is_int(yyjson_arr_get(fields, 0))) {
+				continue;
+			}
+			auto field_id = static_cast<int32_t>(yyjson_get_sint(yyjson_arr_get(fields, 0)));
+			auto ndv = yyjson_obj_get(yyjson_obj_get(blob, "properties"), "ndv");
+			if (counts.count(field_id) || !yyjson_is_str(ndv)) {
+				continue;
+			}
+			std::string text = yyjson_get_str(ndv);
+			if (text.empty() || text.size() > 18 || text.find_first_not_of("0123456789") != std::string::npos) {
+				continue;
+			}
+			counts[field_id] = std::stoll(text);
+		}
+		break;
+	}
+	yyjson_doc_free(doc);
+	auto &factory = context.GetFactory();
+	std::vector<std::pair<Value, Value>> columns;
+	for (auto &column : schema.columns) {
+		auto count = counts.find(column.id);
+		if (count == counts.end() || count->second == 0) {
+			continue;
+		}
+		std::vector<std::pair<Value, Value>> stats;
+		stats.emplace_back(Value::Create(factory, varchar_t(std::string("distinct_count"))),
+		                   Value::Create(factory, varchar_t(std::to_string(count->second))));
+		columns.emplace_back(Value::Create(factory, varchar_t(SQLIdentifier(column.name))),
+		                     Value::CreateMap(factory, stats));
+	}
+	if (columns.empty()) {
+		return std::nullopt;
+	}
+	return Value::CreateMap(factory, columns);
+}
+
 template <class INPUT>
 static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, const IcebergOptions &options,
                              const std::string &capture_token = std::string()) {
@@ -4432,6 +4501,9 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	input.SetReaderOption("schema", MakeReaderSchema(context.GetFactory(), schema));
 	// manifest pruning may leave no file
 	input.SetReaderOption("allow_empty", Value::Create(context.GetFactory(), true));
+	if (auto statistics = TableStatisticsOption(context, table, scan, schema)) {
+		input.SetReaderOption("column_statistics", *statistics);
+	}
 	if (HasRowLineage(table.metadata, schema)) {
 		auto &factory = context.GetFactory();
 		if constexpr (std::is_same<INPUT, TableFunction::BindInput>::value) {

@@ -111,6 +111,8 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "without an explicit 'format-version' "
 	               "property. Valid values are 2 and 3.",
 	               false, CheckDefaultFormatVersion);
+	RegisterOption(extension, factory, ENABLE_TABLE_STATISTICS_CONFIG_VARIABLE, "BOOLEAN", boolean(true),
+	               "Give the optimizer the distinct counts recorded in a table's statistics files");
 	RegisterOption(extension, factory, "iceberg_use_metadata_log", "BOOLEAN", boolean(true),
 	               "Use metadata-log to select table metadata as of the "
 	               "transaction start for snapshot isolation. "
