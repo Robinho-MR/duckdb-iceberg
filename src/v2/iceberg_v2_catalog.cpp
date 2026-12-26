@@ -8571,8 +8571,172 @@ void ValidateS3UriSuffix(const std::string &path) {
 	}
 }
 
+//! As the original (orphan_scanner.cpp ValidateS3PathComponents): Hadoop Path collapses components that other clients
+//! may read literally
+void ValidateS3PathComponents(const std::string &path, bool require_file_key = false) {
+	auto start = OrphanPathStart(path);
+	if (path.find("//", start) != std::string::npos || path.find("/./", start) != std::string::npos ||
+	    (path.size() - start >= 2 && EndsWith(path, "/.")) ||
+	    (require_file_key && (start == path.size() || path.back() == '/'))) {
+		throw InvalidConfigurationException(
+		    "iceberg_remove_orphan_files cannot verify S3 object keys with empty or '.' path components: " + path);
+	}
+}
+
+std::string S3Bucket(const std::string &path) {
+	auto start = path.find("://") + 3;
+	return path.substr(start, OrphanPathStart(path) - start);
+}
+
+//! The secret DuckDB's S3 file system would use for a path, in its type precedence (orphan_scanner.cpp
+//! LookupStorageSecret)
+std::optional<Secret> LookupStorageSecret(Context &context, const std::string &path) {
+	for (auto type : {"s3", "r2", "gcs", "aws"}) {
+		if (auto secret = context.LookupSecret(path, type)) {
+			return secret;
+		}
+	}
+	auto merge = context.GetConfig().TryGetOption("merge_http_secret_into_s3_request");
+	if (!merge || merge->value.IsNull() || merge->value.Get<bool>()) {
+		return context.LookupSecret(path, "http");
+	}
+	return std::nullopt;
+}
+
+bool SameSecretValue(const std::optional<Value> &a, const std::optional<Value> &b) {
+	if (!a || !b) {
+		return !a && !b;
+	}
+	if (a->IsNull() || b->IsNull()) {
+		return a->IsNull() && b->IsNull();
+	}
+	return a->GetLogicalType().GetTypeId() == b->GetLogicalType().GetTypeId() && a->ToText() == b->ToText();
+}
+
+//! Whether two secrets send requests to the same store with the same credentials (SameStorageSecretRoute)
+bool SameStorageSecretRoute(const std::optional<Secret> &left, const std::optional<Secret> &right) {
+	if (!left || !right) {
+		return !left && !right;
+	}
+	if (left->GetType() != right->GetType() || left->GetProvider() != right->GetProvider()) {
+		return false;
+	}
+	if (left->GetStorage() != right->GetStorage() || left->GetName() != right->GetName()) {
+		if (left->GetProvider() != "config" || left->GetValue("refresh_info") || right->GetValue("refresh_info")) {
+			return false;
+		}
+	}
+	auto keys = left->GetKeys();
+	auto right_keys = right->GetKeys();
+	std::sort(keys.begin(), keys.end());
+	std::sort(right_keys.begin(), right_keys.end());
+	if (keys != right_keys) {
+		return false;
+	}
+	for (auto &key : keys) {
+		if (!SameSecretValue(left->GetValue(key), right->GetValue(key))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The S3 route of a scan: references in the scan bucket outside the scan prefix must resolve to the same secret
+//! (orphan_scanner.cpp OrphanPathNormalizer::ValidateS3Routes / ValidateReferenceRoute)
+struct OrphanS3Routes {
+	explicit OrphanS3Routes(Context &context) : context(context) {
+	}
+
+	void ValidateScanRoot(const std::string &scan_root) {
+		if (IsLocalOrphanPath(scan_root)) {
+			return;
+		}
+		scan_scheme = CanonicalS3Scheme(Lower(scan_root.substr(0, scan_root.find("://"))));
+		if (!scan_scheme) {
+			return;
+		}
+		scan_bucket = S3Bucket(scan_root);
+		ValidateS3UriSuffix(scan_root);
+		ValidateS3PathComponents(scan_root);
+		if (scan_root.find_first_of("*[\\") != std::string::npos) {
+			throw InvalidConfigurationException(
+			    "iceberg_remove_orphan_files requires an S3 scan prefix without glob characters");
+		}
+		scan_prefix = EndsWith(scan_root, "/") ? scan_root : scan_root + "/";
+		scan_secret = LookupStorageSecret(context, scan_prefix + "**");
+		if (scan_secret) {
+			auto scopes = scan_secret->GetScopes();
+			bool covers = scopes.empty();
+			for (auto &scope : scopes) {
+				covers = covers || StartsWith(scan_prefix, scope);
+			}
+			if (!covers) {
+				throw InvalidConfigurationException(
+				    "iceberg_remove_orphan_files requires the S3 listing secret to cover the scan prefix");
+			}
+		}
+		RequireSameRoute(scan_prefix);
+		// within the listing prefix, the selected secret can change only at a narrower scope
+		std::set<std::string> scopes;
+		for (auto &secret : context.ListSecrets()) {
+			auto type = Lower(secret.GetType());
+			if (type != "s3" && type != "r2" && type != "gcs" && type != "aws" && type != "http") {
+				continue;
+			}
+			for (auto &scope : secret.GetScopes()) {
+				if (scope.size() > scan_prefix.size() && StartsWith(scope, scan_prefix)) {
+					scopes.insert(scope);
+				}
+			}
+		}
+		for (auto &scope : scopes) {
+			RequireSameRoute(scope);
+		}
+		auto type = scan_secret ? Lower(scan_secret->GetType()) : std::string();
+		if (type == "s3" || type == "r2" || type == "gcs" || type == "aws") {
+			auto policy = scan_secret->GetValue("enable_global_s3_configuration");
+			auto global = context.GetConfig().TryGetOption("enable_global_s3_configuration");
+			auto use_global = global && !global->value.IsNull()
+			                      ? std::optional<Value>(std::move(global->value))
+			                      : std::optional<Value>(Value::Create(context.GetFactory(), true));
+			if (policy && !SameSecretValue(policy, use_global)) {
+				throw InvalidConfigurationException(
+				    "iceberg_remove_orphan_files cannot mix S3 global configuration policies");
+			}
+		}
+	}
+
+	void ValidateReference(const std::string &path, const char *scheme) const {
+		ValidateS3PathComponents(path, true);
+		if (!scan_scheme || std::strcmp(scheme, scan_scheme) != 0 || StartsWith(path, scan_prefix)) {
+			return;
+		}
+		// a bucket and an access point alias can address the same objects through the same secret
+		if (Lower(S3Bucket(path)) != Lower(scan_bucket)) {
+			throw InvalidConfigurationException(
+			    "iceberg_remove_orphan_files requires S3 references to use the scan bucket: " + path);
+		}
+		RequireSameRoute(path);
+	}
+
+private:
+	void RequireSameRoute(const std::string &path) const {
+		if (!SameStorageSecretRoute(scan_secret, LookupStorageSecret(context, path))) {
+			throw InvalidConfigurationException(
+			    "iceberg_remove_orphan_files cannot scan across different S3 storage routes");
+		}
+	}
+
+	Context &context;
+	const char *scan_scheme = nullptr;
+	std::string scan_prefix;
+	std::string scan_bucket;
+	std::optional<Secret> scan_secret;
+};
+
 //! `validate_file_reference`: the path is a file the metadata references, so it must name one object unambiguously
-std::string OrphanReferenceKey(const std::string &path, bool validate_file_reference = false) {
+std::string OrphanReferenceKey(const std::string &path, bool validate_file_reference = false,
+                               const OrphanS3Routes *routes = nullptr) {
 	if (IsLocalOrphanPath(path)) {
 		return NormalizeLocalOrphanPath(path);
 	}
@@ -8585,6 +8749,9 @@ std::string OrphanReferenceKey(const std::string &path, bool validate_file_refer
 	}
 	if (validate_file_reference) {
 		ValidateS3UriSuffix(path);
+		if (routes) {
+			routes->ValidateReference(path, canonical);
+		}
 	}
 	return canonical + path.substr(scheme_end);
 }
@@ -8664,7 +8831,7 @@ public:
 
 	void AddReference(const std::string &path, const std::string &kind, bool count = true) {
 		auto expanded = ExpandStoredOrphanPath(fs, path, kind);
-		if (!references.Add(expanded, OrphanReferenceKey(expanded, true), count)) {
+		if (!references.Add(expanded, OrphanReferenceKey(expanded, true, routes), count)) {
 			return;
 		}
 		ValidateOrphanPath(expanded);
@@ -8750,7 +8917,7 @@ public:
 	//! Adds a metadata file and what it references; an error code when cleanup has to stop
 	std::optional<std::string> CollectFromMetadataFile(const std::string &path, const IcebergTableMetadata &catalog,
 	                                                   bool scan_manifests) {
-		bool added = references.Add(path, OrphanReferenceKey(path, true), true);
+		bool added = references.Add(path, OrphanReferenceKey(path, true, routes), true);
 		ValidateOrphanPath(path);
 		bool local = IsLocalOrphanPath(path);
 		if (local && !fs.Stat(path)) {
@@ -8818,6 +8985,8 @@ public:
 	}
 
 	std::optional<int64_t> catalog_last_updated;
+	//! The S3 routes references must keep to, set when the scan location is remote
+	const OrphanS3Routes *routes = nullptr;
 
 private:
 	Context &context;
@@ -9116,12 +9285,12 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 	if (!IsLocalOrphanPath(scan_root) && !CanonicalS3Scheme(Lower(scan_root.substr(0, scan_root.find("://"))))) {
 		throw InvalidInputException(OrphanError("unsupported remote scan location " + scan_root));
 	}
-	if (!IsLocalOrphanPath(scan_root)) {
-		ValidateS3UriSuffix(scan_root);
-	}
+	OrphanS3Routes routes(context);
+	routes.ValidateScanRoot(scan_root);
 	auto metadata_location = ExpandStoredOrphanPath(fs, response->metadata_location, "metadata-location");
 	OrphanFileReferences references(OrphanReferenceKey(scan_root));
 	ReferencedFileCollector collector(context, table_location, references);
+	collector.routes = &routes;
 	collector.catalog_last_updated = LastUpdatedMs(response->metadata_json);
 	if (auto error = collector.CollectFromMetadataFile(metadata_location, catalog_metadata, true)) {
 		result.error_code = *error;
