@@ -8563,7 +8563,16 @@ const char *CanonicalS3Scheme(const std::string &scheme) {
 }
 
 //! The key a path is compared by: normalized for a local path, with a canonical scheme for an object store
-std::string OrphanReferenceKey(const std::string &path) {
+//! As the original (orphan_scanner.cpp ValidateS3UriSuffix), Iceberg FileIO implementations can treat these as URI
+//! syntax
+void ValidateS3UriSuffix(const std::string &path) {
+	if (path.find_first_of("?#") != std::string::npos) {
+		throw InvalidConfigurationException("iceberg_remove_orphan_files cannot verify S3 paths containing '?' or '#'");
+	}
+}
+
+//! `validate_file_reference`: the path is a file the metadata references, so it must name one object unambiguously
+std::string OrphanReferenceKey(const std::string &path, bool validate_file_reference = false) {
 	if (IsLocalOrphanPath(path)) {
 		return NormalizeLocalOrphanPath(path);
 	}
@@ -8573,6 +8582,9 @@ std::string OrphanReferenceKey(const std::string &path) {
 	if (!canonical) {
 		throw InvalidInputException("iceberg_remove_orphan_files cannot verify a remote path with scheme '" + scheme +
 		                            "'");
+	}
+	if (validate_file_reference) {
+		ValidateS3UriSuffix(path);
 	}
 	return canonical + path.substr(scheme_end);
 }
@@ -8652,7 +8664,7 @@ public:
 
 	void AddReference(const std::string &path, const std::string &kind, bool count = true) {
 		auto expanded = ExpandStoredOrphanPath(fs, path, kind);
-		if (!references.Add(expanded, OrphanReferenceKey(expanded), count)) {
+		if (!references.Add(expanded, OrphanReferenceKey(expanded, true), count)) {
 			return;
 		}
 		ValidateOrphanPath(expanded);
@@ -8738,7 +8750,7 @@ public:
 	//! Adds a metadata file and what it references; an error code when cleanup has to stop
 	std::optional<std::string> CollectFromMetadataFile(const std::string &path, const IcebergTableMetadata &catalog,
 	                                                   bool scan_manifests) {
-		bool added = references.Add(path, OrphanReferenceKey(path), true);
+		bool added = references.Add(path, OrphanReferenceKey(path, true), true);
 		ValidateOrphanPath(path);
 		bool local = IsLocalOrphanPath(path);
 		if (local && !fs.Stat(path)) {
@@ -9103,6 +9115,9 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 	}
 	if (!IsLocalOrphanPath(scan_root) && !CanonicalS3Scheme(Lower(scan_root.substr(0, scan_root.find("://"))))) {
 		throw InvalidInputException(OrphanError("unsupported remote scan location " + scan_root));
+	}
+	if (!IsLocalOrphanPath(scan_root)) {
+		ValidateS3UriSuffix(scan_root);
 	}
 	auto metadata_location = ExpandStoredOrphanPath(fs, response->metadata_location, "metadata-location");
 	OrphanFileReferences references(OrphanReferenceKey(scan_root));
