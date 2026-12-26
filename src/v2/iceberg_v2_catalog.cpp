@@ -8398,7 +8398,7 @@ void ExpireSnapshotsExec(TableFunction::ExecInput &input) {
 //===--------------------------------------------------------------------===//
 // iceberg_remove_orphan_files: lists the files under a table location that no metadata of the table references, and
 // deletes the old ones (function/maintenance/iceberg_remove_orphan_files.cpp, maintenance/orphan_scanner.cpp,
-// maintenance/remove_orphan_files_operator.cpp). The S3 storage-route checks of the original are not ported.
+// maintenance/remove_orphan_files_operator.cpp).
 //===--------------------------------------------------------------------===//
 constexpr const char *REMOVE_ORPHAN_FILES_NAME = "iceberg_remove_orphan_files";
 constexpr int64_t ORPHAN_DEFAULT_RETENTION_MICROS = 3LL * 24 * 60 * 60 * 1000000;
@@ -9292,7 +9292,14 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 	}
 	RequireIcebergDatabase(context, input.database, REMOVE_ORPHAN_FILES_NAME);
 	auto object = FindCatalogObject(context, input.name, true);
-	if (!object || !object->loaded) {
+	if (!object) {
+		throw CatalogError("Table with name " + input.name + " does not exist!");
+	}
+	if (!object->loaded) {
+		// as the original, which loads the table by its id: the catalog's error response is the error
+		auto &database = *object->database;
+		Request(context, database.options,
+		        database.Url("namespaces/" + object->schema->encoded + "/tables/" + UrlEncode(object->name)), true);
 		throw CatalogError("Table with name " + input.name + " does not exist!");
 	}
 	auto &transaction = *object->transaction;
