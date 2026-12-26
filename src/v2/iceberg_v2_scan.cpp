@@ -387,7 +387,9 @@ std::vector<const IcebergColumn *> EqualityFieldChain(const IcebergTableMetadata
 	std::vector<const IcebergColumn *> chain;
 	bool nested_in_collection = false;
 	auto found = FieldChain(schema.columns, field_id, chain, nested_in_collection);
-	for (auto it = metadata.schemas.begin(); !found && it != metadata.schemas.end(); ++it) {
+	// as the original (core/metadata/iceberg_table_metadata.cpp:43-55), a field the scan's schema lacks has its type
+	// in the newest schema that has it
+	for (auto it = metadata.schemas.rbegin(); !found && it != metadata.schemas.rend(); ++it) {
 		chain.clear();
 		found = FieldChain(it->second.columns, field_id, chain, nested_in_collection);
 	}
@@ -486,14 +488,20 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 					throw InvalidConfigurationException("Equality delete field id " + std::to_string(field_id) +
 					                                    " is not a field of the table schema");
 				}
-				AddFieldChain(delete_schema.columns, chain);
+				// as the original, delete values have the field's newest type, and one the scan's type can't hold
+				// matches nothing (iceberg_table_metadata.cpp:43-55, iceberg_multi_file_reader.cpp:555-563)
+				auto stored_chain = EqualityFieldChain(metadata, IcebergSchema(), delete_file, field_id);
+				if (stored_chain.size() != chain.size()) {
+					stored_chain = chain;
+				}
+				AddFieldChain(delete_schema.columns, stored_chain);
 				std::string stored;
 				for (auto field : chain) {
 					stored += "." + SQLIdentifier("r" + std::to_string(field->id));
 				}
 				stored = "e" + stored;
 				if (chain.size() > 1) {
-					AddFieldChain(delete_schema.columns, {chain.back()});
+					AddFieldChain(delete_schema.columns, {stored_chain.back()});
 					stored = "coalesce(" + stored + ", e." + SQLIdentifier("r" + std::to_string(field_id)) + ")";
 				}
 				matches += (matches.empty() ? "" : " AND ") + stored + " IS NOT DISTINCT FROM d." + path;
