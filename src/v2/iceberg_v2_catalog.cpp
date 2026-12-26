@@ -528,6 +528,16 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 		result.body = std::move(response.body);
 		return result;
 	}
+	// as the original, whose HTTP client throws once a retryable status has used up its retries
+	// (HTTPUtil::IsRetryableStatus), before the catalog sees the response
+	auto retryable = response.status == 408 || response.status == 418 || response.status == 429 ||
+	                 (response.status >= 500 && response.status < 600 && response.status != 501 &&
+	                  response.status != 505 && response.status != 511);
+	if (retryable) {
+		throw HTTPException::FromResponse("Request returned HTTP " + std::to_string(response.status) + " for HTTP " +
+		                                      method_name + " to '" + url + "'",
+		                                  response.status, std::string(), response.body, response.headers);
+	}
 	if (load_table && response.status == 304) {
 		if (if_none_match.empty()) {
 			throw HTTPException::FromResponse("LoadTable returned HTTP 304 without a cached response to revalidate",
