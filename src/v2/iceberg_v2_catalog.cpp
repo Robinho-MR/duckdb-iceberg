@@ -2530,7 +2530,7 @@ int32_t DefaultFormatVersion(Context &context) {
 //! Sets the defaults of a column from a DEFAULT expression: the initial default as well for a new column, and only
 //! the write default for `ALTER COLUMN ... SET DEFAULT`
 void SetColumnDefaults(Context &context, IcebergColumn &column, const std::string &sql, int32_t format_version,
-                       bool new_column) {
+                       bool new_column, bool nested = false) {
 	auto binary = column.type == "binary" || StartsWith(column.type, "fixed");
 	auto value_sql = "CAST((" + sql + ") AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
 	// the text of the value: binary as hex, timestamps with a time zone in UTC
@@ -2547,6 +2547,15 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 		// these types take no default but NULL, which needs no cast
 		auto rows = QueryInTransaction(context, "SELECT (" + sql + ") IS NULL");
 		if (!rows.empty() && !rows[0][0].Get<bool>()) {
+			if (nested && type == "variant") {
+				// as the original (iceberg_schema_json.cpp:96-98), for the field of a STRUCT default
+				throw NotImplementedException("DEFAULT values for VARIANT are not supported yet");
+			}
+			if (nested && type != "unknown") {
+				// as the original (iceberg_schema_json.cpp:188-189), for the field of a STRUCT default
+				throw NotImplementedException("DEFAULT values for nested types (like " +
+				                              DuckDBType(context.GetFactory(), column).ToText() + ") not implemented");
+			}
 			throw InvalidInputException("Non-null DEFAULT values are not accepted for columns of type " + type);
 		}
 		if (new_column) {
@@ -2596,7 +2605,7 @@ void SetColumnDefaults(Context &context, IcebergColumn &column, const std::strin
 		// sets their write defaults only
 		for (auto &child : column.children) {
 			SetColumnDefaults(context, child, "struct_extract(" + value_sql + ", " + SQLString(child.name) + ")",
-			                  format_version, new_column);
+			                  format_version, new_column, true);
 		}
 	}
 }
