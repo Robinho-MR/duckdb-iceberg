@@ -4392,7 +4392,7 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
 	// also a CREATE TABLE ... AS, whose table config the create response brought
 	VerifyEncryption(*loaded, name, true);
-	if (input.IsReturning() && loaded->table.metadata.format_version < 4) {
+	if (input.IsReturning()) {
 		// as the original, whose operators return no rows
 		if (input.GetStatementType() == StatementType::MERGE_INTO) {
 			throw BinderException("RETURNING clause not yet supported for MERGE INTO an Iceberg table");
@@ -4401,6 +4401,9 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 		case Modification::DELETE_ROWS:
 			throw BinderException("RETURNING clause not yet supported for deletion from Iceberg table");
 		case Modification::UPDATE_ROWS:
+			if (loaded->table.metadata.format_version == 4) {
+				throw NotImplementedException("UPDATE RETURNING is not supported for Iceberg format-version 4");
+			}
 			throw BinderException("RETURNING clause not yet supported for updates of a Iceberg table");
 		default:
 			throw BinderException("RETURNING clause not yet supported for insertion into Iceberg table");
@@ -4448,7 +4451,7 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 			VerifyFileFormat(metadata.properties, metadata.format_version, true);
 		}
 		if (copy_on_write && metadata.format_version >= 4) {
-			throw NotImplementedException("Copy-on-write " + statement +
+			throw NotImplementedException("Copy-on-write " + std::string(merge ? "MERGE INTO" : statement) +
 			                              " is not supported for Iceberg format-version " +
 			                              std::to_string(metadata.format_version));
 		}
@@ -5504,21 +5507,29 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		    ") m(scan_path, file_path, file_index) ON r." + FILENAME_COLUMN + " = m.scan_path ORDER BY 1, 2";
 		std::map<idx_t, std::vector<int64_t>> new_positions;
 		idx_t changed_rows = 0;
+		idx_t matched = 0;
 		for (auto &part : parts) {
 			auto statements = connection.ParseSQL(positions_sql);
 			auto statement = statements.Next();
 			statement.AddCollection("__iceberg_rows", *part.rows, part.names);
+			std::map<idx_t, std::vector<int64_t>> part_positions;
 			for (auto &row : FetchAll(connection.Execute(statement))) {
-				new_positions[static_cast<idx_t>(GetInt(row[0]))].push_back(GetInt(row[1]));
+				part_positions[static_cast<idx_t>(GetInt(row[0]))].push_back(GetInt(row[1]));
+				matched++;
+			}
+			for (auto &entry : part_positions) {
+				auto &positions = entry.second;
+				// a join can match a deleted row more than once; an updated row must match once
+				if (!part.update) {
+					positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+				}
+				auto &all = new_positions[entry.first];
+				all.insert(all.end(), positions.begin(), positions.end());
 			}
 			changed_rows += part.rows->GetRowCount();
 		}
 		for (auto &entry : new_positions) {
 			std::sort(entry.second.begin(), entry.second.end());
-		}
-		idx_t matched = 0;
-		for (auto &entry : new_positions) {
-			matched += entry.second.size();
 		}
 		if (matched != changed_rows) {
 			throw InternalException("The Iceberg table '" + name +
@@ -5717,6 +5728,10 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 	if (copy_on_write) {
 		changes.operation = changes.data_files.empty() ? "delete" : "overwrite";
 		changes.partial_rewrite = !changes.data_files.empty();
+	}
+	// as the original, an UPDATE is not retried: it chose its rows on the state it read
+	for (auto &part : parts) {
+		changes.partial_rewrite = changes.partial_rewrite || part.statement == "UPDATE";
 	}
 	StageChanges(context, transaction, changes);
 }
