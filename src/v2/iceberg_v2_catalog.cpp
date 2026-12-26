@@ -7422,9 +7422,10 @@ std::vector<std::string> QualifyName(Context &context, std::vector<std::string> 
 }
 
 //! The table `database.schema.table` of an attached Iceberg catalog, or of a schema `database.schema`; nullopt when
-//! the name has too few components or names no attached Iceberg catalog. Without `load`, a table is only named.
-std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table,
-                                               bool load = true) {
+//! the name has too few components or names no attached Iceberg catalog. Without `load`, a table is only named; with
+//! `fold`, the names below the database are folded to the catalog's identifier case
+std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table, bool load = true,
+                                               bool fold = false) {
 	auto parsed = ParseQualifiedName(name);
 	// as the original, a shorter name that looks like a path, or is an existing file or directory, stays a table
 	// location: a path is not looked up in the file system
@@ -7448,6 +7449,11 @@ std::optional<CatalogObject> FindCatalogObject(Context &context, const std::stri
 	}
 	CatalogObject result;
 	result.database = &database->Cast<IcebergRestDatabase>();
+	if (fold) {
+		for (idx_t i = 1; i < parts.size(); i++) {
+			parts[i] = result.database->FoldIdentifier(parts[i]);
+		}
+	}
 	result.transaction = &database->GetTransaction(context, false).Cast<IcebergRestTransaction>();
 	result.schema = &result.database->GetSchemaEntry(NameLevels(*result.database, parts, parts.size() - table));
 	if (table) {
@@ -9301,8 +9307,9 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 		return result;
 	}
 	RequireIcebergDatabase(context, input.database, REMOVE_ORPHAN_FILES_NAME);
-	// as the original, the name resolves without a request, and the cleanup loads the table once
-	auto object = FindCatalogObject(context, input.name, true, false);
+	// as the original, the name resolves without a request, folded to the catalog's identifier case, and the cleanup
+	// loads the table once
+	auto object = FindCatalogObject(context, input.name, true, false, true);
 	if (!object) {
 		throw CatalogError("Table with name " + input.name + " does not exist!");
 	}
