@@ -5843,9 +5843,7 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 		}
 		transaction.CheckChange(key, false, stage);
 	}
-	if (stage) {
-		body.insert(body.size() - 1, ", \"stage-create\": true");
-	}
+	body.insert(body.size() - 1, std::string(", \"stage-create\": ") + (stage ? "true" : "false"));
 	auto response = Request(context, database.options, database.Url("namespaces/" + encoded + "/tables"), true, false,
 	                        HttpMethod::HTTP_POST, body);
 	auto loaded = database.ParseLoadResult(context, response.body, name);
