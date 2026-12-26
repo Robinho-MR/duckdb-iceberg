@@ -8687,8 +8687,9 @@ public:
 					continue;
 				}
 				AddReference(path, "manifest");
-				for (auto &row : FetchAll(
-				         connection.Execute("SELECT data_file.file_path FROM read_avro(" + SQLString(path) + ")"))) {
+				// as the original (manifest_file::ReadPaths), a DELETED entry does not keep its file
+				for (auto &row : FetchAll(connection.Execute("SELECT data_file.file_path FROM read_avro(" +
+				                                             SQLString(path) + ") WHERE status IS DISTINCT FROM 2"))) {
 					AddReference(row[0].ToText(), "data or delete file");
 				}
 			}
