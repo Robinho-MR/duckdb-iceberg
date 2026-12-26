@@ -51,10 +51,10 @@ void CheckDefaultFormatVersion(CustomOption::UpdateInput &input) {
 	}
 	auto version = value.Get<uint64_t>();
 	if (version == 1) {
-		throw NotImplementedException("Writing Iceberg tables with format-version 1 is not supported, use 2 or 3");
+		throw NotImplementedException("Writing Iceberg tables with format-version 1 is not supported, use 2, 3 or 4");
 	}
-	if (version < 2 || version > 3) {
-		throw InvalidConfigurationException("'iceberg_default_format_version' must be 2 or 3, got " +
+	if (version < 2 || version > static_cast<uint64_t>(iceberg_v2::MAX_ICEBERG_APPEND_VERSION)) {
+		throw InvalidConfigurationException("'iceberg_default_format_version' must be 2, 3 or 4, got " +
 		                                    std::to_string(version));
 	}
 }
@@ -109,8 +109,12 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               Value::Create(factory, static_cast<uint64_t>(2)),
 	               "The Iceberg format version used when creating a new table "
 	               "without an explicit 'format-version' "
-	               "property. Valid values are 2 and 3.",
+	               "property. Valid values are 2, 3 and 4.",
 	               false, CheckDefaultFormatVersion);
+	RegisterOption(extension, factory, iceberg_v2::ROOT_MANIFEST_MAX_INLINED_DATA_FILES, "UBIGINT",
+	               Value::Create(factory, iceberg_v2::DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES),
+	               "Maximum number of live data files to inline in a V4 root manifest on append. Set to 0 to write "
+	               "all data files to leaf manifests.");
 	RegisterOption(extension, factory, ENABLE_TABLE_STATISTICS_CONFIG_VARIABLE, "BOOLEAN", boolean(true),
 	               "Give the optimizer the distinct counts recorded in a table's statistics files");
 	RegisterOption(extension, factory, "iceberg_use_metadata_log", "BOOLEAN", boolean(true),

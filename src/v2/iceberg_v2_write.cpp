@@ -1710,9 +1710,14 @@ std::string SnapshotJSON(const IcebergNewSnapshot &snapshot, int32_t format_vers
 		result += ", \"parent-snapshot-id\": " + std::to_string(*snapshot.parent_snapshot_id);
 	}
 	result += ", \"sequence-number\": " + std::to_string(snapshot.sequence_number) +
-	          ", \"timestamp-ms\": " + std::to_string(snapshot.timestamp_ms) +
-	          ", \"manifest-list\": " + JsonQuote(snapshot.manifest_list) + ", \"summary\": {" + summary + "}" +
-	          ", \"schema-id\": " + std::to_string(snapshot.schema_id);
+	          ", \"timestamp-ms\": " + std::to_string(snapshot.timestamp_ms);
+	if (snapshot.root_manifest) {
+		result += ", \"root-manifest\": " + JsonQuote(*snapshot.root_manifest) +
+		          ", \"root-size-in-bytes\": " + std::to_string(snapshot.root_size_in_bytes);
+	} else {
+		result += ", \"manifest-list\": " + JsonQuote(snapshot.manifest_list);
+	}
+	result += ", \"summary\": {" + summary + "}" + ", \"schema-id\": " + std::to_string(snapshot.schema_id);
 	if (format_version >= 3) {
 		result += ", \"first-row-id\": " + std::to_string(snapshot.first_row_id) +
 		          ", \"added-rows\": " + std::to_string(snapshot.added_rows);

@@ -149,31 +149,6 @@ bool SamePartition(const IcebergDataFile &a, const IcebergDataFile &b) {
 	return a.partition == b.partition;
 }
 
-//! The key a position delete matches a data file path by. A V4 snapshot qualifies a bare absolute path as the
-//! local file URI DuckDB opens it as; every other byte, also a repeated separator, is kept.
-std::string DeletePathKey(const std::string &path, bool qualify = true) {
-	if (!qualify || path.empty()) {
-		return path;
-	}
-#ifdef _WIN32
-	if (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
-	    (path[2] == '\\' || (path[2] == '/' && path.compare(1, 3, "://") != 0))) {
-		auto result = path;
-		std::replace(result.begin(), result.end(), '\\', '/');
-		return "file:///" + result;
-	}
-	if (StartsWith(path, "\\\\")) {
-		auto result = path;
-		std::replace(result.begin(), result.end(), '\\', '/');
-		return "file:" + result;
-	}
-#endif
-	if (path.front() == '/') {
-		return "file://" + path;
-	}
-	return path;
-}
-
 //! Whether a delete file applies to a data file of a spec and data sequence number; `qualify` compares paths as a V4
 //! snapshot does
 bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const IcebergDataFile &data_file,

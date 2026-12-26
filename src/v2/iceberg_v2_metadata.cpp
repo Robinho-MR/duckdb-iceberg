@@ -1124,6 +1124,30 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 		                              " is not supported, the highest supported version is " +
 		                              std::to_string(MAX_ICEBERG_READ_VERSION));
 	}
+	if (auto stats_fields = Get(root, "stats-fields")) {
+		size_t idx, max;
+		yyjson_val *definition;
+		yyjson_arr_foreach(stats_fields, idx, max, definition) {
+			auto id = yyjson_obj_get(definition, "field-id");
+			if (!yyjson_is_int(id)) {
+				continue;
+			}
+			IcebergStatsField field;
+			auto data_type = yyjson_obj_get(definition, "data-type");
+			if (yyjson_is_str(data_type)) {
+				field.data_type = yyjson_get_str(data_type);
+			}
+			auto type = yyjson_obj_get(definition, "type");
+			if (yyjson_is_str(type)) {
+				field.type = yyjson_get_str(type);
+			}
+			auto partition_id = yyjson_obj_get(definition, "partition-field-id");
+			if (yyjson_is_uint(partition_id) && yyjson_get_uint(partition_id) <= 2147483647ULL) {
+				field.partition_field_id = static_cast<int32_t>(yyjson_get_uint(partition_id));
+			}
+			metadata.stats_fields[static_cast<int32_t>(yyjson_get_sint(id))] = std::move(field);
+		}
+	}
 	if (auto properties = Get(root, "properties")) {
 		size_t idx, max;
 		yyjson_val *key, *value;
@@ -1490,6 +1514,37 @@ std::string ResolveTableRelativeLocation(const std::string &table_location, cons
 	}
 	// Iceberg specifies a literal URI separator, also when either side already has one
 	return table_location + "/" + location;
+}
+
+//! The key a position delete matches a data file path by. A V4 snapshot qualifies a bare absolute path as the
+//! local file URI DuckDB opens it as; every other byte, also a repeated separator, is kept.
+std::string DeletePathKey(const std::string &path, bool qualify) {
+	if (!qualify || path.empty()) {
+		return path;
+	}
+#ifdef _WIN32
+	if (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
+	    (path[2] == '\\' || (path[2] == '/' && path.compare(1, 3, "://") != 0))) {
+		auto result = path;
+		std::replace(result.begin(), result.end(), '\\', '/');
+		return "file:///" + result;
+	}
+	if (StartsWith(path, "\\\\")) {
+		auto result = path;
+		std::replace(result.begin(), result.end(), '\\', '/');
+		return "file:" + result;
+	}
+#endif
+	if (path.front() == '/') {
+		return "file://" + path;
+	}
+	return path;
+}
+
+std::string RelativizeLocation(const std::string &table_location, const std::string &path) {
+	auto prefix = DeletePathKey(table_location) + "/";
+	auto qualified = DeletePathKey(path);
+	return StartsWith(qualified, prefix) ? qualified.substr(prefix.size()) : qualified;
 }
 
 } // namespace iceberg_v2

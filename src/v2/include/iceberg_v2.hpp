@@ -29,6 +29,10 @@ using namespace duckdb::cxx;
 
 //! The highest format version this implementation writes
 constexpr int32_t MAX_ICEBERG_FORMAT_VERSION = 3;
+//! The highest format version an append, and a CREATE TABLE or format-version upgrade, writes
+constexpr int32_t MAX_ICEBERG_APPEND_VERSION = 4;
+constexpr const char *ROOT_MANIFEST_MAX_INLINED_DATA_FILES = "iceberg_root_manifest_max_inlined_data_files";
+constexpr uint64_t DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES = 1000;
 //! The highest format version this implementation reads
 constexpr int32_t MAX_ICEBERG_READ_VERSION = 4;
 //! The spec ID of a V4 data file that records none: it is unpartitioned
@@ -231,6 +235,14 @@ struct IcebergRef {
 	std::optional<int64_t> max_snapshot_age_ms;
 };
 
+//! A V4 stats-only field of the table metadata's stats-fields
+struct IcebergStatsField {
+	//! The declared primitive type, if any
+	std::optional<std::string> data_type;
+	std::string type;
+	std::optional<int32_t> partition_field_id;
+};
+
 struct IcebergTableMetadata {
 	int32_t format_version = 1;
 	std::string table_uuid;
@@ -257,6 +269,8 @@ struct IcebergTableMetadata {
 	std::string metadata_json;
 	//! The branches and tags, by name
 	std::vector<IcebergRef> refs;
+	//! V4 stats-fields, by field ID
+	std::map<int32_t, IcebergStatsField> stats_fields;
 
 	const IcebergSnapshot *FindSnapshot(int64_t snapshot_id) const;
 	const IcebergSnapshot *GetSnapshotByTimestamp(int64_t timestamp_ms) const;
@@ -291,6 +305,10 @@ struct IcebergResolvedTable {
 
 //! A V4 location: a URI with a scheme as it is, otherwise relative to the table location
 std::string ResolveTableRelativeLocation(const std::string &table_location, const std::string &location);
+//! The key a position delete matches a data file path by: with `qualify`, a bare absolute path as a file:// URI
+std::string DeletePathKey(const std::string &path, bool qualify = true);
+//! A path below the table location as a V4 snapshot stores it: relative to the location
+std::string RelativizeLocation(const std::string &table_location, const std::string &path);
 
 //! Parses table metadata JSON
 IcebergTableMetadata ParseTableMetadata(const std::string &json);
@@ -764,7 +782,51 @@ struct IcebergNewSnapshot {
 	//! v3 row lineage
 	int64_t first_row_id = 0;
 	int64_t added_rows = 0;
+	//! V4: the root manifest, relative to the table location, instead of a manifest list
+	std::optional<std::string> root_manifest;
+	int64_t root_size_in_bytes = 0;
 };
+
+//! A data file a V4 snapshot adds
+struct IcebergV4DataFile {
+	std::string path;
+	std::string file_format = "parquet";
+	int64_t file_size = 0;
+	int64_t record_count = 0;
+	//! Set when the spec of the file is partitioned, with the value of each partition field by its ID as text
+	std::optional<int32_t> spec_id;
+	std::vector<std::pair<int32_t, std::optional<std::string>>> partition;
+	std::optional<int32_t> sort_order_id;
+	int64_t first_row_id = 0;
+};
+
+//! The snapshot a V4 root manifest is written for, and what it refers to
+struct IcebergV4RootInput {
+	const IcebergTableMetadata *metadata = nullptr;
+	const IcebergTableWrite *write = nullptr;
+	std::string metadata_directory;
+	int64_t snapshot_id = 0;
+	int64_t sequence_number = 0;
+	int32_t schema_id = 0;
+	//! The first row ID of the snapshot
+	int64_t first_row_id = 0;
+	//! The root manifest of the parent snapshot, resolved
+	std::optional<std::string> parent_root;
+	std::optional<int64_t> parent_timestamp_ms;
+	//! After an upgrade, the manifests of the parent snapshot's manifest list, with their row IDs
+	std::vector<IcebergManifest> legacy_manifests;
+	std::vector<IcebergV4DataFile> files;
+	uint64_t max_inlined_data_files = DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES;
+};
+
+struct IcebergV4RootWritten {
+	std::string path;
+	int64_t size = 0;
+};
+
+//! Writes the root manifest of a V4 append and the leaves it spills to; `created` gets each path before it is written
+IcebergV4RootWritten WriteV4RootManifest(Context &context, const IcebergV4RootInput &input,
+                                         std::vector<std::string> &created);
 
 //! A data file written, as a manifest entry records it
 struct IcebergDataFileWritten {
