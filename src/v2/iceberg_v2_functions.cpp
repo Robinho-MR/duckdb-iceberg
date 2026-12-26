@@ -188,7 +188,7 @@ std::optional<std::string> GeometryCornerJson(Factory &factory, const std::strin
 
 std::optional<std::string> DecodeBound(Factory &factory, const IcebergColumn &column, const std::string &bytes) {
 	auto &type = column.type;
-	if (StartsWith(type, "geometry")) {
+	if (StartsWith(type, "geometry") || StartsWith(type, "geography")) {
 		// as the original, a corner of the bounding box as a JSON object; absent z and m axes are null
 		auto count = bytes.size() / sizeof(double);
 		if (count < 2 || count > 4 || bytes.size() % sizeof(double) != 0) {
@@ -330,8 +330,8 @@ void ColumnStatsBindReplace(TableFunction::BindReplaceInput &input) {
 						auto upper_found = file.upper_bounds.find(field.id);
 						if (field.type == "string") {
 							text = DecodeIcebergPruningBound(factory, field, found->second, upper);
-						} else if (StartsWith(field.type, "geometry") && lower_found != file.lower_bounds.end() &&
-						           upper_found != file.upper_bounds.end()) {
+						} else if ((StartsWith(field.type, "geometry") || StartsWith(field.type, "geography")) &&
+						           lower_found != file.lower_bounds.end() && upper_found != file.upper_bounds.end()) {
 							text = GeometryCornerJson(factory, lower_found->second, upper_found->second, !upper);
 						} else {
 							text = DecodeBound(factory, field, found->second);

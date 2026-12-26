@@ -1318,7 +1318,7 @@ struct FilterAtom {
 	bool variant = false;
 	std::vector<Value> variant_path;
 	std::string variant_name;
-	//! A function of one GEOMETRY column, checked against the bounding box of a file as the original does
+	//! A function of one GEOMETRY or GEOGRAPHY column, checked against the bounding box of a file as the original does
 	std::shared_ptr<Expression> geometry;
 	std::shared_ptr<LogicalType> geometry_type;
 };
@@ -1424,13 +1424,15 @@ bool ResolveVariantReference(const ScanData &data, const TableFunction::FilterPu
 	return true;
 }
 
-//! Whether the column references of an expression are all one top-level GEOMETRY column
+//! Whether the column references of an expression are all one top-level GEOMETRY or GEOGRAPHY column
 bool SingleGeometryColumn(const ScanData &data, const TableFunction::FilterPushdownInput &input,
                           const Expression &expression, FilterColumn &column, std::shared_ptr<LogicalType> &type) {
 	if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
 		FilterColumn reference;
+		// as the original (iceberg_file_pruner.cpp:319), a GEOGRAPHY is pruned by its bounding box as a GEOMETRY is
 		if (!ResolveFilterColumn(data, input, expression, reference) ||
-		    !StartsWith(reference.column->type, "geometry") || (column.column && column.column != reference.column)) {
+		    (!StartsWith(reference.column->type, "geometry") && !StartsWith(reference.column->type, "geography")) ||
+		    (column.column && column.column != reference.column)) {
 			return false;
 		}
 		column = reference;

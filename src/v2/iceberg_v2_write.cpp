@@ -1008,7 +1008,9 @@ std::string BoundsMap(Factory &factory, const std::vector<MetricsField> &fields,
 			if (stats == file.statistics.end()) {
 				continue;
 			}
-			if (StartsWith(field.type, "geometry")) {
+			if (StartsWith(field.type, "geometry") || StartsWith(field.type, "geography")) {
+				// as the original (iceberg_data_file_stats.cpp:170-173): a geography box that crosses the antimeridian
+				// keeps x min > x max, as DuckDB's geography extents wrap
 				auto bound = GeometryBound(field, stats->second, upper);
 				if (bound) {
 					entries += (entries.empty() ? "" : ", ") + std::to_string(field.id) + ": " + BlobLiteral(*bound);
