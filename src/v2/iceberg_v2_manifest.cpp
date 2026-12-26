@@ -876,6 +876,9 @@ struct Record {
 struct TypedBound {
 	LogicalTypeId type;
 	std::string bytes;
+	//! DECIMAL: the width and scale of the bound
+	uint32_t width = 0;
+	uint32_t scale = 0;
 };
 
 //! The decoded content statistics of one field
@@ -1010,6 +1013,24 @@ std::optional<std::string> SerializeBound(const Value &value) {
 		return value.ToText();
 	case LogicalTypeId::BLOB:
 		return std::string(value.Get<blob_t>());
+	case LogicalTypeId::DECIMAL: {
+		if (value.GetLogicalType().GetDecimalWidth() > 38) {
+			return std::nullopt;
+		}
+		// the minimal big-endian two's complement of the unscaled value
+		auto unscaled = value.GetDecimal().value;
+		uint8_t bytes[16];
+		for (idx_t i = 0; i < 8; i++) {
+			bytes[i] = static_cast<uint8_t>(static_cast<uint64_t>(unscaled.upper) >> (56 - 8 * i));
+			bytes[8 + i] = static_cast<uint8_t>(unscaled.lower >> (56 - 8 * i));
+		}
+		idx_t start = 0;
+		while (start < 15 && ((bytes[start] == 0 && !(bytes[start + 1] & 0x80)) ||
+		                      (bytes[start] == 0xFF && (bytes[start + 1] & 0x80)))) {
+			start++;
+		}
+		return std::string(reinterpret_cast<const char *>(bytes + start), 16 - start);
+	}
 	default:
 		return std::nullopt;
 	}
@@ -1023,7 +1044,15 @@ std::optional<TypedBound> ReadBound(const Record &stats, int32_t id, int32_t fir
 	auto type = bound->GetLogicalType().GetTypeId();
 	if (type != LogicalTypeId::STRUCT) {
 		auto bytes = SerializeBound(*bound);
-		return bytes ? std::optional<TypedBound>(TypedBound {type, std::move(*bytes)}) : std::nullopt;
+		if (!bytes) {
+			return std::nullopt;
+		}
+		TypedBound result {type, std::move(*bytes)};
+		if (type == LogicalTypeId::DECIMAL) {
+			result.width = bound->GetLogicalType().GetDecimalWidth();
+			result.scale = bound->GetLogicalType().GetDecimalScale();
+		}
+		return result;
 	}
 	// geo bounds are structs of coordinates; they are validated, but bound nothing the port prunes by
 	auto geo = stats.Struct(id);
@@ -1522,9 +1551,9 @@ const IcebergSchema &StatsSchema(const IcebergTableMetadata &metadata, const Ice
 }
 
 //! Whether a bound of a DuckDB type is one of the Iceberg type of a field
-bool BoundMatchesColumn(LogicalTypeId type, const IcebergColumn &column) {
+bool BoundMatchesColumn(const TypedBound &bound, const IcebergColumn &column) {
 	auto &iceberg = column.type;
-	switch (type) {
+	switch (bound.type) {
 	case LogicalTypeId::BOOLEAN:
 		return iceberg == "boolean";
 	case LogicalTypeId::INTEGER:
@@ -1551,6 +1580,16 @@ bool BoundMatchesColumn(LogicalTypeId type, const IcebergColumn &column) {
 		return iceberg == "string";
 	case LogicalTypeId::BLOB:
 		return iceberg == "binary" || StartsWith(iceberg, "fixed");
+	case LogicalTypeId::DECIMAL: {
+		// as the original, only a bound of the field's exact width and scale
+		auto open = iceberg.find('(');
+		auto comma = iceberg.find(',');
+		if (!StartsWith(iceberg, "decimal") || open == std::string::npos || comma == std::string::npos) {
+			return false;
+		}
+		return static_cast<uint32_t>(std::stoul(iceberg.substr(open + 1))) == bound.width &&
+		       static_cast<uint32_t>(std::stoul(iceberg.substr(comma + 1))) == bound.scale;
+	}
 	default:
 		return false;
 	}
@@ -1580,10 +1619,10 @@ void BindContentStats(const TrackedFile &file, const IcebergSchema &schema, Iceb
 		if (!column || !column->children.empty()) {
 			continue;
 		}
-		if (stats.lower_bound && BoundMatchesColumn(stats.lower_bound->type, *column)) {
+		if (stats.lower_bound && BoundMatchesColumn(*stats.lower_bound, *column)) {
 			metrics.lower_bounds.emplace(id, stats.lower_bound->bytes);
 		}
-		if (stats.upper_bound && BoundMatchesColumn(stats.upper_bound->type, *column)) {
+		if (stats.upper_bound && BoundMatchesColumn(*stats.upper_bound, *column)) {
 			metrics.upper_bounds.emplace(id, stats.upper_bound->bytes);
 		}
 	}
