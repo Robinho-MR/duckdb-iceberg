@@ -165,10 +165,13 @@ bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &del
 	} else if (delete_sequence_number < data_sequence_number) {
 		return false;
 	}
-	// equality deletes of an unpartitioned spec apply to every partition, position deletes to their own spec
-	auto &spec = metadata.GetPartitionSpec(deletes.manifest->partition_spec_id);
-	if (!spec.IsUnpartitioned() || delete_file.content != FileContent::EQUALITY_DELETES) {
-		if (deletes.manifest->partition_spec_id != data_spec_id) {
+	// equality deletes of an unpartitioned spec apply to every partition, position deletes to their own spec; a V4
+	// data file without a spec has the partition of an unpartitioned delete
+	auto delete_spec_id = EntrySpecId(*deletes.manifest, *deletes.entry);
+	auto &spec = metadata.GetPartitionSpec(delete_spec_id);
+	bool both_unpartitioned = spec.IsUnpartitioned() && data_spec_id == NO_SPEC_ID;
+	if (!both_unpartitioned && (!spec.IsUnpartitioned() || delete_file.content != FileContent::EQUALITY_DELETES)) {
+		if (delete_spec_id != data_spec_id) {
 			return false;
 		}
 		if (!SamePartition(delete_file, data_file)) {
@@ -179,7 +182,7 @@ bool DeleteAppliesTo(const IcebergTableMetadata &metadata, const BoundEntry &del
 }
 
 bool DeleteApplies(const IcebergTableMetadata &metadata, const BoundEntry &deletes, const BoundEntry &data) {
-	return DeleteAppliesTo(metadata, deletes, data.entry->data_file, data.manifest->partition_spec_id,
+	return DeleteAppliesTo(metadata, deletes, data.entry->data_file, EntrySpecId(*data.manifest, *data.entry),
 	                       data.entry->sequence_number);
 }
 
@@ -292,7 +295,7 @@ std::vector<std::pair<std::string, std::optional<std::string>>>
 IdentityValues(const IcebergTableMetadata &metadata, const IcebergSchema &schema, const BoundEntry &data) {
 	std::vector<std::pair<std::string, std::optional<std::string>>> result;
 	auto &file = data.entry->data_file;
-	auto &spec = metadata.GetPartitionSpec(data.manifest->partition_spec_id);
+	auto &spec = metadata.GetPartitionSpec(EntrySpecId(*data.manifest, *data.entry));
 	for (auto &field : spec.fields) {
 		if (field.transform != "identity") {
 			continue;
@@ -701,7 +704,7 @@ std::map<int32_t, std::string> IdentityConstants(const IcebergTableMetadata &met
                                                  const BoundEntry &data) {
 	std::map<int32_t, std::string> result;
 	auto &file = data.entry->data_file;
-	auto &spec = metadata.GetPartitionSpec(data.manifest->partition_spec_id);
+	auto &spec = metadata.GetPartitionSpec(EntrySpecId(*data.manifest, *data.entry));
 	for (auto &field : spec.fields) {
 		if (field.transform != "identity") {
 			continue;
@@ -757,7 +760,9 @@ void CheckReservedManifestEntries(Context &context, const IcebergManifest &manif
 
 //! Fails when a manifest of a scan names a partition spec the table metadata lacks
 void CheckManifestSpec(const IcebergTableMetadata &metadata, const IcebergManifest &manifest) {
-	if (metadata.partition_specs.count(manifest.partition_spec_id)) {
+	// a V4 root may leave the spec to its entries, or to the header of an Avro manifest
+	if (metadata.partition_specs.count(manifest.partition_spec_id) ||
+	    (manifest.root_reference && manifest.partition_spec_id == NO_SPEC_ID)) {
 		return;
 	}
 	// Matches the original: summary pruning reports it first, otherwise the entry read does
@@ -845,7 +850,8 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 		IcebergScanFile file;
 		file.path = options.ResolvePath(table.table_location, data_file.file_path);
 		file.manifest_index = manifest_indexes[data.manifest];
-		file.spec_id = data.manifest->partition_spec_id;
+		file.spec_id = EntrySpecId(*data.manifest, *data.entry);
+		file.deletion_vector = data.entry->deletion_vector;
 		file.data_file = std::make_shared<IcebergDataFile>(data_file);
 		file.sequence_number = data.entry->sequence_number;
 		// an identity partition value is the value of a column the file lacks; a file that has it is read as it is
@@ -876,16 +882,29 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 			file.identity_constants = IdentityConstants(metadata, schema, data);
 			plan.exact_count = false;
 			plan.cardinality += static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
+			if (file.deletion_vector) {
+				auto removed = static_cast<idx_t>(std::max<int64_t>(file.deletion_vector->record_count, 0));
+				plan.cardinality -= std::min(plan.cardinality, removed);
+			}
 			plan.files.push_back(std::move(file));
 			continue;
 		}
 		std::vector<const IcebergDataFile *> positional;
 		std::vector<const IcebergDataFile *> equality;
+		// a colocated deletion vector replaces the position deletes of the delete manifests
+		auto &deletion_vector = data.entry->deletion_vector;
+		if (deletion_vector) {
+			positional.push_back(deletion_vector.get());
+			file.delete_files.push_back(deletion_vector);
+		}
 		for (auto &deletes : delete_entries) {
 			if (!DeleteApplies(metadata, deletes, data)) {
 				continue;
 			}
 			auto &delete_file = deletes.entry->data_file;
+			if (delete_file.content != FileContent::EQUALITY_DELETES && deletion_vector) {
+				continue;
+			}
 			(delete_file.content == FileContent::EQUALITY_DELETES ? equality : positional).push_back(&delete_file);
 			auto &shared = shared_deletes[&delete_file];
 			if (!shared) {
@@ -896,6 +915,10 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 		FoldDeletes(factory, options, table.table_location, metadata, schema, data_file, positional, equality,
 		            std::string(), IdentityConstants(metadata, schema, data), file, plan.exact_count);
 		plan.cardinality += static_cast<idx_t>(std::max<int64_t>(data_file.record_count, 0));
+		if (deletion_vector) {
+			auto removed = static_cast<idx_t>(std::max<int64_t>(deletion_vector->record_count, 0));
+			plan.cardinality -= std::min(plan.cardinality, removed);
+		}
 		plan.files.push_back(std::move(file));
 	}
 	for (auto &deletes : delete_entries) {
@@ -904,12 +927,29 @@ void AddPlanFiles(Context &context, const IcebergResolvedTable &table, const Ice
 	}
 }
 
+//! The options of a scan of the table: V4 metadata resolves its files against the table location already
+IcebergOptions TableScanOptions(const IcebergResolvedTable &table, const IcebergOptions &options) {
+	auto result = options;
+	if (table.metadata.format_version >= 4) {
+		result.allow_moved_paths = false;
+	}
+	return result;
+}
+
+//! With `kept_manifests`, the manifests a V4 root references that are not in it are left out
 IcebergScanPlan PlanScanInternal(Context &context, const IcebergResolvedTable &table, const IcebergSnapshotScan &scan,
-                                 const IcebergOptions &options, bool defer_deletes, DataManifestPlan *lazy) {
+                                 const IcebergOptions &input_options, bool defer_deletes, DataManifestPlan *lazy,
+                                 const std::set<std::string> *kept_manifests = nullptr) {
 	IcebergScanPlan plan;
 	if (!scan.snapshot) {
 		return plan;
 	}
+	auto options = TableScanOptions(table, input_options);
+	auto left_out = [&](const IcebergManifest &manifest) {
+		return kept_manifests && manifest.root_reference &&
+		       manifest.root_reference->kind != IcebergRootReference::Kind::DIRECT &&
+		       !kept_manifests->count(manifest.manifest_path);
+	};
 	auto &metadata = table.metadata;
 	auto &schema = metadata.GetSchema(scan.schema_id);
 	std::vector<IcebergManifestWithEntries> manifests;
@@ -919,14 +959,19 @@ IcebergScanPlan PlanScanInternal(Context &context, const IcebergResolvedTable &t
 		}
 		std::vector<IcebergManifest> data_manifests;
 		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			if (left_out(manifest)) {
+				continue;
+			}
 			CheckManifestSpec(metadata, manifest);
 			if (lazy && manifest.content != ManifestContent::DELETES) {
 				lazy->total++;
 			}
 			// as Iceberg Java's ignoreDeleted: a manifest whose counts prove it holds only DELETED entries adds no
 			// file to the scan, and is not read
-			if (manifest.added_files_count && manifest.existing_files_count && *manifest.added_files_count == 0 &&
-			    *manifest.existing_files_count == 0) {
+			// a manifest a V4 root references is read to check its entry count; the root already left out those
+			// without a live file
+			if (!manifest.root_reference && manifest.added_files_count && manifest.existing_files_count &&
+			    *manifest.added_files_count == 0 && *manifest.existing_files_count == 0) {
 				continue;
 			}
 			if (manifest.content == ManifestContent::DELETES) {
@@ -948,6 +993,18 @@ IcebergScanPlan PlanScanInternal(Context &context, const IcebergResolvedTable &t
 			for (auto &manifest : data_manifests) {
 				manifests.push_back(ReadManifestWithEntries(context, table, std::move(manifest), options));
 			}
+		}
+	} else if (kept_manifests) {
+		if (!scan.snapshot->sequence_number) {
+			throw InvalidConfigurationException("snapshot.sequence_number is not set");
+		}
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, options)) {
+			if (left_out(manifest)) {
+				continue;
+			}
+			CheckManifestSpec(metadata, manifest);
+			CheckReservedManifestEntries(context, manifest);
+			manifests.push_back(ReadManifestWithEntries(context, table, std::move(manifest), options));
 		}
 	} else {
 		manifests = ReadSnapshotManifests(context, table, *scan.snapshot, options);
@@ -1192,16 +1249,39 @@ struct ScanData {
 //! The object cache entry type under which planning scans leave the files their filter pushdown kept
 constexpr const char *PLAN_CAPTURE_CACHE_TYPE = "iceberg_plan_capture";
 
+//! What the filter pushdown of a planning scan kept
+struct PlanCapture {
+	//! The paths of the files; nullopt for every file of the kept manifests, which are not read yet
+	std::optional<std::vector<std::string>> files;
+	//! The manifests a V4 root references that pruning kept
+	std::set<std::string> manifests;
+};
+
 void RecordPlanCapture(Context &context, const ScanData &data) {
 	if (data.capture_token.empty()) {
 		return;
 	}
-	auto paths = std::make_shared<std::vector<std::string>>();
-	for (auto &file : data.files) {
-		paths->push_back(file.path);
+	auto capture = std::make_shared<PlanCapture>();
+	if (data.unread_manifests.empty()) {
+		capture->files.emplace();
+		for (auto &file : data.files) {
+			capture->files->push_back(file.path);
+		}
+	}
+	for (idx_t m = 0; m < data.manifests.size(); m++) {
+		if (data.manifests[m].root_reference && !data.skipped_manifests.count(m)) {
+			capture->manifests.insert(data.manifests[m].manifest_path);
+		}
+	}
+	if (data.deferred) {
+		for (auto &manifest : data.deferred->manifests) {
+			if (manifest.root_reference) {
+				capture->manifests.insert(manifest.manifest_path);
+			}
+		}
 	}
 	// pinned (size 0): the entry lives until iceberg_scan_plan deletes it after reading it
-	context.GetObjectCache().Put(PLAN_CAPTURE_CACHE_TYPE, data.capture_token, std::move(paths));
+	context.GetObjectCache().Put(PLAN_CAPTURE_CACHE_TYPE, data.capture_token, std::move(capture));
 }
 
 //! The files of the data manifests of the scan that pruning kept and that are not read yet, as the original reads a
@@ -2682,13 +2762,15 @@ struct DataFilePruner {
 	}
 };
 
-void PruneDataFiles(TableFunction::FilterPushdownInput &input, ScanData &data) {
+//! The files of `files` the filters rule out by their metadata; `log` logs each
+std::set<idx_t> RuledOutFiles(TableFunction::FilterPushdownInput &input, const ScanData &data,
+                              const std::vector<IcebergScanFile> &files, bool log) {
 	std::vector<FilterAtom> atoms;
 	for (idx_t f = 0; f < input.GetFilterCount(); f++) {
 		CollectFilterAtoms(data, input, input.GetFilter(f), atoms);
 	}
-	if (atoms.empty() || data.files.empty()) {
-		return;
+	if (atoms.empty() || files.empty()) {
+		return {};
 	}
 	auto &context = input.GetContext();
 	DataFilePruner pruner {context, data, atoms, std::nullopt};
@@ -2707,7 +2789,7 @@ void PruneDataFiles(TableFunction::FilterPushdownInput &input, ScanData &data) {
 	}
 	if (!variant_ids.empty()) {
 		std::vector<std::string> blobs;
-		for (auto &file : data.files) {
+		for (auto &file : files) {
 			if (!file.data_file) {
 				continue;
 			}
@@ -2743,9 +2825,9 @@ void PruneDataFiles(TableFunction::FilterPushdownInput &input, ScanData &data) {
 		}
 	}
 	std::vector<FileCheck> checks;
-	for (idx_t i = 0; i < data.files.size(); i++) {
-		if (data.files[i].data_file) {
-			pruner.AddChecks(i, data.files[i], checks);
+	for (idx_t i = 0; i < files.size(); i++) {
+		if (files[i].data_file) {
+			pruner.AddChecks(i, files[i], checks);
 		}
 	}
 	// whether each check rules its file out
@@ -2784,10 +2866,15 @@ void PruneDataFiles(TableFunction::FilterPushdownInput &input, ScanData &data) {
 	evaluate();
 	std::set<idx_t> skipped;
 	for (idx_t i = 0; i < checks.size(); i++) {
-		if (rules_out[i] && skipped.insert(checks[i].file).second) {
+		if (rules_out[i] && skipped.insert(checks[i].file).second && log) {
 			context.Log(LogLevel::LOG_INFO, checks[i].message, "Iceberg");
 		}
 	}
+	return skipped;
+}
+
+void PruneDataFiles(TableFunction::FilterPushdownInput &input, ScanData &data) {
+	auto skipped = RuledOutFiles(input, data, data.files, true);
 	if (skipped.empty()) {
 		return;
 	}
@@ -2877,6 +2964,63 @@ void PruneManifests(TableFunction::FilterPushdownInput &input, ScanData &data) {
 	data.files = std::move(kept);
 }
 
+//! Rules out the unread manifests a V4 root references, and the delete manifests whose deletes are deferred, by the
+//! content statistics the root records for them
+void PruneRootReferences(TableFunction::FilterPushdownInput &input, ScanData &data) {
+	std::vector<IcebergScanFile> references;
+	std::vector<std::pair<bool, idx_t>> owners;
+	auto add = [&](const IcebergManifest &manifest, bool deletes, idx_t index) {
+		if (!manifest.root_reference || !manifest.root_reference->stats ||
+		    manifest.root_reference->kind == IcebergRootReference::Kind::DIRECT) {
+			return;
+		}
+		IcebergScanFile reference;
+		reference.path = manifest.manifest_path;
+		reference.spec_id = NO_SPEC_ID;
+		reference.data_file = manifest.root_reference->stats;
+		references.push_back(std::move(reference));
+		owners.emplace_back(deletes, index);
+	};
+	for (auto m : data.unread_manifests) {
+		add(data.manifests[m], false, m);
+	}
+	if (data.deferred) {
+		for (idx_t m = 0; m < data.deferred->manifests.size(); m++) {
+			if (!data.deferred->loaded[m]) {
+				add(data.deferred->manifests[m], true, m);
+			}
+		}
+	}
+	auto ruled_out = RuledOutFiles(input, data, references, false);
+	std::set<idx_t> deletes;
+	for (auto r : ruled_out) {
+		if (owners[r].first) {
+			deletes.insert(owners[r].second);
+			continue;
+		}
+		data.unread_manifests.erase(owners[r].second);
+		data.skipped_manifests.insert(owners[r].second);
+	}
+	if (deletes.empty()) {
+		return;
+	}
+	auto &deferred = *data.deferred;
+	std::lock_guard<std::mutex> guard(deferred.lock);
+	idx_t kept = 0;
+	for (idx_t m = 0; m < deferred.manifests.size(); m++) {
+		if (deletes.count(m)) {
+			continue;
+		}
+		deferred.manifests[kept] = std::move(deferred.manifests[m]);
+		deferred.loaded[kept] = std::move(deferred.loaded[m]);
+		deferred.indexes[kept] = std::move(deferred.indexes[m]);
+		kept++;
+	}
+	deferred.manifests.resize(kept);
+	deferred.loaded.resize(kept);
+	deferred.indexes.resize(kept);
+}
+
 void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	auto &data = input.GetBindData<ScanData>();
 	data.filter_count = input.GetFilterCount();
@@ -2888,6 +3032,7 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 		data.deferred->filter_count = input.GetFilterCount();
 	}
 	PruneManifests(input, data);
+	PruneRootReferences(input, data);
 	LoadDataManifests(input.GetContext(), data);
 	PruneDataFiles(input, data);
 	RecordPlanCapture(input.GetContext(), data);
@@ -3088,6 +3233,10 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		auto &data_file = *file.data_file;
 		std::vector<const IcebergDataFile *> positional;
 		std::vector<const IcebergDataFile *> equality;
+		// a colocated deletion vector replaces the position deletes of the delete manifests
+		if (file.deletion_vector) {
+			positional.push_back(file.deletion_vector.get());
+		}
 		for (auto m : candidates[f]) {
 			auto &manifest = *deferred.loaded[m];
 			for (auto entry_index : deferred.indexes[m]->Lookup(data_file, file.spec_id)) {
@@ -3099,6 +3248,9 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 				auto &delete_file = entry.data_file;
 				if (delete_file.content == FileContent::EQUALITY_DELETES) {
 					equality.push_back(&delete_file);
+					continue;
+				}
+				if (file.deletion_vector) {
 					continue;
 				}
 				positional.push_back(&delete_file);
@@ -3387,8 +3539,8 @@ std::string DeleteFileLiteral(const IcebergDataFile &file) {
 		ids += (ids.empty() ? "" : ", ") + std::to_string(id);
 	}
 	return "{'file_path': " + SQLString(file.file_path) + ", 'file_format': " + SQLString(file.file_format) +
-	       ", 'content': " + std::to_string(static_cast<int32_t>(file.content)) +
-	       ", 'file_size_in_bytes': " + std::to_string(file.file_size_in_bytes) +
+	       ", 'content': " + std::to_string(static_cast<int32_t>(file.content)) + ", 'file_size_in_bytes': " +
+	       (file.file_size_unknown ? std::string("NULL::BIGINT") : std::to_string(file.file_size_in_bytes)) +
 	       ", 'record_count': " + std::to_string(file.record_count) + ", 'equality_ids': [" + ids +
 	       "]::INTEGER[], 'referenced_data_file': " + OptionalLiteral(file.referenced_data_file) +
 	       ", 'content_offset': " + OptionalLiteral(file.content_offset) +
@@ -3468,11 +3620,11 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &metadata = table.metadata;
 	auto scan = table.GetSnapshot(options);
 	auto &schema = metadata.GetSchema(scan.schema_id);
-	auto plan = PlanScan(context, table, scan, options);
 
 	// a row filter keeps the files its pushdown into a scan of the table does not rule out by their metadata: the
 	// pushdown of a plan of that scan records them, and no data is read
 	std::optional<std::set<std::string>> matching;
+	std::optional<std::set<std::string>> kept_manifests;
 	if (row_filter) {
 		ValidateRowFilter(context, *row_filter);
 		static std::atomic<uint64_t> next_token {0};
@@ -3499,15 +3651,25 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 			}
 		}
 		matching.emplace();
+		kept_manifests.emplace();
 		if (!empty_result) {
-			auto files = cleanup.cache.Get<std::vector<std::string>>(PLAN_CAPTURE_CACHE_TYPE, token);
-			if (!files) {
+			auto capture = cleanup.cache.Get<PlanCapture>(PLAN_CAPTURE_CACHE_TYPE, token);
+			if (!capture) {
 				matching.reset();
+				kept_manifests.reset();
 			} else {
-				matching->insert(files->begin(), files->end());
+				kept_manifests = capture->manifests;
+				if (capture->files) {
+					matching->insert(capture->files->begin(), capture->files->end());
+				} else {
+					matching.reset();
+				}
 			}
 		}
 	}
+	// the manifests of a V4 root the pushdown ruled out are not opened
+	auto plan = PlanScanInternal(context, table, scan, options, false, nullptr,
+	                             kept_manifests && metadata.format_version >= 4 ? &*kept_manifests : nullptr);
 
 	// the identity partition sources of every spec, also those the selected schema does not have
 	std::map<int32_t, const IcebergColumn *> sources;
@@ -3607,14 +3769,14 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 		for (auto &delete_file : file.delete_files) {
 			deletes += (deletes.empty() ? "" : ", ") + DeleteFileLiteral(*delete_file);
 		}
-		rows.push_back("(" + SQLString(data_file.file_path) + ", " + SQLString(data_file.file_format) + ", " +
-		               std::to_string(data_file.file_size_in_bytes) + "::BIGINT, " +
-		               std::to_string(data_file.record_count) + "::BIGINT, " +
-		               (produce_sequence_number ? std::to_string(file.sequence_number) : std::string("NULL")) +
-		               "::BIGINT, " + OptionalLiteral(file.first_row_id) + "::BIGINT, " + std::to_string(file.spec_id) +
-		               "::INTEGER, {" + constants + "}, CAST([" + deletes + "] AS " + DELETE_FILE_TYPE + "[]), " +
-		               snapshot_id + "::BIGINT, " + std::to_string(scan.schema_id) + "::INTEGER, " +
-		               partition_values(&data_file, file.spec_id) + ")");
+		rows.push_back(
+		    "(" + SQLString(data_file.file_path) + ", " + SQLString(data_file.file_format) + ", " +
+		    std::to_string(data_file.file_size_in_bytes) + "::BIGINT, " + std::to_string(data_file.record_count) +
+		    "::BIGINT, " + (produce_sequence_number ? std::to_string(file.sequence_number) : std::string("NULL")) +
+		    "::BIGINT, " + OptionalLiteral(file.first_row_id) + "::BIGINT, " +
+		    (file.spec_id == NO_SPEC_ID ? std::string("NULL") : std::to_string(file.spec_id)) + "::INTEGER, {" +
+		    constants + "}, CAST([" + deletes + "] AS " + DELETE_FILE_TYPE + "[]), " + snapshot_id + "::BIGINT, " +
+		    std::to_string(scan.schema_id) + "::INTEGER, " + partition_values(&data_file, file.spec_id) + ")");
 	}
 	std::string where;
 	if (rows.empty()) {
@@ -3777,13 +3939,13 @@ void ReadTaskMetadata(Factory &factory, const std::string &json, const Value &sc
 	}
 }
 
-IcebergDataFile ReadDeleteDescriptor(Factory &factory, const Value &descriptor) {
+IcebergDataFile ReadDeleteDescriptor(Factory &factory, const Value &descriptor, int32_t format_version) {
 	static constexpr const char *FIELDS[] = {"file_path",          "file_format",  "content",
 	                                         "file_size_in_bytes", "record_count", "equality_ids"};
 	if (descriptor.IsNull() || descriptor.GetLogicalType() != factory.ParseType(DELETE_FILE_TYPE)) {
 		throw InvalidInputException("iceberg_scan_tasks requires non-NULL delete descriptors of the scan-plan type");
 	}
-	for (idx_t i = 0; i < 6; i++) {
+	for (idx_t i : {0, 1, 2, 4, 5}) {
 		if (descriptor.GetChild(i).IsNull()) {
 			throw InvalidInputException(std::string("iceberg_scan_tasks delete descriptor ") + FIELDS[i] +
 			                            " cannot be NULL");
@@ -3797,7 +3959,15 @@ IcebergDataFile ReadDeleteDescriptor(Factory &factory, const Value &descriptor) 
 		throw InvalidInputException("iceberg_scan_tasks invalid delete content " + std::to_string(content));
 	}
 	file.content = static_cast<FileContent>(content);
-	file.file_size_in_bytes = descriptor.GetChild(3).Get<int64_t>();
+	auto is_puffin = Lower(file.file_format) == "puffin";
+	// a V4 deletion vector does not record the size of its Puffin file
+	if (!descriptor.GetChild(3).IsNull()) {
+		file.file_size_in_bytes = descriptor.GetChild(3).Get<int64_t>();
+	} else if (!is_puffin || format_version < 4) {
+		throw InvalidInputException("iceberg_scan_tasks delete descriptor file_size_in_bytes cannot be NULL");
+	} else {
+		file.file_size_unknown = true;
+	}
 	file.record_count = descriptor.GetChild(4).Get<int64_t>();
 	if (file.file_path.empty() || file.file_size_in_bytes < 0 || file.record_count < 0) {
 		throw InvalidInputException(
@@ -3828,8 +3998,9 @@ IcebergDataFile ReadDeleteDescriptor(Factory &factory, const Value &descriptor) 
 	if (format == "puffin") {
 		if (content != 1 || !file.referenced_data_file || file.referenced_data_file->empty() || !file.content_offset ||
 		    !file.content_size_in_bytes || *file.content_offset < 0 || *file.content_size_in_bytes < 12 ||
-		    *file.content_offset > file.file_size_in_bytes ||
-		    *file.content_size_in_bytes > file.file_size_in_bytes - *file.content_offset) {
+		    (!file.file_size_unknown &&
+		     (*file.content_offset > file.file_size_in_bytes ||
+		      *file.content_size_in_bytes > file.file_size_in_bytes - *file.content_offset))) {
 			throw InvalidInputException("iceberg_scan_tasks invalid Puffin deletion-vector descriptor");
 		}
 	} else if (format != "parquet") {
@@ -3929,9 +4100,11 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		if (count.Get<int64_t>() < 0) {
 			throw InvalidInputException("iceberg_scan_tasks record_count cannot be negative");
 		}
-		auto spec_id = TaskValue(factory, task, layout, TASK_PARTITION_SPEC_ID).Get<int32_t>();
+		// a V4 data file may record no spec
+		auto spec_value = TaskValue(factory, task, layout, TASK_PARTITION_SPEC_ID, metadata.format_version >= 4);
+		auto spec_id = spec_value.IsNull() ? NO_SPEC_ID : spec_value.Get<int32_t>();
 		auto spec = metadata.partition_specs.find(spec_id);
-		if (spec == metadata.partition_specs.end()) {
+		if ((spec == metadata.partition_specs.end() && !spec_value.IsNull()) || (!spec_value.IsNull() && spec_id < 0)) {
 			throw InvalidInputException("iceberg_scan_tasks partition_spec_id is absent from the metadata");
 		}
 		IcebergDataFile data_file;
@@ -3955,8 +4128,10 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 			}
 			// the constants of the identity sources of the other specs are no values of this file
 			bool identity = false;
-			for (auto &field : spec->second.fields) {
-				identity = identity || (field.transform == "identity" && field.source_id == id);
+			if (spec != metadata.partition_specs.end()) {
+				for (auto &field : spec->second.fields) {
+					identity = identity || (field.transform == "identity" && field.source_id == id);
+				}
 			}
 			const IcebergColumn *column = nullptr;
 			for (auto &candidate : schema.columns) {
@@ -3973,7 +4148,7 @@ void ScanTasksBind(TableFunction::BindInput &input) {
 		std::vector<IcebergDataFile> delete_files;
 		auto deletes = TaskValue(factory, task, layout, TASK_DELETE_FILES);
 		for (idx_t i = 0; i < deletes.GetChildCount(); i++) {
-			delete_files.push_back(ReadDeleteDescriptor(factory, deletes.GetChild(i)));
+			delete_files.push_back(ReadDeleteDescriptor(factory, deletes.GetChild(i), metadata.format_version));
 		}
 		if (Lower(data_file.file_format) != "parquet") {
 			throw NotImplementedException("File format '" + data_file.file_format +
@@ -4243,8 +4418,14 @@ void DeletionVectorBind(TableFunction::BindInput &input) {
 	if (offset < 0 || length < 0) {
 		throw InvalidInputException("Invalid deletion vector offset or length");
 	}
-	std::vector<uint8_t> blob(static_cast<size_t>(length));
 	auto handle = context.GetFileSystem().OpenFile(path, {FileFlags::READ});
+	auto file_size = static_cast<int64_t>(handle.Size());
+	if (offset > file_size || length > file_size - offset) {
+		throw InvalidInputException("Invalid deletion vector blob range (offset " + std::to_string(offset) +
+		                            ", length " + std::to_string(length) + ") in '" + path + "' (" +
+		                            std::to_string(file_size) + " bytes)");
+	}
+	std::vector<uint8_t> blob(static_cast<size_t>(length));
 	ReadExactly(handle, blob.data(), blob.size(), static_cast<idx_t>(offset), path);
 	auto skip = context.GetConfig().TryGetOption(SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE);
 	// skipped by default: the manifest's offset and length are trusted
@@ -4539,7 +4720,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 		}
 		auto source = std::make_shared<DataManifestSource>();
 		source->table = table;
-		source->options = options;
+		source->options = TableScanOptions(table, options);
 		source->schema = schema;
 		data.source = std::move(source);
 	}
@@ -4557,7 +4738,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 	if (!plan.delete_manifests.empty()) {
 		auto deferred = std::make_shared<DeferredDeletes>();
 		deferred->table = table;
-		deferred->options = options;
+		deferred->options = TableScanOptions(table, options);
 		deferred->schema = schema;
 		deferred->loaded.resize(plan.delete_manifests.size());
 		deferred->indexes.resize(plan.delete_manifests.size());
@@ -4572,8 +4753,9 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 		    std::to_string(reinterpret_cast<uintptr_t>(deferred.get())) + "-" + std::to_string(++next_token);
 		data.deferred = std::move(deferred);
 	}
-	if (!capture_token.empty()) {
-		// iceberg_scan_plan reads the files a scan without filter pushdown records here
+	// iceberg_scan_plan reads the files a scan without filter pushdown records here; it reads the manifests of a V4
+	// root it keeps itself
+	if (!capture_token.empty() && table.metadata.format_version < 4) {
 		LoadDataManifests(context, data);
 	}
 	RecordPlanCapture(context, data);
