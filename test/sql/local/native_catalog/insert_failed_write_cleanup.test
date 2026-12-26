@@ -77,9 +77,9 @@ SELECT count(*) FROM glob(getvariable('data_directory') || '/*/*.parquet');
 ----
 2
 
-# a catalog attached with remove_files_on_delete = false keeps them
+# a catalog attached with remove_files_on_delete = false keeps them; the successful insert recreated the tracking table
 statement ok
-CREATE TEMP TABLE iceberg_written_files (x INTEGER);
+CREATE OR REPLACE TEMP TABLE iceberg_written_files (x INTEGER);
 
 statement ok
 ATTACH '' AS failed_write_keep_files (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', AUTHORIZATION_TYPE 'none',
