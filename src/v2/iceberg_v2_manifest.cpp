@@ -343,23 +343,128 @@ void ForEachMetric(const std::optional<Value> &metric, CALLBACK &&callback) {
 	}
 }
 
+constexpr const char *PARSED_MANIFEST_CACHE_TYPE = "iceberg_parsed_manifest";
+
+//! A decoded manifest, shared by every connection of the database (the original's IcebergParsedManifest)
+struct ParsedManifest {
+	std::vector<IcebergManifestEntry> entries;
+	std::vector<std::pair<std::string, LogicalTypeId>> fields;
+};
+
+bool ManifestCacheEnabled(Context &context) {
+	auto setting = context.GetConfig().TryGetOption("iceberg_enable_manifest_cache");
+	return setting && !setting->value.IsNull() && setting->value.Get<bool>();
+}
+
+void CacheKeyPart(std::string &key, const std::string &part) {
+	key += std::to_string(part.size()) + ":" + part;
+}
+
+//! As the original (ManifestCacheKey): the access scope, the table, the resolved file and its length, and what decoding
+//! depends on. The port's entries also inherit sequence numbers, snapshot ids and row ids from the descriptor.
+std::string ManifestCacheKey(Context &context, const IcebergResolvedTable &table, const IcebergManifest &manifest,
+                             const std::string &path) {
+	std::string scope;
+	if (path.find("://") != std::string::npos) {
+		for (auto type : {"s3", "r2", "gcs", "aws", "http"}) {
+			if (auto secret = context.LookupSecret(path, type)) {
+				scope = secret->GetStorage() + "." + secret->GetName();
+				break;
+			}
+		}
+	}
+	auto &metadata = table.metadata;
+	std::string key;
+	CacheKeyPart(key, scope);
+	CacheKeyPart(key, metadata.table_uuid);
+	CacheKeyPart(key, table.table_location);
+	CacheKeyPart(key, path);
+	CacheKeyPart(key, std::to_string(manifest.manifest_length));
+	CacheKeyPart(key, std::to_string(manifest.partition_spec_id));
+	CacheKeyPart(key, std::to_string(static_cast<int32_t>(manifest.content)));
+	CacheKeyPart(key, std::to_string(metadata.format_version));
+	CacheKeyPart(key, std::to_string(manifest.sequence_number));
+	CacheKeyPart(key, std::to_string(manifest.added_snapshot_id));
+	CacheKeyPart(key, manifest.first_row_id ? std::to_string(*manifest.first_row_id) : std::string());
+	CacheKeyPart(key, "specs");
+	for (auto &spec : metadata.partition_specs) {
+		CacheKeyPart(key, std::to_string(spec.first));
+		for (auto &field : spec.second.fields) {
+			CacheKeyPart(key, std::to_string(field.source_id) + "/" + std::to_string(field.field_id) + "/" +
+			                      field.name + "/" + field.transform);
+		}
+	}
+	return key;
+}
+
+idx_t EstimateManifestEntries(const std::vector<IcebergManifestEntry> &entries) {
+	idx_t size = sizeof(entries) + entries.capacity() * sizeof(IcebergManifestEntry);
+	for (auto &entry : entries) {
+		auto &file = entry.data_file;
+		size += file.file_path.capacity() + file.file_format.capacity() + 2;
+		if (file.referenced_data_file) {
+			size += file.referenced_data_file->capacity() + 1;
+		}
+		for (auto &part : file.partition) {
+			size += sizeof(part) + part.first.capacity() + (part.second ? part.second->capacity() : 0) + 2;
+		}
+		size += file.equality_ids.capacity() * sizeof(int32_t) + file.split_offsets.capacity() * sizeof(int64_t);
+		constexpr idx_t NODE = 4 * sizeof(void *) + sizeof(int32_t) + sizeof(int64_t);
+		size += NODE * (file.column_sizes.size() + file.value_counts.size() + file.null_value_counts.size() +
+		                file.nan_value_counts.size());
+		for (auto bounds : {&file.lower_bounds, &file.upper_bounds}) {
+			for (auto &bound : *bounds) {
+				size += NODE + sizeof(std::string) + bound.second.capacity() + 1;
+			}
+		}
+	}
+	return size;
+}
+
+void LogManifestRead(Context &context, idx_t parses, idx_t entries, idx_t hits, idx_t misses) {
+	context.Log(LogLevel::LOG_INFO,
+	            "Iceberg metadata phase=manifest_parse scope=avro_scan manifest_parses=" + std::to_string(parses) +
+	                " manifest_entries_converted=" + std::to_string(entries),
+	            "Iceberg");
+	context.Log(LogLevel::LOG_INFO,
+	            "Iceberg metadata phase=manifest_cache scope=avro_scan parsed_manifest_hits=" + std::to_string(hits) +
+	                " parsed_manifest_misses=" + std::to_string(misses),
+	            "Iceberg");
+}
+
 std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
                                                const IcebergManifest &manifest, const IcebergOptions &options,
                                                std::vector<std::pair<std::string, LogicalTypeId>> *fields = nullptr,
                                                Connection *connection = nullptr) {
-	auto rows = ReadAvro(context, options.ResolvePath(table.table_location, manifest.manifest_path), connection);
+	auto path = options.ResolvePath(table.table_location, manifest.manifest_path);
+	// as the original (AvroManifestCache), a manifest file is immutable: a decoded one is reused across queries
+	// a read with its own connection runs outside the context's transaction (a commit): it is not cached
+	auto cache_enabled = !connection && ManifestCacheEnabled(context);
+	std::string cache_key;
+	if (cache_enabled) {
+		cache_key = ManifestCacheKey(context, table, manifest, path);
+		if (auto cached = context.GetObjectCache().Get<ParsedManifest>(PARSED_MANIFEST_CACHE_TYPE, cache_key)) {
+			LogManifestRead(context, 0, 0, 1, 0);
+			if (fields) {
+				*fields = cached->fields;
+			}
+			return cached->entries;
+		}
+	}
+	auto rows = ReadAvro(context, path, connection);
 	auto data_file_column = rows.Find("data_file");
 	if (!data_file_column) {
 		throw InvalidConfigurationException("Manifest " + manifest.manifest_path + " has no 'data_file'");
 	}
 	auto format_version = table.metadata.format_version;
 	std::vector<IcebergManifestEntry> result;
+	std::vector<std::pair<std::string, LogicalTypeId>> parsed_fields;
 	auto next_row_id = manifest.content == ManifestContent::DATA ? manifest.first_row_id : std::nullopt;
 	for (idx_t r = 0; r < rows.rows.size(); r++) {
-		if (fields && r == 0) {
+		if (r == 0) {
 			auto type = rows.rows[r][*data_file_column].GetLogicalType();
 			for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
-				fields->emplace_back(type.GetStructChildName(i), type.GetStructChildType(i).GetTypeId());
+				parsed_fields.emplace_back(type.GetStructChildName(i), type.GetStructChildType(i).GetTypeId());
 			}
 		}
 		IcebergManifestEntry entry;
@@ -463,6 +568,17 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 			}
 		}
 		result.push_back(std::move(entry));
+	}
+	LogManifestRead(context, 1, result.size(), 0, cache_enabled ? 1 : 0);
+	if (fields) {
+		fields->insert(fields->end(), parsed_fields.begin(), parsed_fields.end());
+	}
+	if (cache_enabled) {
+		auto parsed = std::make_shared<ParsedManifest>();
+		parsed->entries = result;
+		parsed->fields = std::move(parsed_fields);
+		auto size = sizeof(ParsedManifest) + 2 * cache_key.size() + EstimateManifestEntries(parsed->entries);
+		context.GetObjectCache().Put(PARSED_MANIFEST_CACHE_TYPE, cache_key, std::move(parsed), size);
 	}
 	return result;
 }

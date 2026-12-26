@@ -100,7 +100,7 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "Delta deletion-vector files referenced by UniForm and legacy DuckDB bare-blob files.",
 	               true);
 	RegisterOption(extension, factory, "iceberg_enable_manifest_cache", "BOOLEAN", boolean(true),
-	               "Accepted for compatibility and ignored: this port keeps no manifest cache");
+	               "Cache immutable parsed Iceberg manifests");
 	RegisterOption(extension, factory, "iceberg_enable_multi_file_scan_tasks", "BOOLEAN", boolean(true),
 	               "Accepted for compatibility and ignored: iceberg_scan_tasks has one way of reading its files");
 	RegisterOption(extension, factory, "iceberg_test_force_token_expiry", "BOOLEAN", boolean(false),
