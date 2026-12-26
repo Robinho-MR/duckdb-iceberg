@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <limits>
 #include <type_traits>
 
 namespace iceberg_v2 {
@@ -762,6 +763,108 @@ IcebergScanPlan PlanScan(Context &context, const IcebergResolvedTable &table, co
 //===--------------------------------------------------------------------===//
 namespace {
 
+//! The width of an integer truncate whose keys can wrap at the signed minimum: a width that isn't a power of two
+std::optional<int64_t> WrappingTruncateWidth(const IcebergPartitionField &field, const std::string &result_type) {
+	if (!StartsWith(field.transform, "truncate") || (result_type != "int" && result_type != "long")) {
+		return std::nullopt;
+	}
+	auto open = field.transform.find('[');
+	if (open == std::string::npos) {
+		return std::nullopt;
+	}
+	auto width = std::atoll(field.transform.c_str() + open + 1);
+	if (width <= 0 || (width & (width - 1)) == 0) {
+		return std::nullopt;
+	}
+	return width;
+}
+
+template <class T>
+void IncludeWrappedPartition(int64_t width, int64_t first_key, int64_t last_key, int64_t &lower, int64_t &upper) {
+	const int64_t minimum = std::numeric_limits<T>::min();
+	using U = typename std::make_unsigned<T>::type;
+	auto remainder = minimum % width;
+	if (remainder < 0) {
+		remainder += width;
+	}
+	auto wrapped = static_cast<int64_t>(static_cast<T>(static_cast<U>(minimum) - static_cast<U>(remainder)));
+	if (wrapped < first_key || wrapped > last_key) {
+		return;
+	}
+	lower = std::min<int64_t>(lower, minimum);
+	if (first_key == last_key) {
+		// this key represents only the partial partition below the first representable multiple of width
+		upper = minimum - (minimum % width) - 1;
+	}
+}
+
+//! As the original (planning/pruning/iceberg_predicate.cpp:760-818), the source values the integer truncate keys
+//! first_key..last_key can represent: nullopt when they bound nothing
+std::optional<std::pair<int64_t, int64_t>> IntegerTruncateSourceBounds(int64_t width, int64_t first_key,
+                                                                       int64_t last_key, bool is_bigint) {
+	const int64_t int_max = std::numeric_limits<int32_t>::max();
+	if (width > (int64_t(1) << 30) && first_key <= int_max && last_key >= std::numeric_limits<int32_t>::min()) {
+		// older int writers could also overflow (value % width) + width for positive inputs at these widths
+		return std::nullopt;
+	}
+	auto maximum = is_bigint ? std::numeric_limits<int64_t>::max() : int_max;
+	// an ordinary partition with key k contains values in [k, k + width - 1], clipped to the source type
+	auto lower = first_key;
+	auto upper = std::min<int64_t>(last_key, maximum - (width - 1)) + (width - 1);
+	// a BIGINT partition tuple can still contain a wrapped INTEGER key after a column type promotion
+	IncludeWrappedPartition<int32_t>(width, first_key, last_key, lower, upper);
+	if (is_bigint) {
+		IncludeWrappedPartition<int64_t>(width, first_key, last_key, lower, upper);
+	}
+	return std::make_pair(lower, upper);
+}
+
+//! The source bounds of integer truncate keys as BIGINT SQL, empty when they bound nothing; nullopt when the keys
+//! can't wrap
+std::optional<std::pair<std::string, std::string>> TruncateSourceBoundsSQL(const IcebergPartitionField &field,
+                                                                           const std::string &result_type,
+                                                                           const std::string &first_key,
+                                                                           const std::string &last_key) {
+	auto width = WrappingTruncateWidth(field, result_type);
+	if (!width) {
+		return std::nullopt;
+	}
+	int64_t first, last;
+	try {
+		size_t first_end, last_end;
+		first = std::stoll(first_key, &first_end);
+		last = std::stoll(last_key, &last_end);
+		if (first_end != first_key.size() || last_end != last_key.size()) {
+			return std::nullopt;
+		}
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+	auto bounds = IntegerTruncateSourceBounds(*width, first, last, result_type == "long");
+	if (!bounds) {
+		return std::make_pair(std::string(), std::string());
+	}
+	return std::make_pair("CAST(" + std::to_string(bounds->first) + " AS BIGINT)",
+	                      "CAST(" + std::to_string(bounds->second) + " AS BIGINT)");
+}
+
+//! Whether source values in low..high may compare as `type` to `value`
+std::string SourceBoundsCheck(ExpressionType type, const std::string &low, const std::string &high,
+                              const std::string &value) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return "(" + low + " <= " + value + " AND " + value + " <= " + high + ")";
+	case ExpressionType::COMPARE_LESSTHAN:
+		return low + " < " + value;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return low + " <= " + value;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return high + " > " + value;
+	default:
+		return high + " >= " + value;
+	}
+}
+
 //! The deletes of a scan that the scan folds into the files pruning kept, as the original loads the delete manifests
 //! that a remaining data file needs once it reads the file
 struct DeferredDeletes {
@@ -1257,6 +1360,18 @@ struct ManifestPruner {
 			auto lower = DecodeIcebergPruningBound(context.GetFactory(), bound_column, *summary.lower_bound, false);
 			auto upper = DecodeIcebergPruningBound(context.GetFactory(), bound_column, *summary.upper_bound, true);
 			if (!lower || !upper) {
+				continue;
+			}
+			auto source_bounds = TruncateSourceBoundsSQL(field, result_type, *lower, *upper);
+			if (source_bounds) {
+				// as the original, a range of keys can reverse the order at the signed minimum: compare the source
+				// values the keys represent with the constant itself
+				if (source_bounds->first.empty() || type == ExpressionType::COMPARE_NOTEQUAL) {
+					continue;
+				}
+				auto value = "CAST(" + constant.ToSQLString() + " AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
+				auto check = SourceBoundsCheck(type, source_bounds->first, source_bounds->second, value);
+				result += (result.empty() ? "" : " AND ") + std::string("coalesce(") + check + ", true)";
 				continue;
 			}
 			auto sql_type = PartitionResultType(field, data.schema);
@@ -2036,6 +2151,25 @@ struct DataFilePruner {
 		auto equality = atom.type == ExpressionType::COMPARE_EQUAL || atom.type == ExpressionType::COMPARE_IN;
 		if (!monotonic && !(bucket && equality)) {
 			return std::nullopt;
+		}
+		auto source_bounds =
+		    TruncateSourceBoundsSQL(field, PartitionResultIcebergType(field, data.schema), *value, *value);
+		if (source_bounds) {
+			// as the original, compare the source values the key represents with the constants themselves
+			if (source_bounds->first.empty()) {
+				return std::nullopt;
+			}
+			std::string result;
+			for (auto &constant : atom.constants) {
+				if (constant.IsNull()) {
+					continue;
+				}
+				auto type = atom.type == ExpressionType::COMPARE_IN ? ExpressionType::COMPARE_EQUAL : atom.type;
+				auto source = "CAST(" + constant.ToSQLString() + " AS " + DuckDBTypeSQLWithoutCrs(column) + ")";
+				result += (result.empty() ? "" : " OR ") +
+				          SourceBoundsCheck(type, source_bounds->first, source_bounds->second, source);
+			}
+			return result.empty() ? std::string("false") : "(" + result + ")";
 		}
 		auto has_nan = HasNaN(file, field.source_id);
 		auto legacy = LegacyTimeProjection(field, data.schema);

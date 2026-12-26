@@ -127,7 +127,13 @@ void CheckWidth(int32_t width) {
 int64_t TruncateInteger(int32_t width, int64_t value) {
 	CheckWidth(width);
 	int64_t w = width;
-	return value - (((value % w) + w) % w);
+	auto remainder = value % w;
+	if (remainder < 0) {
+		remainder += w;
+	}
+	// as the original (include/common/iceberg_hash.hpp:54-66), writers wrap the lowest partition key to
+	// the source type's width: subtract in unsigned arithmetic so this also works at the signed minimum
+	return static_cast<int64_t>(static_cast<uint64_t>(value) - static_cast<uint64_t>(remainder));
 }
 
 //! The byte length of the first `width` code points of a UTF-8 string
