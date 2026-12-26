@@ -1658,8 +1658,8 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	auto default_schema = LayerValue(resolved, "default_schema");
 	if (default_schema && !default_schema->empty()) {
 		auto schema_name = FoldIdentifier(*default_schema);
-		auto levels =
-		    options.support_nested_namespaces ? Split(schema_name, '.') : std::vector<std::string> {schema_name};
+		// as the original (iceberg_attach.cpp:145), a dot always separates levels
+		auto levels = Split(schema_name, '.');
 		input.SetDefaultSchema(schema_name);
 		if (default_schema_policy == "unenforced") {
 			// no round trip here: the first lookup of the default schema checks it
