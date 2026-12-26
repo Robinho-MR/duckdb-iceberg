@@ -44,23 +44,29 @@ std::string SchemaEntryType(idx_t level, idx_t depth, bool as_sql) {
 	return result + ")";
 }
 
-Value MakeSchemaMap(Factory &factory, const std::vector<IcebergColumn> &columns, idx_t level, idx_t depth,
-                    bool as_sql) {
+Value MakeSchemaMap(Factory &factory, const std::vector<IcebergColumn> &columns, idx_t level, idx_t depth, bool as_sql,
+                    const std::map<int32_t, std::string> *sql_types = nullptr) {
 	std::vector<std::pair<Value, Value>> entries;
 	auto varchar = factory.ParseType("VARCHAR");
 	for (auto &column : columns) {
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("name", Value::Create(factory, varchar_t(column.name)));
-		fields.emplace_back("type", as_sql ? Value::Create(factory, varchar_t(DuckDBTypeSQLWithoutCrs(column)))
-		                                   : Value::Create(factory, DuckDBType(factory, column)));
+		auto sql_type = sql_types ? sql_types->find(column.id) : std::map<int32_t, std::string>::const_iterator();
+		if (sql_types && sql_type != sql_types->end()) {
+			fields.emplace_back("type", Value::Create(factory, varchar_t(sql_type->second)));
+		} else {
+			fields.emplace_back("type", as_sql ? Value::Create(factory, varchar_t(DuckDBTypeSQLWithoutCrs(column)))
+			                                   : Value::Create(factory, DuckDBType(factory, column)));
+		}
 		fields.emplace_back("default_value", column.initial_default
 		                                         ? Value::Create(factory, varchar_t(*column.initial_default))
 		                                         : Value::CreateNull(factory, varchar));
 		if (level < depth) {
 			auto children_type = "MAP(INTEGER, " + SchemaEntryType(level + 1, depth, as_sql) + ")";
-			fields.emplace_back("children", column.children.empty()
-			                                    ? Value::CreateNull(factory, factory.ParseType(children_type))
-			                                    : MakeSchemaMap(factory, column.children, level + 1, depth, as_sql));
+			fields.emplace_back("children",
+			                    column.children.empty()
+			                        ? Value::CreateNull(factory, factory.ParseType(children_type))
+			                        : MakeSchemaMap(factory, column.children, level + 1, depth, as_sql, sql_types));
 		}
 		entries.emplace_back(Value::Create(factory, column.id), Value::CreateStruct(factory, fields));
 	}
@@ -83,6 +89,20 @@ bool FieldPath(const std::vector<IcebergColumn> &columns, int32_t field_id, std:
 		}
 	}
 	return false;
+}
+
+//! The reader schema of a delete file, with the SQL types of some fields replaced
+std::string DeleteReaderSchemaSQL(Factory &factory, const IcebergSchema &schema,
+                                  const std::map<int32_t, std::string> &sql_types) {
+	return MakeSchemaMap(factory, schema.columns, 0, SchemaDepth(schema.columns), true, &sql_types).ToSQLString();
+}
+
+//! Whether a key matches a value exactly once the key is cast to the value's type, a NULL key matching a NULL value
+std::string ExactKeyMatch(const std::string &key, const std::string &key_type, const std::string &value,
+                          const std::string &value_type) {
+	auto cast = "TRY_CAST(" + key + " AS " + value_type + ")";
+	return "CASE WHEN " + key + " IS NULL THEN " + value + " IS NULL ELSE coalesce(" + cast + " = " + value +
+	       " AND TRY_CAST(" + cast + " AS " + key_type + ") = " + key + ", false) END";
 }
 
 } // namespace
@@ -480,6 +500,7 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 			// a delete file stores a nested equality field inside its structs, as Iceberg writers do, or as a
 			// top-level column, as DuckDB's writer does: both are read, and the one the file lacks reads as NULL
 			IcebergSchema delete_schema;
+			std::map<int32_t, std::string> delete_types;
 			std::string matches;
 			for (auto field_id : delete_file.equality_ids) {
 				std::string path;
@@ -504,6 +525,28 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 					AddFieldChain(delete_schema.columns, {stored_chain.back()});
 					stored = "coalesce(" + stored + ", e." + SQLIdentifier("r" + std::to_string(field_id)) + ")";
 				}
+				auto &stored_type = stored_chain.back()->type;
+				bool had_date = false;
+				for (auto &entry : metadata.schemas) {
+					auto field = entry.second.FindColumn(field_id);
+					had_date |= field && field->type == "date";
+				}
+				if ((stored_type == "timestamp" || stored_type == "timestamp_ns") && had_date) {
+					// as the original (execution/scan/deletes/iceberg_delete_file_scanner.cpp:213-226, 268-294), a
+					// field promoted from DATE is read as UNION(date, timestamp): each delete file's keys keep the
+					// type it wrote them in, and match only a value they equal exactly
+					auto timestamp_type = DuckDBTypeSQLWithoutCrs(*stored_chain.back());
+					delete_types[field_id] = "UNION(date DATE, \"timestamp\" " + timestamp_type + ")";
+					auto value = "d." + path;
+					auto value_type = DuckDBTypeSQLWithoutCrs(*chain.back());
+					auto date_key = "union_extract(" + stored + ", 'date')";
+					auto timestamp_key = "union_extract(" + stored + ", 'timestamp')";
+					matches += (matches.empty() ? "" : " AND ") + std::string("(CASE WHEN ") + stored +
+					           " IS NULL THEN " + value + " IS NULL WHEN union_tag(" + stored + ") = 'date' THEN " +
+					           ExactKeyMatch(date_key, "DATE", value, value_type) + " ELSE " +
+					           ExactKeyMatch(timestamp_key, timestamp_type, value, value_type) + " END)";
+					continue;
+				}
 				matches += (matches.empty() ? "" : " AND ") + stored + " IS NOT DISTINCT FROM d." + path;
 			}
 			ClearDefaults(delete_schema.columns);
@@ -513,7 +556,8 @@ void FoldDeletes(Factory &factory, const IcebergOptions &options, const std::str
 			}
 			conditions += " AND NOT EXISTS (SELECT 1 FROM read_parquet(" +
 			              SQLString(options.ResolvePath(table_location, delete_file.file_path)) +
-			              ", schema = " + MakeReaderSchemaSQL(factory, delete_schema) + ") e WHERE " + matches + ")";
+			              ", schema = " + DeleteReaderSchemaSQL(factory, delete_schema, delete_types) + ") e WHERE " +
+			              matches + ")";
 		}
 		if (!positions.empty()) {
 			conditions += " AND d.file_row_number NOT IN (" + positions + ")";
