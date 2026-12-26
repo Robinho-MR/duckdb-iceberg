@@ -2277,6 +2277,64 @@ void MumblingFinalize(CopyFunction::CopyToFinalizeInput &input) {
 	}
 }
 
+struct ReadMumblingData {
+	bool blob = false;
+	std::string source;
+};
+
+struct ReadMumblingState {
+	std::vector<uint32_t> positions;
+	idx_t next = 0;
+};
+
+template <bool BLOB>
+void ReadMumblingBind(TableFunction::BindInput &input) {
+	auto source = input.GetConstantArgument(0);
+	if (source.IsNull()) {
+		throw BinderException("read_mumbling requires a non-NULL path or BLOB");
+	}
+	ReadMumblingData data;
+	data.blob = BLOB;
+	data.source = BLOB ? std::string(source.Get<blob_t>()) : source.ToText();
+	input.SetBindData<ReadMumblingData>(std::move(data));
+	input.AddResultColumn("position", input.GetContext().GetFactory().CreateType(LogicalTypeId::UINTEGER));
+}
+
+//! Read in the init, so that a prepared statement reads the current bytes on each execution
+void ReadMumblingInit(TableFunction::InitGlobalInput &input) {
+	auto &data = input.GetBindData<ReadMumblingData>();
+	input.SetMaxThreads(1);
+	if (data.blob) {
+		input.SetGlobalState<ReadMumblingState>(ReadMumblingState {DecodeMumblingBitmap(data.source), 0});
+		return;
+	}
+	auto file = input.GetContext().GetFileSystem().OpenFile(data.source, {FileFlags::READ});
+	// At most 32 PFOR chunks and 8192 containers. Each container needs at most 32 payload bytes,
+	// one descriptor byte across the two packed arrays, and one exception offset.
+	constexpr idx_t MAX_BYTES = 6 + 32 * 3 + (MUMBLING_MAX_POSITIONS / 256) * (32 + 2);
+	std::string bytes;
+	char buffer[8192];
+	while (auto count = file.Read(buffer, sizeof(buffer))) {
+		if (bytes.size() + count > MAX_BYTES) {
+			throw InvalidInputException("File '" + data.source + "' exceeds the maximum Mumbling v1 bitmap size");
+		}
+		bytes.append(buffer, count);
+	}
+	input.SetGlobalState<ReadMumblingState>(ReadMumblingState {DecodeMumblingBitmap(bytes), 0});
+}
+
+void ReadMumblingExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<ReadMumblingState>();
+	auto chunk = input.GetOutputChunk();
+	auto vector = chunk.GetVector(0);
+	auto count = std::min<idx_t>(state.positions.size() - state.next, chunk.GetCapacity());
+	auto out = vector.GetDataMutable<uint32_t>();
+	for (idx_t i = 0; i < count; i++) {
+		out[i] = state.positions[state.next++];
+	}
+	vector.SetSize(count);
+}
+
 } // namespace
 
 void RegisterMumblingFunctions(Extension &extension, Factory &factory) {
@@ -2288,6 +2346,18 @@ void RegisterMumblingFunctions(Extension &extension, Factory &factory) {
 	    .SetCopyToFlushCallback(MumblingFlush)
 	    .SetCopyToFinalizeCallback(MumblingFinalize);
 	extension.Register(copy);
+	// one function per signature: the second registration of the name adds an overload
+	for (auto blob : {false, true}) {
+		auto read = TableFunction::Create(factory);
+		read.SetName("read_mumbling");
+		read.WithSignature([&](FunctionSignature &signature) {
+			signature.AddParameter(factory.CreateType(blob ? LogicalTypeId::BLOB : LogicalTypeId::VARCHAR));
+		});
+		read.SetBindCallback(blob ? ReadMumblingBind<true> : ReadMumblingBind<false>);
+		read.SetInitGlobalCallback(ReadMumblingInit);
+		read.SetExecCallback(ReadMumblingExec);
+		extension.Register(read);
+	}
 }
 
 } // namespace iceberg_v2
