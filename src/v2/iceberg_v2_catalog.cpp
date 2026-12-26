@@ -773,6 +773,9 @@ struct StagedSnapshot {
 	std::vector<IcebergV4DataFile> v4_files;
 	//! V4: the root manifest and the leaves the last attempt wrote
 	std::vector<std::string> v4_written;
+	//! V4: the row deletes, and the snapshot their updated leaves were found in
+	IcebergV4RowDelta v4_delta;
+	std::optional<int64_t> v4_base_snapshot_id;
 };
 
 //! The changes a transaction commits to a table: the requirements of the state it started from, and the updates
@@ -1031,6 +1034,10 @@ struct IcebergFileChanges {
 	bool partial_rewrite = false;
 	//! A dynamic INSERT OVERWRITE: the snapshot replaces the partitions it writes
 	bool replace_partitions = false;
+	//! V4: the delete files the new deletion vectors supersede, which the root manifest stops listing
+	std::vector<IcebergDataFile> v4_superseded;
+	//! V4: the DeletePathKeys of the manifests that list the changed data files and the superseded delete files
+	std::set<std::string> v4_updated_leaves;
 };
 
 //! The names of the row identity of a table among the columns of a DELETE or
@@ -4423,9 +4430,11 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	if (input.GetKind() != Modification::INSERT_ROWS) {
 		auto &metadata = loaded->table.metadata;
 		CheckWritable(metadata, name);
-		RequireWritableVersion(metadata);
 		// The actions of a MERGE INTO follow write.merge.mode instead of the modes of the statements they are.
 		auto merge = input.GetStatementType() == StatementType::MERGE_INTO;
+		RequireWritableVersion(metadata, !merge && input.GetKind() == Modification::DELETE_ROWS
+		                                     ? MAX_ICEBERG_DELETE_VERSION
+		                                     : MAX_ICEBERG_FORMAT_VERSION);
 		auto mode_property = merge                                          ? "write.merge.mode"
 		                     : input.GetKind() == Modification::DELETE_ROWS ? "write.delete.mode"
 		                                                                    : "write.update.mode";
@@ -4707,6 +4716,13 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 		}
 		root.legacy_manifests = std::move(legacy_manifests);
 		root.files = staged.v4_files;
+		root.table = &table;
+		root.relative_base = table.RelativeBase();
+		root.delta = staged.v4_delta;
+		// on a newer parent, every manifest is checked for the files
+		if (!current || !current->root_manifest || current->snapshot_id != staged.v4_base_snapshot_id) {
+			root.delta.updated_leaves.reset();
+		}
 		auto setting = context.GetConfig().TryGetOption(ROOT_MANIFEST_MAX_INLINED_DATA_FILES);
 		if (setting && !setting->value.IsNull()) {
 			root.max_inlined_data_files = setting->value.Get<uint64_t>();
@@ -5066,8 +5082,42 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	auto connection = context.ConnectInTransaction();
 	if (write.format_version >= 4) {
 		// as upstream's snapshot writer, the root manifest lists the new files: no manifest is written for them
-		if (!changes.removed_files.empty() || !changes.delete_files.empty()) {
+		if (!changes.removed_files.empty()) {
 			throw NotImplementedException("Unsupported snapshot operation for Iceberg V4");
+		}
+		// the new deletion vectors are colocated with their data files, and replace the delete files they supersede
+		auto &delta = staged.v4_delta;
+		for (auto &spec_files : changes.delete_files) {
+			for (auto &file : spec_files.second) {
+				if (Lower(file.file_format) != "puffin" || !file.referenced_data_file || !file.content_offset ||
+				    !file.content_size_in_bytes) {
+					throw InternalException("V4 row deletes require a deletion vector");
+				}
+				IcebergV4DeletionVector dv;
+				dv.location = RelativizeLocation(metadata.location, file.path);
+				dv.offset = *file.content_offset;
+				dv.size_in_bytes = *file.content_size_in_bytes;
+				dv.cardinality = file.record_count;
+				if (!delta.deletion_vectors.emplace(DeletePathKey(*file.referenced_data_file), dv).second) {
+					throw InternalException("Multiple new deletion vectors for '" + *file.referenced_data_file + "'");
+				}
+			}
+		}
+		for (auto &file : changes.v4_superseded) {
+			delta.superseded.emplace(DeletePathKey(file.file_path), file.content_offset);
+			staged.removed_delete_files++;
+			staged.removed_positions += file.record_count;
+			auto is_dv = Lower(file.file_format) == "puffin";
+			staged.removed_dvs += is_dv ? 1 : 0;
+			staged.removed_delete_size +=
+			    is_dv ? file.content_size_in_bytes.value_or(file.file_size_in_bytes) : file.file_size_in_bytes;
+		}
+		delta.delete_operation = files.empty() && !changes.delete_files.empty();
+		// the manifests the scan found the files in, valid while the snapshot follows the one it read
+		auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
+		if (!changes.delete_files.empty() && current && current->root_manifest) {
+			delta.updated_leaves = changes.v4_updated_leaves;
+			staged.v4_base_snapshot_id = current->snapshot_id;
 		}
 		auto partitioned = !write.spec.IsUnpartitioned();
 		for (auto &file : files) {
@@ -5485,6 +5535,19 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 				    "Iceberg. Eliminate duplicate matches prior to running the UPDATE");
 			}
 			std::vector<const IcebergDataFile *> previous;
+			auto v4 = metadata.format_version >= 4;
+			if (v4) {
+				// as upstream, the root records which manifest lists the file: only that one is rewritten
+				auto &reference = data.manifest->root_reference;
+				if (!reference || reference->kind != IcebergRootReference::Kind::DIRECT) {
+					changes.v4_updated_leaves.insert(DeletePathKey(data.manifest->manifest_path));
+				}
+				// a colocated vector is replaced in the entry of its data file
+				if (data.entry->deletion_vector) {
+					previous.push_back(data.entry->deletion_vector.get());
+					changes.v4_superseded.push_back(*data.entry->deletion_vector);
+				}
+			}
 			for (auto &applied : PositionalDeletesOf(metadata, manifests, *data.manifest, *data.entry)) {
 				auto &delete_file = applied.entry->data_file;
 				previous.push_back(&delete_file);
@@ -5492,7 +5555,12 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 				// a partition-scoped one may hold deletes of other files and stays live
 				auto referenced = SingleReferencedDataFile(delete_file);
 				if (Lower(delete_file.file_format) == "puffin" || (referenced && *referenced == data.file->file_path)) {
-					changes.removed_files[applied.manifest->manifest_path].insert(RemovedFileKey(delete_file));
+					if (v4) {
+						changes.v4_superseded.push_back(delete_file);
+						changes.v4_updated_leaves.insert(DeletePathKey(applied.manifest->manifest_path));
+					} else {
+						changes.removed_files[applied.manifest->manifest_path].insert(RemovedFileKey(delete_file));
+					}
 				}
 			}
 			if (!previous.empty()) {
