@@ -567,6 +567,24 @@ void CreateIcebergSecret(SecretFunction::CreateInput &input) {
 	auto &factory = context.GetFactory();
 	auto &in = input.GetInput();
 	auto &out = input.GetOutput();
+	// as the original (catalog/rest/storage/authorization/oauth2.cpp:360-394), 'endpoint' is the deprecated
+	// spelling of 'uri', and a secret stores it as 'uri' without trailing slashes
+	auto uri = SecretText(in, "uri");
+	auto deprecated_endpoint = SecretText(in, "endpoint");
+	if (uri && deprecated_endpoint) {
+		throw InvalidConfigurationException(
+		    "Both 'uri' and deprecated 'endpoint' were provided for an ICEBERG secret; use only 'uri'");
+	}
+	if (deprecated_endpoint) {
+		context.Log(LogLevel::LOG_WARNING, "The ICEBERG secret option 'endpoint' is deprecated; use 'uri' instead",
+		            "Iceberg");
+		uri = deprecated_endpoint;
+	}
+	if (uri) {
+		while (!uri->empty() && uri->back() == '/') {
+			uri->pop_back();
+		}
+	}
 	auto token = SecretText(in, "token");
 	if (!token) {
 		auto client_id = SecretText(in, "client_id");
@@ -577,22 +595,23 @@ void CreateIcebergSecret(SecretFunction::CreateInput &input) {
 		}
 		auto server_uri = SecretText(in, "oauth2_server_uri");
 		if (!server_uri) {
-			auto endpoint = SecretText(in, "endpoint");
-			if (!endpoint) {
-				throw InvalidInputException("Iceberg secret requires 'oauth2_server_uri' or 'endpoint' to get "
+			if (!uri) {
+				throw InvalidInputException("Iceberg secret requires 'oauth2_server_uri' or 'uri' to get "
 				                            "a token from");
 			}
-			server_uri = TokenEndpoint(*endpoint);
+			server_uri = TokenEndpoint(*uri);
 		}
 		token = FetchToken(context, *server_uri, *client_id, *client_secret,
 		                   SecretText(in, "oauth2_scope").value_or("PRINCIPAL_ROLE:ALL"),
 		                   SecretText(in, "oauth2_grant_type").value_or("client_credentials"));
 	}
-	for (auto key :
-	     {"client_id", "client_secret", "oauth2_server_uri", "oauth2_scope", "oauth2_grant_type", "endpoint"}) {
+	for (auto key : {"client_id", "client_secret", "oauth2_server_uri", "oauth2_scope", "oauth2_grant_type"}) {
 		if (auto value = in.GetValue(key)) {
 			out.SetValue(key, *value);
 		}
+	}
+	if (uri) {
+		out.SetValue("uri", Value::Create(factory, varchar_t(*uri)));
 	}
 	out.SetValue("token", Value::Create(factory, varchar_t(*token)));
 	out.AddRedactedKey("token").AddRedactedKey("client_secret");
@@ -1534,8 +1553,21 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		}
 	}
 	if (!bootstrap.count("uri") && secret) {
-		if (auto secret_endpoint = SecretText(*secret, "endpoint")) {
-			bootstrap["uri"] = *secret_endpoint;
+		// as the original (catalog/rest/storage/authorization/oauth2.cpp:273-292), with the deprecated 'endpoint'
+		// of a secret stored before 'uri'
+		auto secret_uri = SecretText(*secret, "uri");
+		auto secret_endpoint = SecretText(*secret, "endpoint");
+		if (secret_uri && secret_endpoint) {
+			throw InvalidConfigurationException("ICEBERG secret '" + secret->GetName() +
+			                                    "' contains both 'uri' and deprecated 'endpoint'; use only 'uri'");
+		}
+		if (secret_endpoint) {
+			context.Log(LogLevel::LOG_WARNING, "The ICEBERG secret option 'endpoint' is deprecated; use 'uri' instead",
+			            "Iceberg");
+			secret_uri = secret_endpoint;
+		}
+		if (secret_uri) {
+			bootstrap["uri"] = *secret_uri;
 		}
 	}
 	if (!bootstrap.count("uri")) {
@@ -8317,7 +8349,7 @@ void RegisterCatalog(Extension &extension, Factory &factory) {
 	auto secret = SecretFunction::Create(factory);
 	secret.SetType("iceberg").SetProvider("config").SetDefault();
 	auto varchar = factory.ParseType("VARCHAR");
-	for (auto name : {"client_id", "client_secret", "oauth2_server_uri", "oauth2_scope", "oauth2_grant_type",
+	for (auto name : {"client_id", "client_secret", "oauth2_server_uri", "oauth2_scope", "oauth2_grant_type", "uri",
 	                  "endpoint", "token"}) {
 		secret.AddNamedParameter(name, varchar);
 	}
