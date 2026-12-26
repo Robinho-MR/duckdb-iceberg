@@ -31,6 +31,7 @@ using namespace duckdb::cxx;
 constexpr int32_t MAX_ICEBERG_FORMAT_VERSION = 3;
 //! The highest format version an append, and a CREATE TABLE or format-version upgrade, writes
 constexpr int32_t MAX_ICEBERG_APPEND_VERSION = 4;
+constexpr int32_t MAX_ICEBERG_DELETE_VERSION = 4;
 constexpr const char *ROOT_MANIFEST_MAX_INLINED_DATA_FILES = "iceberg_root_manifest_max_inlined_data_files";
 constexpr uint64_t DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES = 1000;
 //! The highest format version this implementation reads
@@ -800,6 +801,27 @@ struct IcebergV4DataFile {
 	int64_t first_row_id = 0;
 };
 
+//! A deletion vector a V4 snapshot attaches to a data file
+struct IcebergV4DeletionVector {
+	//! Relative to the table location when below it
+	std::string location;
+	int64_t offset = 0;
+	int64_t size_in_bytes = 0;
+	int64_t cardinality = 0;
+};
+
+//! The rows a V4 snapshot deletes, as upstream's IcebergRowDelta
+struct IcebergV4RowDelta {
+	//! By the DeletePathKey of the resolved data file path
+	std::map<std::string, IcebergV4DeletionVector> deletion_vectors;
+	//! The delete files the new vectors replace: the DeletePathKey of the resolved path, and a vector's offset
+	std::set<std::pair<std::string, std::optional<int64_t>>> superseded;
+	//! The DeletePathKeys of the manifests that list the files; unset to check every manifest
+	std::optional<std::set<std::string>> updated_leaves;
+	//! A DELETE keeps changed data files in the root
+	bool delete_operation = false;
+};
+
 //! The snapshot a V4 root manifest is written for, and what it refers to
 struct IcebergV4RootInput {
 	const IcebergTableMetadata *metadata = nullptr;
@@ -817,6 +839,10 @@ struct IcebergV4RootInput {
 	std::vector<IcebergManifest> legacy_manifests;
 	std::vector<IcebergV4DataFile> files;
 	uint64_t max_inlined_data_files = DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES;
+	//! The table, which the Avro manifests are read with, and the base its relative locations resolve against
+	const IcebergResolvedTable *table = nullptr;
+	std::string relative_base;
+	IcebergV4RowDelta delta;
 };
 
 struct IcebergV4RootWritten {
@@ -824,7 +850,7 @@ struct IcebergV4RootWritten {
 	int64_t size = 0;
 };
 
-//! Writes the root manifest of a V4 append and the leaves it spills to; `created` gets each path before it is written
+//! Writes the root manifest of a V4 snapshot and the leaves it writes; `created` gets each path before it is written
 IcebergV4RootWritten WriteV4RootManifest(Context &context, Connection &connection, const IcebergV4RootInput &input,
                                          std::vector<std::string> &created);
 

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 
 namespace iceberg_v2 {
@@ -895,6 +896,9 @@ struct Tracking {
 	std::optional<int64_t> sequence_number;
 	std::optional<int64_t> file_sequence_number;
 	std::optional<int64_t> first_row_id;
+	std::optional<int64_t> modified_snapshot_id;
+	//! In microseconds since the epoch
+	std::optional<int64_t> snapshot_timestamp_us;
 };
 
 struct ManifestInfo {
@@ -1101,12 +1105,13 @@ Tracking ReadTracking(const Record &tracking, bool root, bool needs_row_id) {
 	}
 	result.status = static_cast<TrackingStatus>(status);
 	result.snapshot_id = tracking.OptionalBigint(SNAPSHOT_ID);
-	(void)tracking.OptionalBigint(5);
+	result.modified_snapshot_id = tracking.OptionalBigint(5);
 	result.sequence_number = tracking.OptionalBigint(SEQUENCE_NUMBER);
 	result.file_sequence_number = tracking.OptionalBigint(FILE_SEQUENCE_NUMBER);
 	result.first_row_id = tracking.OptionalBigint(FIRST_ROW_ID);
 	if (!tracking.IsNull(SNAPSHOT_TIMESTAMP)) {
 		Record::CheckType(tracking.Find(SNAPSHOT_TIMESTAMP), SNAPSHOT_TIMESTAMP, LogicalTypeId::TIMESTAMP_TZ);
+		result.snapshot_timestamp_us = tracking.Find(SNAPSHOT_TIMESTAMP)->Get<timestamp_tz_t>().micros;
 	}
 	if (result.sequence_number.value_or(0) < 0 || result.file_sequence_number.value_or(0) < 0 ||
 	    result.first_row_id.value_or(0) < 0) {
@@ -2405,48 +2410,127 @@ struct ManifestColumn {
 	std::string carried;
 };
 
-//! The manifest_info a new manifest reference records
+//! The manifest_info of a manifest reference, as upstream's IcebergManifestInfo
 struct NewManifestInfo {
 	int32_t format_version = 0;
-	int64_t added_files = 0;
-	int64_t existing_files = 0;
-	int64_t deleted_files = 0;
+	int32_t added_files = 0;
+	int32_t existing_files = 0;
+	int32_t modified_files = 0;
+	int32_t deleted_files = 0;
+	int32_t replaced_files = 0;
 	int64_t added_rows = 0;
 	int64_t existing_rows = 0;
+	int64_t modified_rows = 0;
 	int64_t deleted_rows = 0;
+	int64_t replaced_rows = 0;
 	int64_t min_sequence_number = 0;
+	//! The physical positions of the referenced manifest that are not live, sorted
+	std::optional<std::vector<uint32_t>> dv;
+
+	void CountEntry(int32_t status, int64_t rows, bool remove = false) {
+		auto adjust = [&](int32_t &file_count, int64_t &row_count) {
+			int64_t files = static_cast<int64_t>(file_count) + (remove ? -1 : 1);
+			if (rows < 0 || files < 0 || files > std::numeric_limits<int32_t>::max() ||
+			    (remove ? row_count < rows : row_count > std::numeric_limits<int64_t>::max() - rows)) {
+				throw InvalidConfigurationException("Invalid file or row count in Iceberg manifest");
+			}
+			file_count = static_cast<int32_t>(files);
+			row_count += remove ? -rows : rows;
+		};
+		switch (static_cast<TrackingStatus>(status)) {
+		case TrackingStatus::EXISTING:
+			return adjust(existing_files, existing_rows);
+		case TrackingStatus::ADDED:
+			return adjust(added_files, added_rows);
+		case TrackingStatus::MODIFIED:
+			return adjust(modified_files, modified_rows);
+		case TrackingStatus::REPLACED:
+			return adjust(replaced_files, replaced_rows);
+		case TrackingStatus::DELETED:
+			return adjust(deleted_files, deleted_rows);
+		default:
+			throw InternalException("Unknown Iceberg tracking status");
+		}
+	}
+	bool IsMasked(idx_t position) const {
+		return dv && position < MUMBLING_MAX_POSITIONS &&
+		       std::binary_search(dv->begin(), dv->end(), static_cast<uint32_t>(position));
+	}
 };
 
-//! A row of a manifest the write produces: a live entry of the parent root, a new data file, or a new reference
+NewManifestInfo ToNewManifestInfo(const ManifestInfo &info) {
+	NewManifestInfo result;
+	result.format_version = info.format_version;
+	result.added_files = info.added_files_count;
+	result.existing_files = info.existing_files_count;
+	result.modified_files = info.modified_files_count;
+	result.deleted_files = info.deleted_files_count;
+	result.replaced_files = info.replaced_files_count;
+	result.added_rows = info.added_rows_count;
+	result.existing_rows = info.existing_rows_count;
+	result.modified_rows = info.modified_rows_count;
+	result.deleted_rows = info.deleted_rows_count;
+	result.replaced_rows = info.replaced_rows_count;
+	result.min_sequence_number = info.min_sequence_number;
+	if (!info.dv.empty()) {
+		result.dv = info.dv;
+	}
+	return result;
+}
+
+//! The tracking a row writes. A carried row keeps the values of its source unless `explicit_tracking` is set.
+struct RowTracking {
+	int32_t status = static_cast<int32_t>(TrackingStatus::EXISTING);
+	std::optional<int64_t> snapshot_id;
+	std::optional<int64_t> modified_snapshot_id;
+	std::optional<int64_t> sequence_number;
+	std::optional<int64_t> file_sequence_number;
+	std::optional<int64_t> first_row_id;
+	std::optional<int64_t> timestamp_us;
+	//! Encoded Mumbling bitmaps of a modified manifest reference
+	std::optional<std::string> deleted_positions;
+	std::optional<std::string> replaced_positions;
+};
+
+//! A row of a manifest the write produces: an entry of a source manifest, a data file, or a new reference
 struct ManifestRow {
 	enum class Kind : uint8_t { CARRIED, DATA_FILE, REFERENCE };
 	Kind kind = Kind::CARRIED;
-	idx_t parent_row = 0;
+	//! CARRIED: the physical row of the source
+	idx_t source_row = 0;
+	RowTracking tracking;
+	//! CARRIED: the tracking is written as given, instead of over the source's
+	bool explicit_tracking = false;
+	//! A deletion vector that replaces the one of the source
+	std::optional<IcebergV4DeletionVector> dv;
+	//! The file was modified: its statistics are no longer tight
+	bool clear_tight_stats = false;
+	//! A reference, also a carried one that was modified
+	std::optional<NewManifestInfo> info;
+	//! DATA_FILE
 	const IcebergV4DataFile *file = nullptr;
-	//! For the placement: the content, record count, spec, sequence number and first row ID
+	std::optional<std::vector<int64_t>> split_offsets;
+	//! REFERENCE
+	std::string location;
+	std::string file_format;
+	int64_t file_size = 0;
+	//! For the placement: the content, record count, spec and resolved sequence number and first row ID
 	int32_t content = tracked_file::DATA;
 	int64_t record_count = 0;
 	std::optional<int32_t> spec_id;
 	int64_t sequence_number = 0;
 	std::optional<int64_t> first_row_id;
-	//! A reference
-	std::string location;
-	std::string file_format;
-	int64_t file_size = 0;
-	int32_t status = 1;
-	std::optional<int64_t> snapshot_id;
-	std::optional<int64_t> timestamp_ms;
-	NewManifestInfo info;
 };
 
 std::string OptionalSQL(const std::optional<int64_t> &value) {
 	return value ? std::to_string(*value) : std::string("NULL");
 }
 
-//! A commit time in ms as a TIMESTAMPTZ literal, independent of the session's time zone
-std::string TimestampLiteral(int64_t ms) {
-	auto days = ms >= 0 ? ms / 86400000 : -((-ms + 86399999) / 86400000);
-	auto in_day = ms - days * 86400000;
+//! A time in microseconds since the epoch as TIMESTAMPTZ text, independent of the session's time zone
+std::string TimestampText(int64_t us) {
+	constexpr int64_t DAY = 86400000000LL;
+	auto days = us >= 0 ? us / DAY : -((-us + DAY - 1) / DAY);
+	auto in_day = us - days * DAY;
 	// civil_from_days (Howard Hinnant)
 	auto z = days + 719468;
 	auto era = (z >= 0 ? z : z - 146096) / 146097;
@@ -2459,11 +2543,30 @@ std::string TimestampLiteral(int64_t ms) {
 	auto m = mp < 10 ? mp + 3 : mp - 9;
 	y += m <= 2 ? 1 : 0;
 	char buffer[64];
-	snprintf(buffer, sizeof(buffer), "%04lld-%02lld-%02lld %02lld:%02lld:%02lld.%03lld+00", static_cast<long long>(y),
-	         static_cast<long long>(m), static_cast<long long>(d), static_cast<long long>(in_day / 3600000),
-	         static_cast<long long>(in_day / 60000 % 60), static_cast<long long>(in_day / 1000 % 60),
-	         static_cast<long long>(in_day % 1000));
-	return "'" + std::string(buffer) + "'::TIMESTAMPTZ";
+	snprintf(buffer, sizeof(buffer), "%04lld-%02lld-%02lld %02lld:%02lld:%02lld.%06lld+00", static_cast<long long>(y),
+	         static_cast<long long>(m), static_cast<long long>(d), static_cast<long long>(in_day / 3600000000LL),
+	         static_cast<long long>(in_day / 60000000LL % 60), static_cast<long long>(in_day / 1000000LL % 60),
+	         static_cast<long long>(in_day % 1000000LL));
+	return std::string(buffer);
+}
+
+std::string TimestampLiteral(const std::optional<int64_t> &us) {
+	return us ? "'" + TimestampText(*us) + "'::TIMESTAMPTZ" : std::string("NULL::TIMESTAMPTZ");
+}
+
+std::string HexText(const std::string &bytes) {
+	static constexpr char DIGITS[] = "0123456789ABCDEF";
+	std::string result;
+	for (auto c : bytes) {
+		auto byte = static_cast<uint8_t>(c);
+		result += DIGITS[byte >> 4];
+		result += DIGITS[byte & 15];
+	}
+	return result;
+}
+
+std::string BlobLiteral(const std::optional<std::string> &bytes) {
+	return bytes ? "from_hex(" + SQLString(HexText(*bytes)) + ")" : std::string("NULL::BLOB");
 }
 
 std::string FieldIdsOf(const ParquetSchemaNode &node) {
@@ -2535,12 +2638,143 @@ std::optional<int32_t> ColumnIdFromStatsId(int32_t base) {
 	return std::nullopt;
 }
 
+//! A Parquet manifest a write copies entries from: its columns as the file stores them, and its entries
+struct ManifestSource {
+	std::string path;
+	std::vector<ParentColumn> columns;
+	std::unordered_map<int32_t, idx_t> index;
+	ParsedV4Manifest parsed;
+
+	const ParentColumn *Find(int32_t id) const {
+		auto entry = index.find(id);
+		return entry == index.end() ? nullptr : &columns[entry->second];
+	}
+	//! The column of the source row `p` with a field ID, NULL when the source has none
+	std::string Column(int32_t id) const {
+		auto column = Find(id);
+		return column ? "p." + SQLIdentifier(column->name) : std::string("NULL");
+	}
+	std::string Child(int32_t column_id, int32_t child_id) const {
+		auto column = Find(column_id);
+		idx_t index = 0;
+		if (!column || !ChildById(column->node, child_id, &index) || index >= column->type.GetStructChildCount()) {
+			return "NULL";
+		}
+		return "p." + SQLIdentifier(column->name) + "." + SQLIdentifier(column->type.GetStructChildName(index));
+	}
+};
+
+struct ManifestSchemaOptions {
+	bool deletion_vectors = false;
+	//! The tracking records the positions a modified manifest reference hides, and manifest_info their union
+	bool masks = false;
+	bool legacy_key_metadata = false;
+	//! A replacement of an Avro data manifest: its spec's partition types and split offsets
+	const IcebergPartitionSpec *legacy_spec = nullptr;
+	//! The commit time a carried entry without one inherited
+	std::optional<int64_t> default_timestamp_us;
+};
+
+//! The columns of a manifest a write produces; a carried row's values are over the source row `p` and the row `v`
+//! of its overrides
+struct ManifestSchema {
+	const ManifestSource *source = nullptr;
+	std::vector<ManifestColumn> columns;
+	//! Partition field ID to the type of its child of the partition column
+	std::map<int32_t, std::string> partition_types;
+	bool masks = false;
+	//! The optional fields of manifest_info after its counts, which a new reference leaves unset
+	std::vector<std::string> info_extras;
+};
+
+//! The overrides of a carried row, joined to the source row by its physical position
+struct OverrideField {
+	const char *name;
+	const char *type;
+};
+constexpr OverrideField OVERRIDE_FIELDS[] = {
+    {"row_number", "BIGINT"}, {"ord", "BIGINT"},        {"o_status", "INTEGER"}, {"o_explicit", "BOOLEAN"},
+    {"o_snap", "BIGINT"},     {"o_mod", "BIGINT"},      {"o_seq", "BIGINT"},     {"o_fseq", "BIGINT"},
+    {"o_frid", "BIGINT"},     {"o_ts", "TIMESTAMPTZ"},  {"o_del", "BLOB"},       {"o_rep", "BLOB"},
+    {"o_dv", "BOOLEAN"},      {"o_dv_loc", "VARCHAR"},  {"o_dv_off", "BIGINT"},  {"o_dv_size", "BIGINT"},
+    {"o_dv_card", "BIGINT"},  {"o_untight", "BOOLEAN"}, {"o_info", "BOOLEAN"},   {"o_iv", "INTEGER"},
+    {"o_ia", "INTEGER"},      {"o_ie", "INTEGER"},      {"o_im", "INTEGER"},     {"o_id", "INTEGER"},
+    {"o_ir", "INTEGER"},      {"o_iar", "BIGINT"},      {"o_ier", "BIGINT"},     {"o_imr", "BIGINT"},
+    {"o_idr", "BIGINT"},      {"o_irr", "BIGINT"},      {"o_imin", "BIGINT"},    {"o_idv", "BLOB"}};
+
+struct InfoField {
+	int32_t id;
+	const char *name;
+	const char *type;
+	//! The override of a carried reference
+	const char *override_name;
+};
+constexpr InfoField INFO_FIELDS[] = {
+    {521, "format_version", "INTEGER", "o_iv"},       {504, "added_files_count", "INTEGER", "o_ia"},
+    {505, "existing_files_count", "INTEGER", "o_ie"}, {525, "modified_files_count", "INTEGER", "o_im"},
+    {506, "deleted_files_count", "INTEGER", "o_id"},  {523, "replaced_files_count", "INTEGER", "o_ir"},
+    {512, "added_rows_count", "BIGINT", "o_iar"},     {513, "existing_rows_count", "BIGINT", "o_ier"},
+    {526, "modified_rows_count", "BIGINT", "o_imr"},  {514, "deleted_rows_count", "BIGINT", "o_idr"},
+    {524, "replaced_rows_count", "BIGINT", "o_irr"},  {516, "min_sequence_number", "BIGINT", "o_imin"}};
+constexpr int32_t MANIFEST_INFO_DV = 522;
+
+std::vector<std::string> InfoValues(const NewManifestInfo &info) {
+	return {std::to_string(info.format_version), std::to_string(info.added_files),
+	        std::to_string(info.existing_files), std::to_string(info.modified_files),
+	        std::to_string(info.deleted_files),  std::to_string(info.replaced_files),
+	        std::to_string(info.added_rows),     std::to_string(info.existing_rows),
+	        std::to_string(info.modified_rows),  std::to_string(info.deleted_rows),
+	        std::to_string(info.replaced_rows),  std::to_string(info.min_sequence_number)};
+}
+
+std::optional<std::string> EncodedPositions(const std::optional<std::vector<uint32_t>> &positions) {
+	return positions ? std::optional<std::string>(EncodeMumblingBitmap(*positions)) : std::nullopt;
+}
+
+//! A manifest reference the write carries: what its replacement and masks are derived from
+struct ReferenceState {
+	//! As the root records it, and resolved
+	std::string location;
+	std::string path;
+	bool parquet = false;
+	int64_t record_count = 0;
+	std::optional<int32_t> spec_id;
+	int64_t sequence_number = 0;
+	std::optional<int64_t> snapshot_id;
+	std::optional<int64_t> first_row_id;
+	std::optional<int64_t> timestamp_us;
+	//! A manifest of the pre-V4 parent's manifest list
+	const IcebergManifest *legacy = nullptr;
+	NewManifestInfo info;
+	//! The positions the write hides
+	std::optional<std::vector<uint32_t>> deleted;
+	std::optional<std::vector<uint32_t>> replaced;
+};
+
+//! As upstream's MarkManifestModified, for the counts; the caller records the status
+void MarkManifestModified(ReferenceState &ref, int64_t min_sequence, std::vector<uint32_t> positions, bool deleted) {
+	auto &info = ref.info;
+	std::vector<uint32_t> merged = info.dv ? *info.dv : std::vector<uint32_t>();
+	merged.insert(merged.end(), positions.begin(), positions.end());
+	std::sort(merged.begin(), merged.end());
+	merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+	info.dv = std::move(merged);
+	info.min_sequence_number = min_sequence;
+	if (deleted) {
+		ref.deleted = std::move(positions);
+		ref.replaced.reset();
+	} else {
+		ref.deleted.reset();
+		ref.replaced = std::move(positions);
+	}
+}
+
 class V4ManifestWriter {
 public:
 	V4ManifestWriter(Context &context, Connection &connection, const IcebergV4RootInput &input,
 	                 std::vector<std::string> &created)
 	    : context(context), factory(context.GetFactory()), input(input), metadata(*input.metadata), write(*input.write),
-	      created(created), connection(connection) {
+	      created(created), connection(connection), delta(input.delta) {
 	}
 
 	IcebergV4RootWritten Write();
@@ -2559,13 +2793,34 @@ private:
 	//! The result type of a partition field in every spec it is in, or empty when they differ or none is known
 	std::string PartitionFieldResultType(int32_t field_id);
 	std::string StatsOnlyBoundType(const IcebergStatsField &definition);
-	void ReadParent();
-	void BuildColumns();
+	std::unique_ptr<ManifestSource> ReadSource(const std::string &path, bool root);
+	ManifestSchema BuildSchema(const ManifestSource *source, const ManifestSchemaOptions &options);
 	std::string ContentStatsColumn(const ParentColumn &parent, std::string &type, std::string &field_ids);
-	std::string NewRowValue(const ManifestColumn &column, const ManifestRow &row, bool root);
-	std::string TrackingSQL(const ManifestRow &row, bool root);
-	int64_t WriteManifest(const std::string &path, const std::vector<const ManifestRow *> &rows, bool root);
-	ManifestRow WriteLeaf(const std::vector<const ManifestRow *> &rows, int64_t first_new_row_id);
+	std::string NewRowValue(const ManifestSchema &schema, const ManifestColumn &column, const ManifestRow &row,
+	                        bool leaf);
+	std::string TrackingSQL(const ManifestSchema &schema, const ManifestRow &row, bool leaf);
+	std::string OverrideTuple(const ManifestRow &row, idx_t ord);
+	int64_t WriteManifest(const std::string &path, const std::vector<const ManifestRow *> &rows,
+	                      const ManifestSchema &schema, bool leaf);
+	ManifestRow WriteLeaf(const std::vector<const ManifestRow *> &rows, int64_t first_new_row_id,
+	                      const ManifestSchema &schema);
+	std::optional<IcebergV4DeletionVector> TakeDeletionVector(const std::string &path, int64_t record_count,
+	                                                          const TrackedFile *current);
+	std::optional<RowTracking> ResolveLiveTracking(const ReferenceState &ref, const Tracking &tracking,
+	                                               int64_t record_count, const std::string &location, idx_t position,
+	                                               int64_t &next_row_id);
+	//! The manifest a reference that is not a Parquet leaf points to, to read it as an Avro manifest
+	IcebergManifest AvroManifest(const ReferenceState &ref, ManifestContent content);
+	std::vector<IcebergManifestEntry> ReadAvroEntries(const IcebergManifest &manifest);
+	std::optional<ManifestRow> UpdateLeafManifest(ReferenceState &ref);
+	std::optional<ManifestRow> UpdateAvroDataManifest(ReferenceState &ref);
+	bool UpdateDeleteManifest(ReferenceState &ref);
+	//! Carries a manifest reference into the root, with a replacement leaf before it when the write modified it
+	void CarryReference(ManifestRow row, ReferenceState &ref);
+	ManifestRow &AddRow(ManifestRow row) {
+		rows.push_back(std::move(row));
+		return rows.back();
+	}
 
 	Context &context;
 	Factory &factory;
@@ -2575,12 +2830,15 @@ private:
 	std::vector<std::string> &created;
 	//! Also at commit, which has no transaction to read in
 	Connection &connection;
-	std::vector<ParentColumn> parent_columns;
-	std::unordered_map<int32_t, idx_t> parent_index;
-	ParsedV4Manifest parent;
-	std::vector<ManifestColumn> columns;
-	//! Partition field ID to the name and type of its child of the partition column
-	std::map<int32_t, std::string> partition_types;
+	//! The vectors and delete files not yet attached to or removed from an entry
+	IcebergV4RowDelta delta;
+	std::unique_ptr<ManifestSource> parent;
+	ManifestSchema root_schema;
+	//! Rows are kept by address
+	std::deque<ManifestRow> rows;
+	std::vector<const ManifestRow *> root;
+	//! The data files of replaced Avro entries
+	std::deque<IcebergV4DataFile> avro_files;
 };
 
 std::string V4ManifestWriter::PartitionFieldResultType(int32_t field_id) {
@@ -2623,33 +2881,32 @@ std::string V4ManifestWriter::StatsOnlyBoundType(const IcebergStatsField &defini
 	return std::string();
 }
 
-void V4ManifestWriter::ReadParent() {
-	if (!input.parent_root) {
-		return;
-	}
-	auto &path = *input.parent_root;
-	parent = ReadParquetManifest(context, path, true, &connection);
-	(void)metadata.GetSchema(parent.schema_id);
+std::unique_ptr<ManifestSource> V4ManifestWriter::ReadSource(const std::string &path, bool root_manifest) {
+	auto source = std::make_unique<ManifestSource>();
+	source->path = path;
+	source->parsed = ReadParquetManifest(context, path, root_manifest, &connection);
+	(void)metadata.GetSchema(source->parsed.schema_id);
 	auto schema_rows = FetchAll(connection.Execute(
 	    "SELECT num_children, field_id, converted_type::VARCHAR, logical_type::VARCHAR, repetition_type::VARCHAR, "
 	    "name FROM parquet_schema(" +
 	    SQLString(path) + ")"));
 	idx_t next = 0;
-	auto root = ParseSchemaNode(schema_rows, next);
+	auto node = ParseSchemaNode(schema_rows, next);
 	auto described = connection.Execute("SELECT * FROM read_parquet(" + SQLString(path) +
 	                                    ", binary_as_string = false, hive_partitioning = false) LIMIT 0");
 	auto schema = described.GetSchema();
-	if (schema.GetFieldCount() != root.children.size()) {
+	if (schema.GetFieldCount() != node.children.size()) {
 		throw InvalidInputException("Unexpected columns in Parquet manifest '" + path + "'");
 	}
 	for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
-		ParentColumn column {std::string(schema.GetFieldName(i)), schema.GetFieldType(i), root.children[i],
-		                     root.children[i].field_id};
+		ParentColumn column {std::string(schema.GetFieldName(i)), schema.GetFieldType(i), node.children[i],
+		                     node.children[i].field_id};
 		if (column.id) {
-			parent_index.emplace(*column.id, parent_columns.size());
+			source->index.emplace(*column.id, source->columns.size());
 		}
-		parent_columns.push_back(std::move(column));
+		source->columns.push_back(std::move(column));
 	}
+	return source;
 }
 
 std::string V4ManifestWriter::ContentStatsColumn(const ParentColumn &parent_column, std::string &type,
@@ -2721,58 +2978,83 @@ std::string V4ManifestWriter::ContentStatsColumn(const ParentColumn &parent_colu
 	return "CASE WHEN " + source + " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END";
 }
 
-void V4ManifestWriter::BuildColumns() {
+ManifestSchema V4ManifestWriter::BuildSchema(const ManifestSource *source, const ManifestSchemaOptions &options) {
 	using namespace tracked_file;
-	auto parent_child = [&](int32_t column_id, int32_t child_id) -> std::string {
-		auto entry = parent_index.find(column_id);
-		if (entry == parent_index.end()) {
-			return "NULL";
-		}
-		auto &column = parent_columns[entry->second];
-		idx_t index = 0;
-		if (!ChildById(column.node, child_id, &index) || index >= column.type.GetStructChildCount()) {
-			return "NULL";
-		}
-		return "p." + SQLIdentifier(column.name) + "." + SQLIdentifier(column.type.GetStructChildName(index));
+	ManifestSchema schema;
+	schema.source = source;
+	schema.masks = options.masks;
+	auto &columns = schema.columns;
+	auto column_of = [&](int32_t id) {
+		return source ? source->Column(id) : std::string("NULL");
 	};
-	auto parent_column = [&](int32_t id) -> std::string {
-		auto entry = parent_index.find(id);
-		return entry == parent_index.end() ? std::string("NULL")
-		                                   : "p." + SQLIdentifier(parent_columns[entry->second].name);
+	auto child_of = [&](int32_t column_id, int32_t child_id) {
+		return source ? source->Child(column_id, child_id) : std::string("NULL");
 	};
 	auto scalar = [&](int32_t id, const char *name, const char *type) {
-		columns.push_back({id, name, type, std::to_string(id), parent_column(id)});
+		columns.push_back({id, name, type, std::to_string(id), column_of(id)});
 	};
 	scalar(CONTENT_TYPE, "content_type", "INTEGER");
-	// the tracking of a carried entry is EXISTING, with the commit time it inherited from the parent
+	// a carried entry keeps the tracking of its source, with the commit time it inherited, unless overridden
 	{
-		static constexpr std::pair<int32_t, const char *> TRACKING_FIELDS[] = {
-		    {STATUS, "status"},
-		    {SNAPSHOT_ID, "snapshot_id"},
-		    {5, "modified_snapshot_id"},
-		    {SEQUENCE_NUMBER, "sequence_number"},
-		    {FILE_SEQUENCE_NUMBER, "file_sequence_number"},
-		    {FIRST_ROW_ID, "first_row_id"},
-		    {SNAPSHOT_TIMESTAMP, "snapshot_timestamp"}};
+		struct TrackingField {
+			int32_t id;
+			const char *name;
+			const char *type;
+		};
+		static constexpr TrackingField TRACKING_FIELDS[] = {{STATUS, "status", "INTEGER"},
+		                                                    {SNAPSHOT_ID, "snapshot_id", "BIGINT"},
+		                                                    {5, "modified_snapshot_id", "BIGINT"},
+		                                                    {SEQUENCE_NUMBER, "sequence_number", "BIGINT"},
+		                                                    {FILE_SEQUENCE_NUMBER, "file_sequence_number", "BIGINT"},
+		                                                    {FIRST_ROW_ID, "first_row_id", "BIGINT"},
+		                                                    {SNAPSHOT_TIMESTAMP, "snapshot_timestamp", "TIMESTAMPTZ"},
+		                                                    {6, "deleted_positions", "BLOB"},
+		                                                    {7, "replaced_positions", "BLOB"}};
 		std::vector<std::pair<std::string, std::string>> ids;
-		std::string pack;
+		std::string pack, types;
 		for (auto &field : TRACKING_FIELDS) {
-			ids.emplace_back(field.second, std::to_string(field.first));
-			std::string value;
-			if (field.first == STATUS) {
-				value = "0";
-			} else if (field.first == SNAPSHOT_TIMESTAMP) {
-				value = "coalesce(" + parent_child(TRACKING, SNAPSHOT_TIMESTAMP) + ", " +
-				        (input.parent_timestamp_ms ? TimestampLiteral(*input.parent_timestamp_ms) : "NULL") + ")";
-			} else {
-				value = parent_child(TRACKING, field.first);
+			if ((field.id == 6 || field.id == 7) && !options.masks) {
+				continue;
 			}
-			pack += (pack.empty() ? "" : ", ") + std::string(field.second) + " := " + value;
+			ids.emplace_back(field.name, std::to_string(field.id));
+			types += (types.empty() ? "" : ", ") + std::string(field.name) + " " + field.type;
+			auto parent_value = child_of(TRACKING, field.id);
+			std::string value;
+			switch (field.id) {
+			case STATUS:
+				value = "v.o_status";
+				break;
+			case SNAPSHOT_ID:
+				value = "CASE WHEN v.o_explicit THEN v.o_snap ELSE coalesce(v.o_snap, " + parent_value + ") END";
+				break;
+			case 5:
+				value = "CASE WHEN v.o_explicit THEN v.o_mod ELSE coalesce(v.o_mod, " + parent_value + ") END";
+				break;
+			case SEQUENCE_NUMBER:
+				value = "CASE WHEN v.o_explicit THEN v.o_seq ELSE " + parent_value + " END";
+				break;
+			case FILE_SEQUENCE_NUMBER:
+				value = "CASE WHEN v.o_explicit THEN v.o_fseq ELSE " + parent_value + " END";
+				break;
+			case FIRST_ROW_ID:
+				value = "CASE WHEN v.o_explicit THEN v.o_frid ELSE " + parent_value + " END";
+				break;
+			case SNAPSHOT_TIMESTAMP:
+				value = "CASE WHEN v.o_explicit THEN v.o_ts ELSE coalesce(CAST(" + parent_value + " AS TIMESTAMPTZ), " +
+				        TimestampLiteral(options.default_timestamp_us) + ") END";
+				break;
+			case 6:
+				value = "v.o_del";
+				break;
+			default:
+				value = "v.o_rep";
+				break;
+			}
+			pack +=
+			    (pack.empty() ? "" : ", ") + std::string(field.name) + " := CAST(" + value + " AS " + field.type + ")";
 		}
-		columns.push_back({TRACKING, "tracking",
-		                   "STRUCT(status INTEGER, snapshot_id BIGINT, modified_snapshot_id BIGINT, sequence_number "
-		                   "BIGINT, file_sequence_number BIGINT, first_row_id BIGINT, snapshot_timestamp TIMESTAMPTZ)",
-		                   StructFieldIds(TRACKING, ids), "struct_pack(" + pack + ")"});
+		columns.push_back({TRACKING, "tracking", "STRUCT(" + types + ")", StructFieldIds(TRACKING, ids),
+		                   "struct_pack(" + pack + ")"});
 	}
 	scalar(LOCATION, "location", "VARCHAR");
 	scalar(FILE_FORMAT, "file_format", "VARCHAR");
@@ -2781,16 +3063,16 @@ void V4ManifestWriter::BuildColumns() {
 	scalar(SPEC_ID, "spec_id", "INTEGER");
 	scalar(SORT_ORDER_ID, "sort_order_id", "INTEGER");
 
-	// the partition fields of the default spec, and those of the copied files
-	for (auto &field : write.spec.fields) {
+	// the partition fields of the default spec, or of the replaced Avro manifest, and those of the copied files
+	auto &partition_types = schema.partition_types;
+	auto &spec = options.legacy_spec ? *options.legacy_spec : write.spec;
+	for (auto &field : spec.fields) {
 		try {
 			partition_types[field.field_id] = PartitionResultType(field, write.PartitionSchema());
 		} catch (std::exception &) {
 		}
 	}
-	auto partition = parent_index.find(PARTITION);
-	const ParentColumn *parent_partition =
-	    partition == parent_index.end() ? nullptr : &parent_columns[partition->second];
+	auto parent_partition = source ? source->Find(PARTITION) : nullptr;
 	if (parent_partition && parent_partition->type.GetTypeId() == LogicalTypeId::STRUCT) {
 		for (idx_t i = 0; i < parent_partition->node.children.size(); i++) {
 			auto id = parent_partition->node.children[i].field_id;
@@ -2811,12 +3093,12 @@ void V4ManifestWriter::BuildColumns() {
 			auto name = "r" + std::to_string(field.first);
 			types += (types.empty() ? "" : ", ") + SQLIdentifier(name) + " " + field.second;
 			ids.emplace_back(name, std::to_string(field.first));
-			auto value = parent_partition ? parent_child(PARTITION, field.first) : std::string("NULL");
+			auto value = parent_partition ? child_of(PARTITION, field.first) : std::string("NULL");
 			pack +=
 			    (pack.empty() ? "" : ", ") + SQLIdentifier(name) + " := CAST(" + value + " AS " + field.second + ")";
 		}
-		auto carried = parent_partition ? "CASE WHEN " + parent_column(PARTITION) +
-		                                      " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"
+		auto carried = parent_partition ? "CASE WHEN " + column_of(PARTITION) + " IS NULL THEN NULL ELSE struct_pack(" +
+		                                      pack + ") END"
 		                                : std::string("NULL");
 		columns.push_back({PARTITION, "partition", "STRUCT(" + types + ")", StructFieldIds(PARTITION, ids), carried});
 	}
@@ -2828,34 +3110,44 @@ void V4ManifestWriter::BuildColumns() {
 	                                                                   {TIGHT_STATS, "tight_stats"},
 	                                                                   {COLUMN_FILES, "column_files"}};
 	bool has_key_metadata = false;
-	bool has_deletion_vectors = false;
-	for (auto &column : parent_columns) {
-		if (column.id == DELETION_VECTOR) {
-			has_deletion_vectors = true;
-		}
-		for (auto &field : PASSTHROUGH) {
-			if (column.id != field.first) {
-				continue;
+	bool deletion_vectors = options.deletion_vectors;
+	if (source) {
+		for (auto &column : source->columns) {
+			if (column.id == DELETION_VECTOR) {
+				deletion_vectors = true;
 			}
-			if (field.first == CONTENT_STATS) {
-				std::string type, field_ids;
-				auto carried = ContentStatsColumn(column, type, field_ids);
-				if (carried.empty()) {
-					// Parquet cannot store a struct without fields
+			for (auto &field : PASSTHROUGH) {
+				if (column.id != field.first) {
 					continue;
 				}
-				columns.push_back({field.first, field.second, type, field_ids, carried});
-				continue;
+				if (field.first == CONTENT_STATS) {
+					std::string type, field_ids;
+					auto carried = ContentStatsColumn(column, type, field_ids);
+					if (carried.empty()) {
+						// Parquet cannot store a struct without fields
+						continue;
+					}
+					columns.push_back({field.first, field.second, type, field_ids, carried});
+					continue;
+				}
+				has_key_metadata = has_key_metadata || field.first == KEY_METADATA;
+				auto carried = column_of(field.first);
+				if (field.first == TIGHT_STATS) {
+					// the stats of a modified file are no longer tight
+					carried = "CASE WHEN v.o_untight THEN false ELSE " + carried + " END";
+				}
+				columns.push_back({field.first, field.second, column.type.ToText(), FieldIdsOf(column.node), carried});
 			}
-			has_key_metadata = has_key_metadata || field.first == KEY_METADATA;
-			auto ids = FieldIdsOf(column.node);
-			columns.push_back({field.first, field.second, column.type.ToText(), ids, parent_column(field.first)});
 		}
 	}
-	if (!input.legacy_manifests.empty() && !has_key_metadata) {
+	if (options.legacy_key_metadata && !has_key_metadata) {
 		columns.push_back({KEY_METADATA, "key_metadata", "BLOB", std::to_string(KEY_METADATA), "NULL"});
 	}
-	if (has_deletion_vectors) {
+	if (options.legacy_spec) {
+		columns.push_back({SPLIT_OFFSETS, "split_offsets", "BIGINT[]",
+		                   "{'__duckdb_field_id': " + std::to_string(SPLIT_OFFSETS) + ", 'element': 133}", "NULL"});
+	}
+	if (deletion_vectors) {
 		static constexpr std::pair<int32_t, const char *> DV_FIELDS[] = {
 		    {155, "location"}, {144, "offset"}, {145, "size_in_bytes"}, {156, "cardinality"}, {149, "key_metadata"}};
 		std::vector<std::pair<std::string, std::string>> ids;
@@ -2863,91 +3155,108 @@ void V4ManifestWriter::BuildColumns() {
 		for (auto &field : DV_FIELDS) {
 			ids.emplace_back(field.second, std::to_string(field.first));
 			pack += (pack.empty() ? "" : ", ") + SQLIdentifier(field.second) +
-			        " := " + parent_child(DELETION_VECTOR, field.first);
+			        " := " + child_of(DELETION_VECTOR, field.first);
 		}
-		columns.push_back(
-		    {DELETION_VECTOR, "deletion_vector",
-		     "STRUCT(\"location\" VARCHAR, \"offset\" BIGINT, size_in_bytes BIGINT, cardinality BIGINT, "
-		     "key_metadata BLOB)",
-		     StructFieldIds(DELETION_VECTOR, ids),
-		     "CASE WHEN " + parent_column(DELETION_VECTOR) + " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"});
+		std::string type = "STRUCT(\"location\" VARCHAR, \"offset\" BIGINT, size_in_bytes BIGINT, cardinality BIGINT, "
+		                   "key_metadata BLOB)";
+		auto from_source =
+		    source && source->Find(DELETION_VECTOR)
+		        ? "CASE WHEN " + column_of(DELETION_VECTOR) + " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"
+		        : std::string("NULL");
+		auto carried = "CASE WHEN v.o_dv THEN CAST(struct_pack(\"location\" := v.o_dv_loc, \"offset\" := v.o_dv_off, "
+		               "size_in_bytes := v.o_dv_size, cardinality := v.o_dv_card, key_metadata := NULL::BLOB) AS " +
+		               type + ") ELSE CAST(" + from_source + " AS " + type + ") END";
+		columns.push_back({DELETION_VECTOR, "deletion_vector", type, StructFieldIds(DELETION_VECTOR, ids), carried});
 	}
 
 	// the root's last column: a reference's counts, mapped by field ID, also optional ones of another writer
-	struct InfoField {
-		int32_t id;
-		const char *name;
-		const char *type;
-	};
-	static constexpr InfoField INFO_FIELDS[] = {
-	    {521, "format_version", "INTEGER"},       {504, "added_files_count", "INTEGER"},
-	    {505, "existing_files_count", "INTEGER"}, {525, "modified_files_count", "INTEGER"},
-	    {506, "deleted_files_count", "INTEGER"},  {523, "replaced_files_count", "INTEGER"},
-	    {512, "added_rows_count", "BIGINT"},      {513, "existing_rows_count", "BIGINT"},
-	    {526, "modified_rows_count", "BIGINT"},   {514, "deleted_rows_count", "BIGINT"},
-	    {524, "replaced_rows_count", "BIGINT"},   {516, "min_sequence_number", "BIGINT"}};
 	std::vector<std::pair<std::string, std::string>> ids;
-	std::string types, pack;
+	std::string types, pack, modified;
 	for (auto &field : INFO_FIELDS) {
 		ids.emplace_back(field.name, std::to_string(field.id));
 		types += (types.empty() ? "" : ", ") + std::string(field.name) + " " + field.type;
-		pack += (pack.empty() ? "" : ", ") + std::string(field.name) + " := " + parent_child(MANIFEST_INFO, field.id);
+		pack += (pack.empty() ? "" : ", ") + std::string(field.name) + " := " + child_of(MANIFEST_INFO, field.id);
+		modified += (modified.empty() ? "" : ", ") + std::string(field.name) + " := v." + field.override_name;
 	}
-	auto info = parent_index.find(MANIFEST_INFO);
-	if (info != parent_index.end()) {
-		auto &column = parent_columns[info->second];
-		for (idx_t i = 0; i < column.node.children.size() && i < column.type.GetStructChildCount(); i++) {
-			auto id = column.node.children[i].field_id;
-			bool known = false;
+	auto info = source ? source->Find(MANIFEST_INFO) : nullptr;
+	bool has_dv = options.masks;
+	if (info) {
+		for (auto &child : info->node.children) {
+			has_dv = has_dv || child.field_id == MANIFEST_INFO_DV;
+		}
+	}
+	if (has_dv) {
+		// the union of the positions the root hides of the referenced manifest
+		ids.emplace_back("dv", std::to_string(MANIFEST_INFO_DV));
+		types += ", dv BLOB";
+		pack += ", dv := " + child_of(MANIFEST_INFO, MANIFEST_INFO_DV);
+		modified += ", dv := v.o_idv";
+		schema.info_extras.push_back("dv");
+	}
+	if (info) {
+		for (idx_t i = 0; i < info->node.children.size() && i < info->type.GetStructChildCount(); i++) {
+			auto id = info->node.children[i].field_id;
+			bool known = id == MANIFEST_INFO_DV;
 			for (auto &field : INFO_FIELDS) {
 				known = known || id == field.id;
 			}
 			if (known || !id) {
 				continue;
 			}
-			auto name = *id == 522 ? std::string("dv") : "field_" + std::to_string(*id);
-			ids.emplace_back(name, FieldIdsOf(column.node.children[i]));
-			types += ", " + SQLIdentifier(name) + " " + column.type.GetStructChildType(i).ToText();
-			pack += ", " + SQLIdentifier(name) + " := p." + SQLIdentifier(column.name) + "." +
-			        SQLIdentifier(column.type.GetStructChildName(i));
+			auto name = "field_" + std::to_string(*id);
+			ids.emplace_back(name, FieldIdsOf(info->node.children[i]));
+			types += ", " + SQLIdentifier(name) + " " + info->type.GetStructChildType(i).ToText();
+			auto value = " := p." + SQLIdentifier(info->name) + "." + SQLIdentifier(info->type.GetStructChildName(i));
+			pack += ", " + SQLIdentifier(name) + value;
+			modified += ", " + SQLIdentifier(name) + value;
+			schema.info_extras.push_back(name);
 		}
 	}
-	columns.push_back({MANIFEST_INFO, "manifest_info", "STRUCT(" + types + ")", StructFieldIds(MANIFEST_INFO, ids),
-	                   info == parent_index.end() ? std::string("NULL")
-	                                              : "CASE WHEN " + parent_column(MANIFEST_INFO) +
-	                                                    " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"});
+	auto info_type = "STRUCT(" + types + ")";
+	auto carried_info =
+	    info ? "CASE WHEN " + column_of(MANIFEST_INFO) + " IS NULL THEN NULL ELSE struct_pack(" + pack + ") END"
+	         : std::string("NULL");
+	columns.push_back({MANIFEST_INFO, "manifest_info", info_type, StructFieldIds(MANIFEST_INFO, ids),
+	                   "CASE WHEN v.o_info THEN CAST(struct_pack(" + modified + ") AS " + info_type + ") ELSE CAST(" +
+	                       carried_info + " AS " + info_type + ") END"});
+	return schema;
 }
 
-std::string V4ManifestWriter::TrackingSQL(const ManifestRow &row, bool root) {
-	if (row.kind == ManifestRow::Kind::DATA_FILE) {
-		if (!root) {
-			// a new entry of a leaf inherits its sequence numbers and row IDs from the leaf's reference
-			return "{'status': 1, 'snapshot_id': " + std::to_string(input.snapshot_id) +
-			       ", 'modified_snapshot_id': NULL, 'sequence_number': NULL, 'file_sequence_number': NULL, "
-			       "'first_row_id': NULL, 'snapshot_timestamp': NULL}";
+std::string V4ManifestWriter::TrackingSQL(const ManifestSchema &schema, const ManifestRow &row, bool leaf) {
+	auto &tracking = row.tracking;
+	if (leaf && tracking.status == static_cast<int32_t>(TrackingStatus::ADDED)) {
+		// a new entry of a leaf inherits its sequence numbers and row IDs from the leaf's reference
+		std::string result = "{'status': 1, 'snapshot_id': " + std::to_string(input.snapshot_id) +
+		                     ", 'modified_snapshot_id': NULL, 'sequence_number': NULL, 'file_sequence_number': NULL, "
+		                     "'first_row_id': NULL, 'snapshot_timestamp': NULL";
+		if (schema.masks) {
+			result += ", 'deleted_positions': NULL, 'replaced_positions': NULL";
 		}
-		auto sequence = std::to_string(input.sequence_number);
-		return "{'status': 1, 'snapshot_id': " + std::to_string(input.snapshot_id) +
-		       ", 'modified_snapshot_id': NULL, 'sequence_number': " + sequence +
-		       ", 'file_sequence_number': " + sequence + ", 'first_row_id': " + OptionalSQL(row.first_row_id) +
-		       ", 'snapshot_timestamp': NULL}";
+		return result + "}";
 	}
-	return "{'status': " + std::to_string(row.status) + ", 'snapshot_id': " + OptionalSQL(row.snapshot_id) +
-	       ", 'modified_snapshot_id': NULL, 'sequence_number': " + std::to_string(row.sequence_number) +
-	       ", 'file_sequence_number': " + std::to_string(row.sequence_number) +
-	       ", 'first_row_id': " + OptionalSQL(row.first_row_id) +
-	       ", 'snapshot_timestamp': " + (row.timestamp_ms ? TimestampLiteral(*row.timestamp_ms) : std::string("NULL")) +
-	       "}";
+	std::string result = "{'status': " + std::to_string(tracking.status) +
+	                     ", 'snapshot_id': " + OptionalSQL(tracking.snapshot_id) +
+	                     ", 'modified_snapshot_id': " + OptionalSQL(tracking.modified_snapshot_id) +
+	                     ", 'sequence_number': " + OptionalSQL(tracking.sequence_number) +
+	                     ", 'file_sequence_number': " + OptionalSQL(tracking.file_sequence_number) +
+	                     ", 'first_row_id': " + OptionalSQL(tracking.first_row_id) +
+	                     ", 'snapshot_timestamp': " + TimestampLiteral(tracking.timestamp_us);
+	if (schema.masks) {
+		result += ", 'deleted_positions': " + BlobLiteral(tracking.deleted_positions) +
+		          ", 'replaced_positions': " + BlobLiteral(tracking.replaced_positions);
+	}
+	return result + "}";
 }
 
-std::string V4ManifestWriter::NewRowValue(const ManifestColumn &column, const ManifestRow &row, bool root) {
+std::string V4ManifestWriter::NewRowValue(const ManifestSchema &schema, const ManifestColumn &column,
+                                          const ManifestRow &row, bool leaf) {
 	using namespace tracked_file;
 	bool data = row.kind == ManifestRow::Kind::DATA_FILE;
 	switch (column.id) {
 	case CONTENT_TYPE:
 		return std::to_string(row.content);
 	case TRACKING:
-		return TrackingSQL(row, root);
+		return TrackingSQL(schema, row, leaf);
 	case LOCATION:
 		return SQLString(data ? RelativizeLocation(metadata.location, row.file->path) : row.location);
 	case FILE_FORMAT:
@@ -2965,11 +3274,19 @@ std::string V4ManifestWriter::NewRowValue(const ManifestColumn &column, const Ma
 			return "NULL";
 		}
 		std::string pack;
-		for (auto &field : partition_types) {
+		for (auto &field : schema.partition_types) {
 			std::string value = "NULL";
 			for (auto &entry : row.file->partition) {
-				if (entry.first == field.first && entry.second) {
-					value = SQLString(*entry.second);
+				if (entry.first != field.first || !entry.second) {
+					continue;
+				}
+				auto &text = *entry.second;
+				auto digits = text.find_first_not_of("0123456789", !text.empty() && text[0] == '-' ? 1 : 0);
+				if (field.second == "DATE" && !text.empty() && text != "-" && digits == std::string::npos) {
+					// an Avro manifest stores a day transform as integer days since the epoch
+					value = "(DATE '1970-01-01' + CAST(" + text + " AS INTEGER))";
+				} else {
+					value = SQLString(text);
 				}
 			}
 			pack += (pack.empty() ? "" : ", ") + SQLIdentifier("r" + std::to_string(field.first)) + " := CAST(" +
@@ -2977,62 +3294,135 @@ std::string V4ManifestWriter::NewRowValue(const ManifestColumn &column, const Ma
 		}
 		return "struct_pack(" + pack + ")";
 	}
-	case MANIFEST_INFO: {
-		if (data) {
+	case SPLIT_OFFSETS: {
+		if (!row.split_offsets) {
 			return "NULL";
 		}
-		auto &info = row.info;
-		auto result = "struct_pack(format_version := " + std::to_string(info.format_version) +
-		              ", added_files_count := " + std::to_string(info.added_files) +
-		              ", existing_files_count := " + std::to_string(info.existing_files) +
-		              ", modified_files_count := 0, deleted_files_count := " + std::to_string(info.deleted_files) +
-		              ", replaced_files_count := 0, added_rows_count := " + std::to_string(info.added_rows) +
-		              ", existing_rows_count := " + std::to_string(info.existing_rows) +
-		              ", modified_rows_count := 0, deleted_rows_count := " + std::to_string(info.deleted_rows) +
-		              ", replaced_rows_count := 0, min_sequence_number := " + std::to_string(info.min_sequence_number);
-		// the optional fields another writer added are unset for a new reference
-		auto type = factory.ParseType(column.type);
-		for (idx_t i = 12; i < type.GetStructChildCount(); i++) {
-			result += ", " + SQLIdentifier(type.GetStructChildName(i)) + " := NULL";
+		std::string list;
+		for (auto offset : *row.split_offsets) {
+			list += (list.empty() ? "" : ", ") + std::to_string(offset);
 		}
-		return result + ")";
+		return "[" + list + "]::BIGINT[]";
+	}
+	case TIGHT_STATS:
+		return row.clear_tight_stats ? std::string("false") : std::string("NULL");
+	case DELETION_VECTOR: {
+		if (!row.dv) {
+			return "NULL";
+		}
+		auto &dv = *row.dv;
+		return "struct_pack(\"location\" := " + SQLString(dv.location) +
+		       ", \"offset\" := " + std::to_string(dv.offset) +
+		       "::BIGINT, size_in_bytes := " + std::to_string(dv.size_in_bytes) +
+		       "::BIGINT, cardinality := " + std::to_string(dv.cardinality) + "::BIGINT, key_metadata := NULL::BLOB)";
+	}
+	case MANIFEST_INFO: {
+		if (!row.info) {
+			return "NULL";
+		}
+		auto values = InfoValues(*row.info);
+		std::string result;
+		for (idx_t i = 0; i < values.size(); i++) {
+			result += (result.empty() ? "" : ", ") + std::string(INFO_FIELDS[i].name) + " := " + values[i];
+		}
+		// the optional fields another writer added are unset for a new reference
+		for (auto &extra : schema.info_extras) {
+			result += ", " + SQLIdentifier(extra) +
+			          " := " + (extra == "dv" ? BlobLiteral(EncodedPositions(row.info->dv)) : std::string("NULL"));
+		}
+		return "struct_pack(" + result + ")";
 	}
 	default:
 		return "NULL";
 	}
 }
 
-int64_t V4ManifestWriter::WriteManifest(const std::string &path, const std::vector<const ManifestRow *> &rows,
-                                        bool root) {
+std::string V4ManifestWriter::OverrideTuple(const ManifestRow &row, idx_t ord) {
+	auto &tracking = row.tracking;
+	auto boolean = [](bool value) {
+		return std::string(value ? "true" : "false");
+	};
+	std::vector<std::string> values {std::to_string(row.source_row),
+	                                 std::to_string(ord),
+	                                 std::to_string(tracking.status),
+	                                 boolean(row.explicit_tracking),
+	                                 OptionalSQL(tracking.snapshot_id),
+	                                 OptionalSQL(tracking.modified_snapshot_id),
+	                                 OptionalSQL(tracking.sequence_number),
+	                                 OptionalSQL(tracking.file_sequence_number),
+	                                 OptionalSQL(tracking.first_row_id),
+	                                 TimestampLiteral(tracking.timestamp_us),
+	                                 BlobLiteral(tracking.deleted_positions),
+	                                 BlobLiteral(tracking.replaced_positions),
+	                                 boolean(row.dv.has_value())};
+	if (row.dv) {
+		values.push_back(SQLString(row.dv->location));
+		values.push_back(std::to_string(row.dv->offset));
+		values.push_back(std::to_string(row.dv->size_in_bytes));
+		values.push_back(std::to_string(row.dv->cardinality));
+	} else {
+		values.insert(values.end(), 4, "NULL");
+	}
+	values.push_back(boolean(row.clear_tight_stats));
+	values.push_back(boolean(row.info.has_value()));
+	if (row.info) {
+		for (auto &value : InfoValues(*row.info)) {
+			values.push_back(value);
+		}
+		values.push_back(BlobLiteral(EncodedPositions(row.info->dv)));
+	} else {
+		values.insert(values.end(), 13, "NULL");
+	}
+	std::string result;
+	for (auto &value : values) {
+		result += (result.empty() ? "" : ", ") + value;
+	}
+	return "(" + result + ")";
+}
+
+int64_t V4ManifestWriter::WriteManifest(const std::string &path, const std::vector<const ManifestRow *> &manifest_rows,
+                                        const ManifestSchema &schema, bool leaf) {
+	auto &columns = schema.columns;
 	// a leaf has no manifest_info, which is the root's last column
-	auto column_count = root ? columns.size() : columns.size() - 1;
-	std::string carried_rows, parts;
-	for (idx_t ord = 0; ord < rows.size(); ord++) {
-		auto &row = *rows[ord];
+	auto column_count = leaf ? columns.size() - 1 : columns.size();
+	// the first tuple of the overrides types them, and matches no row
+	std::string overrides, override_names, parts;
+	for (auto &field : OVERRIDE_FIELDS) {
+		auto first = std::string(field.name) == "row_number" || std::string(field.name) == "ord";
+		overrides += (overrides.empty() ? "(" : ", ") + (first ? std::string("-1") : "NULL") + "::" + field.type;
+		override_names += (override_names.empty() ? "" : ", ") + std::string(field.name);
+	}
+	overrides += ")";
+	bool carried = false;
+	for (idx_t ord = 0; ord < manifest_rows.size(); ord++) {
+		auto &row = *manifest_rows[ord];
 		if (row.kind == ManifestRow::Kind::CARRIED) {
-			carried_rows += (carried_rows.empty() ? "" : ", ") + std::string("(") + std::to_string(row.parent_row) +
-			                ", " + std::to_string(ord) + ")";
+			overrides += ", " + OverrideTuple(row, ord);
+			carried = true;
 			continue;
 		}
 		std::string select;
 		for (idx_t i = 0; i < column_count; i++) {
 			auto &column = columns[i];
-			select += "CAST(" + NewRowValue(column, row, root) + " AS " + column.type + ") AS " +
+			select += "CAST(" + NewRowValue(schema, column, row, leaf) + " AS " + column.type + ") AS " +
 			          SQLIdentifier(column.name) + ", ";
 		}
 		parts += (parts.empty() ? "" : " UNION ALL ") + std::string("SELECT ") + select + std::to_string(ord) +
 		         " AS __iceberg_ord";
 	}
-	if (!carried_rows.empty()) {
+	if (carried) {
+		if (!schema.source) {
+			throw InternalException("Iceberg manifest rows were carried without a source manifest");
+		}
 		std::string select;
 		for (idx_t i = 0; i < column_count; i++) {
 			auto &column = columns[i];
 			select += "CAST(" + column.carried + " AS " + column.type + ") AS " + SQLIdentifier(column.name) + ", ";
 		}
 		parts += (parts.empty() ? "" : " UNION ALL ") + std::string("SELECT ") + select +
-		         "v.ord AS __iceberg_ord FROM read_parquet(" + SQLString(*input.parent_root) +
+		         "v.ord AS __iceberg_ord FROM read_parquet(" + SQLString(schema.source->path) +
 		         ", binary_as_string = false, hive_partitioning = false, file_row_number = true) p JOIN (VALUES " +
-		         carried_rows + ") v(row_number, ord) ON p.file_row_number = v.row_number";
+		         overrides + ") v(" + override_names + ") ON p.file_row_number = v.row_number";
 	}
 	std::string field_ids;
 	for (idx_t i = 0; i < column_count; i++) {
@@ -3049,8 +3439,9 @@ int64_t V4ManifestWriter::WriteManifest(const std::string &path, const std::vect
 	return static_cast<int64_t>(context.GetFileSystem().OpenFile(path, {FileFlags::READ}).Size());
 }
 
-ManifestRow V4ManifestWriter::WriteLeaf(const std::vector<const ManifestRow *> &rows, int64_t first_new_row_id) {
-	if (rows.empty() || rows.size() > MUMBLING_MAX_POSITIONS) {
+ManifestRow V4ManifestWriter::WriteLeaf(const std::vector<const ManifestRow *> &leaf_rows, int64_t first_new_row_id,
+                                        const ManifestSchema &schema) {
+	if (leaf_rows.empty() || leaf_rows.size() > MUMBLING_MAX_POSITIONS) {
 		throw InternalException("Iceberg leaf manifest must contain between 1 and " +
 		                        std::to_string(MUMBLING_MAX_POSITIONS) + " entries");
 	}
@@ -3058,43 +3449,391 @@ ManifestRow V4ManifestWriter::WriteLeaf(const std::vector<const ManifestRow *> &
 	ManifestRow ref;
 	ref.kind = ManifestRow::Kind::REFERENCE;
 	ref.content = tracked_file::DATA_MANIFEST;
-	ref.spec_id = rows[0]->spec_id;
-	ref.info.format_version = PARQUET_MANIFEST_FORMAT_VERSION;
-	ref.info.min_sequence_number = rows[0]->sequence_number;
-	for (auto row : rows) {
-		ref.info.min_sequence_number = std::min(ref.info.min_sequence_number, row->sequence_number);
+	ref.spec_id = leaf_rows[0]->spec_id;
+	NewManifestInfo info;
+	info.format_version = PARQUET_MANIFEST_FORMAT_VERSION;
+	info.min_sequence_number = leaf_rows[0]->sequence_number;
+	for (auto row : leaf_rows) {
+		info.min_sequence_number = std::min(info.min_sequence_number, row->sequence_number);
 		if (row->spec_id != ref.spec_id) {
 			ref.spec_id.reset();
 		}
-		bool added = row->kind == ManifestRow::Kind::DATA_FILE;
-		if (added) {
-			ref.info.added_files++;
-			ref.info.added_rows += row->record_count;
-			if (!ref.first_row_id) {
-				ref.first_row_id = row->first_row_id;
-			}
-		} else {
-			ref.info.existing_files++;
-			ref.info.existing_rows += row->record_count;
+		info.CountEntry(row->tracking.status, row->record_count);
+		if (row->tracking.status == static_cast<int32_t>(TrackingStatus::ADDED) && !ref.first_row_id) {
+			ref.first_row_id = row->first_row_id;
 		}
 	}
-	ref.file_size = WriteManifest(path, rows, false);
+	ref.info = info;
+	ref.file_size = WriteManifest(path, leaf_rows, schema, true);
 	ref.file_format = "parquet";
 	ref.location = RelativizeLocation(metadata.location, path);
-	ref.record_count = static_cast<int64_t>(rows.size());
-	ref.status = 1;
-	ref.snapshot_id = input.snapshot_id;
+	ref.record_count = static_cast<int64_t>(leaf_rows.size());
 	ref.sequence_number = input.sequence_number;
 	// a leaf of existing files consumes no new IDs: all of its entries carry explicit identities
 	if (!ref.first_row_id) {
 		ref.first_row_id = first_new_row_id;
 	}
+	ref.tracking.status = static_cast<int32_t>(TrackingStatus::ADDED);
+	ref.tracking.snapshot_id = input.snapshot_id;
+	ref.tracking.sequence_number = input.sequence_number;
+	ref.tracking.file_sequence_number = input.sequence_number;
+	ref.tracking.first_row_id = ref.first_row_id;
 	return ref;
 }
 
+std::optional<IcebergV4DeletionVector>
+V4ManifestWriter::TakeDeletionVector(const std::string &path, int64_t record_count, const TrackedFile *current) {
+	if (delta.deletion_vectors.empty()) {
+		return std::nullopt;
+	}
+	auto entry = delta.deletion_vectors.find(DeletePathKey(path));
+	if (entry == delta.deletion_vectors.end()) {
+		return std::nullopt;
+	}
+	auto &dv = entry->second;
+	bool has_current = current && current->has_deletion_vector;
+	if (dv.cardinality > record_count || dv.cardinality <= (has_current ? current->dv_cardinality : 0)) {
+		throw InvalidConfigurationException("Invalid replacement deletion vector cardinality for '" + path + "'");
+	}
+	if (has_current) {
+		auto old_path = ResolveTableRelativeLocation(input.relative_base, current->dv_location);
+		if (!delta.superseded.erase({DeletePathKey(old_path), current->dv_offset})) {
+			throw InvalidConfigurationException("The previous deletion vector for '" + path + "' was not read");
+		}
+	}
+	auto replacement = std::move(dv);
+	delta.deletion_vectors.erase(entry);
+	return replacement;
+}
+
+std::optional<RowTracking> V4ManifestWriter::ResolveLiveTracking(const ReferenceState &ref, const Tracking &tracking,
+                                                                 int64_t record_count, const std::string &location,
+                                                                 idx_t position, int64_t &next_row_id) {
+	if (!tracking.IsLive()) {
+		return std::nullopt;
+	}
+	RowTracking result;
+	result.status = static_cast<int32_t>(tracking.status);
+	result.snapshot_id = tracking.snapshot_id;
+	result.modified_snapshot_id = tracking.modified_snapshot_id;
+	result.sequence_number = tracking.sequence_number;
+	result.file_sequence_number = tracking.file_sequence_number;
+	result.first_row_id = tracking.first_row_id;
+	result.timestamp_us = tracking.snapshot_timestamp_us;
+	// masked entries still consume the row IDs they inherit
+	if (!result.first_row_id) {
+		result.first_row_id = next_row_id;
+		if (record_count < 0 || record_count > std::numeric_limits<int64_t>::max() - next_row_id) {
+			throw InvalidConfigurationException("Inherited row ID overflows in leaf manifest '" + ref.location + "'");
+		}
+		next_row_id += record_count;
+	}
+	if (ref.info.IsMasked(position)) {
+		return std::nullopt;
+	}
+	if (tracking.status == TrackingStatus::ADDED || tracking.status == TrackingStatus::MODIFIED) {
+		result.sequence_number = result.sequence_number.value_or(ref.sequence_number);
+	}
+	if (tracking.status == TrackingStatus::ADDED) {
+		result.file_sequence_number = result.file_sequence_number.value_or(ref.sequence_number);
+	}
+	if (!result.sequence_number || !result.file_sequence_number) {
+		throw InvalidConfigurationException("Missing sequence number for V4 data file '" + location + "'");
+	}
+	if (!result.snapshot_id) {
+		result.snapshot_id = ref.snapshot_id;
+	}
+	if (!result.timestamp_us) {
+		result.timestamp_us = ref.timestamp_us;
+	}
+	return result;
+}
+
+IcebergManifest V4ManifestWriter::AvroManifest(const ReferenceState &ref, ManifestContent content) {
+	if (ref.legacy) {
+		return *ref.legacy;
+	}
+	IcebergManifest manifest;
+	manifest.manifest_path = ref.path;
+	manifest.content = content;
+	manifest.sequence_number = ref.sequence_number;
+	manifest.min_sequence_number = ref.info.min_sequence_number;
+	manifest.added_snapshot_id = ref.snapshot_id.value_or(0);
+	if (content == ManifestContent::DATA) {
+		manifest.first_row_id = ref.first_row_id;
+	}
+	if (ref.spec_id) {
+		manifest.partition_spec_id = *ref.spec_id;
+	} else {
+		// a reference without a spec takes the one of the manifest's header
+		manifest.partition_spec_id = 0;
+		for (auto &row : FetchAll(connection.Execute("SELECT value::VARCHAR FROM avro_metadata(" + SQLString(ref.path) +
+		                                             ") WHERE key::VARCHAR = 'partition-spec-id'"))) {
+			auto text = row[0].IsNull() ? std::string() : row[0].ToText();
+			if (!text.empty() && text.find_first_not_of("-0123456789") == std::string::npos) {
+				manifest.partition_spec_id = static_cast<int32_t>(std::atoll(text.c_str()));
+			}
+		}
+	}
+	return manifest;
+}
+
+std::vector<IcebergManifestEntry> V4ManifestWriter::ReadAvroEntries(const IcebergManifest &manifest) {
+	if (!input.table) {
+		throw InternalException("A V4 root manifest that changes an Avro manifest was written without its table");
+	}
+	return ReadAvroManifest(context, *input.table, manifest, IcebergOptions(), nullptr, &connection, nullptr);
+}
+
+std::optional<ManifestRow> V4ManifestWriter::UpdateLeafManifest(ReferenceState &ref) {
+	if (!ref.parquet) {
+		return UpdateAvroDataManifest(ref);
+	}
+	auto source = ReadSource(ref.path, false);
+	ManifestSchemaOptions options;
+	options.deletion_vectors = true;
+	// the replacement is a new manifest: written with the current schema, like the root that refers to it
+	auto schema = BuildSchema(source.get(), options);
+	if (!ref.first_row_id) {
+		throw InvalidConfigurationException("Missing first row ID for V4 data manifest '" + ref.location + "'");
+	}
+	auto next_row_id = *ref.first_row_id;
+	auto min_sequence = input.sequence_number;
+	std::vector<uint32_t> replaced;
+	std::deque<ManifestRow> modified;
+	auto &entries = source->parsed.entries;
+	for (idx_t position = 0; position < entries.size(); position++) {
+		auto &file = entries[position];
+		auto tracking =
+		    ResolveLiveTracking(ref, file.tracking, file.record_count, file.location, position, next_row_id);
+		if (!tracking) {
+			continue;
+		}
+		auto dv = TakeDeletionVector(ResolveTableRelativeLocation(input.relative_base, file.location),
+		                             file.record_count, &file);
+		if (!dv) {
+			min_sequence = std::min(min_sequence, *tracking->sequence_number);
+			continue;
+		}
+		if (position >= MUMBLING_MAX_POSITIONS) {
+			throw InvalidConfigurationException("Cannot mask entry " + std::to_string(position) +
+			                                    " of data manifest '" + ref.location + "'");
+		}
+		replaced.push_back(static_cast<uint32_t>(position));
+		ref.info.CountEntry(tracking->status, file.record_count, true);
+		ref.info.CountEntry(static_cast<int32_t>(TrackingStatus::REPLACED), file.record_count);
+		ManifestRow row;
+		row.kind = ManifestRow::Kind::CARRIED;
+		row.source_row = position;
+		row.explicit_tracking = true;
+		row.tracking = *tracking;
+		row.tracking.status = static_cast<int32_t>(TrackingStatus::MODIFIED);
+		row.tracking.modified_snapshot_id = input.snapshot_id;
+		row.dv = std::move(dv);
+		row.clear_tight_stats = true;
+		row.content = tracked_file::DATA;
+		row.record_count = file.record_count;
+		row.spec_id = file.spec_id;
+		row.sequence_number = *tracking->sequence_number;
+		row.first_row_id = tracking->first_row_id;
+		modified.push_back(std::move(row));
+	}
+	if (entries.size() != static_cast<idx_t>(std::max<int64_t>(ref.record_count, 0))) {
+		throw InvalidConfigurationException("Data manifest '" + ref.location +
+		                                    "' entry count does not match its reference");
+	}
+	if (modified.empty()) {
+		return std::nullopt;
+	}
+	MarkManifestModified(ref, min_sequence, std::move(replaced), false);
+	std::vector<const ManifestRow *> leaf_rows;
+	for (auto &row : modified) {
+		leaf_rows.push_back(&row);
+	}
+	return WriteLeaf(leaf_rows, input.first_row_id, schema);
+}
+
+std::optional<ManifestRow> V4ManifestWriter::UpdateAvroDataManifest(ReferenceState &ref) {
+	auto manifest = AvroManifest(ref, ManifestContent::DATA);
+	manifest.first_row_id = ref.first_row_id;
+	auto spec_entry = metadata.partition_specs.find(manifest.partition_spec_id);
+	if (spec_entry == metadata.partition_specs.end()) {
+		throw InvalidConfigurationException("Avro data manifest '" + ref.location + "' references unknown spec_id " +
+		                                    std::to_string(manifest.partition_spec_id));
+	}
+	auto &spec = spec_entry->second;
+	auto entries = ReadAvroEntries(manifest);
+	// Avro bounds are binary and refer to the original file: the replacement omits optional content stats
+	ManifestSchemaOptions options;
+	options.deletion_vectors = true;
+	options.legacy_spec = &spec;
+	auto schema = BuildSchema(nullptr, options);
+	if (!ref.first_row_id) {
+		throw InvalidConfigurationException("Missing first row ID for V4 data manifest '" + ref.location + "'");
+	}
+	auto next_row_id = *ref.first_row_id;
+	auto min_sequence = input.sequence_number;
+	std::vector<uint32_t> replaced;
+	std::deque<ManifestRow> modified;
+	for (idx_t position = 0; position < entries.size(); position++) {
+		auto &entry = entries[position];
+		auto &data = entry.data_file;
+		if (data.content != FileContent::DATA) {
+			throw InvalidConfigurationException("Avro data manifest '" + ref.location + "' contains a delete file");
+		}
+		// the three Avro status codes have the same meaning in V4
+		Tracking tracking;
+		tracking.status = static_cast<TrackingStatus>(entry.status);
+		tracking.snapshot_id = entry.snapshot_id;
+		if (!entry.sequence_number_missing) {
+			tracking.sequence_number = entry.sequence_number;
+		}
+		if (!entry.file_sequence_number_missing) {
+			tracking.file_sequence_number = entry.file_sequence_number;
+		}
+		tracking.first_row_id = data.first_row_id;
+		auto resolved = ResolveLiveTracking(ref, tracking, data.record_count, data.file_path, position, next_row_id);
+		if (!resolved) {
+			continue;
+		}
+		auto dv = TakeDeletionVector(data.file_path, data.record_count, nullptr);
+		if (!dv) {
+			min_sequence = std::min(min_sequence, *resolved->sequence_number);
+			continue;
+		}
+		if (position >= MUMBLING_MAX_POSITIONS) {
+			throw InvalidConfigurationException("Cannot mask entry " + std::to_string(position) +
+			                                    " of data manifest '" + ref.location + "'");
+		}
+		replaced.push_back(static_cast<uint32_t>(position));
+		ref.info.CountEntry(resolved->status, data.record_count, true);
+		ref.info.CountEntry(static_cast<int32_t>(TrackingStatus::REPLACED), data.record_count);
+		IcebergV4DataFile file;
+		file.path = data.file_path;
+		file.file_format = Lower(data.file_format);
+		file.file_size = data.file_size_in_bytes;
+		file.record_count = data.record_count;
+		file.sort_order_id = data.sort_order_id;
+		if (!spec.IsUnpartitioned()) {
+			file.spec_id = spec.spec_id;
+			for (auto &field : spec.fields) {
+				for (auto &value : data.partition) {
+					if (value.first == field.name) {
+						file.partition.emplace_back(field.field_id, value.second);
+					}
+				}
+			}
+		}
+		avro_files.push_back(std::move(file));
+		ManifestRow row;
+		row.kind = ManifestRow::Kind::DATA_FILE;
+		row.file = &avro_files.back();
+		row.tracking = *resolved;
+		row.tracking.status = static_cast<int32_t>(TrackingStatus::MODIFIED);
+		row.tracking.modified_snapshot_id = input.snapshot_id;
+		row.dv = std::move(dv);
+		row.clear_tight_stats = true;
+		if (!data.split_offsets.empty()) {
+			row.split_offsets = data.split_offsets;
+		}
+		row.content = tracked_file::DATA;
+		row.record_count = data.record_count;
+		row.spec_id = row.file->spec_id;
+		row.sequence_number = *resolved->sequence_number;
+		row.first_row_id = resolved->first_row_id;
+		modified.push_back(std::move(row));
+	}
+	if (entries.size() != static_cast<idx_t>(std::max<int64_t>(ref.record_count, 0))) {
+		throw InvalidConfigurationException("Data manifest '" + ref.location +
+		                                    "' entry count does not match its reference");
+	}
+	if (modified.empty()) {
+		return std::nullopt;
+	}
+	MarkManifestModified(ref, min_sequence, std::move(replaced), false);
+	std::vector<const ManifestRow *> leaf_rows;
+	for (auto &row : modified) {
+		leaf_rows.push_back(&row);
+	}
+	return WriteLeaf(leaf_rows, input.first_row_id, schema);
+}
+
+bool V4ManifestWriter::UpdateDeleteManifest(ReferenceState &ref) {
+	auto &info = ref.info;
+	if (delta.superseded.empty() || (!info.added_files && !info.existing_files)) {
+		return false;
+	}
+	auto entries = ReadAvroEntries(AvroManifest(ref, ManifestContent::DELETES));
+	auto min_sequence = input.sequence_number;
+	std::vector<uint32_t> deleted;
+	for (idx_t position = 0; position < entries.size(); position++) {
+		auto &entry = entries[position];
+		if (entry.status == EntryStatus::DELETED || info.IsMasked(position)) {
+			continue;
+		}
+		auto &file = entry.data_file;
+		if (file.content != FileContent::POSITION_DELETES ||
+		    !delta.superseded.erase({DeletePathKey(file.file_path), file.content_offset})) {
+			min_sequence = std::min(min_sequence, entry.sequence_number);
+			continue;
+		}
+		if (position >= MUMBLING_MAX_POSITIONS) {
+			throw InvalidConfigurationException("Cannot mask entry " + std::to_string(position) +
+			                                    " of delete manifest '" + ref.location + "'");
+		}
+		deleted.push_back(static_cast<uint32_t>(position));
+		info.CountEntry(static_cast<int32_t>(entry.status), file.record_count, true);
+		info.CountEntry(static_cast<int32_t>(TrackingStatus::DELETED), file.record_count);
+	}
+	if (deleted.empty()) {
+		return false;
+	}
+	MarkManifestModified(ref, min_sequence, std::move(deleted), true);
+	return true;
+}
+
+void V4ManifestWriter::CarryReference(ManifestRow row, ReferenceState &ref) {
+	if (delta.updated_leaves && !delta.updated_leaves->count(DeletePathKey(ref.path))) {
+		root.push_back(&AddRow(std::move(row)));
+		return;
+	}
+	bool modified = false;
+	if (row.content == tracked_file::DATA_MANIFEST) {
+		if (!delta.deletion_vectors.empty()) {
+			auto replacement = UpdateLeafManifest(ref);
+			if (replacement) {
+				root.push_back(&AddRow(std::move(*replacement)));
+				modified = true;
+			}
+		}
+	} else {
+		modified = UpdateDeleteManifest(ref);
+	}
+	if (modified) {
+		row.info = ref.info;
+		row.clear_tight_stats = true;
+		row.tracking.status = static_cast<int32_t>(TrackingStatus::MODIFIED);
+		row.tracking.modified_snapshot_id = input.snapshot_id;
+		row.tracking.deleted_positions = EncodedPositions(ref.deleted);
+		row.tracking.replaced_positions = EncodedPositions(ref.replaced);
+	}
+	root.push_back(&AddRow(std::move(row)));
+}
+
 IcebergV4RootWritten V4ManifestWriter::Write() {
-	ReadParent();
-	BuildColumns();
+	std::optional<int64_t> parent_timestamp_us;
+	if (input.parent_timestamp_ms) {
+		parent_timestamp_us = *input.parent_timestamp_ms * 1000;
+	}
+	if (input.parent_root) {
+		parent = ReadSource(*input.parent_root, true);
+	}
+	ManifestSchemaOptions options;
+	options.legacy_key_metadata = !input.legacy_manifests.empty();
+	options.deletion_vectors = !delta.deletion_vectors.empty();
+	options.masks = options.deletion_vectors && (!delta.updated_leaves || !delta.updated_leaves->empty());
+	options.default_timestamp_us = parent_timestamp_us;
+	root_schema = BuildSchema(parent.get(), options);
 	auto fs = context.GetFileSystem();
 	if (!fs.IsRemote(input.metadata_directory) && !fs.Exists(input.metadata_directory)) {
 		CreateMissingParents(fs, input.metadata_directory);
@@ -3103,18 +3842,14 @@ IcebergV4RootWritten V4ManifestWriter::Write() {
 	auto max_inline = input.max_inlined_data_files;
 	const idx_t group_size = max_inline ? max_inline : DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES;
 	const auto first_new_id = input.files.empty() ? input.first_row_id : input.files.front().first_row_id;
-	// rows are kept by address: reserve them all
-	std::vector<ManifestRow> rows;
-	rows.reserve(parent.entries.size() * 2 + input.legacy_manifests.size() + input.files.size() * 2 + 1);
-	std::vector<const ManifestRow *> root, pending;
+	std::vector<const ManifestRow *> pending;
 	auto flush_leaves = [&]() {
 		for (idx_t start = 0; start < pending.size();) {
 			// every physical entry must be addressable by a future manifest DV
 			auto count = std::min<idx_t>(pending.size() - start, MUMBLING_MAX_POSITIONS);
 			std::vector<const ManifestRow *> leaf(pending.begin() + static_cast<std::ptrdiff_t>(start),
 			                                      pending.begin() + static_cast<std::ptrdiff_t>(start + count));
-			rows.push_back(WriteLeaf(leaf, first_new_id));
-			root.push_back(&rows.back());
+			root.push_back(&AddRow(WriteLeaf(leaf, first_new_id, root_schema)));
 			start += count;
 		}
 		pending.clear();
@@ -3125,24 +3860,56 @@ IcebergV4RootWritten V4ManifestWriter::Write() {
 		}
 		pending.push_back(&row);
 	};
-	for (idx_t i = 0; i < parent.entries.size(); i++) {
-		auto &entry = parent.entries[i];
-		if (!entry.tracking.IsLive()) {
-			continue;
-		}
-		ManifestRow row;
-		row.kind = ManifestRow::Kind::CARRIED;
-		row.parent_row = i;
-		row.content = entry.content;
-		row.record_count = entry.record_count;
-		row.spec_id = entry.spec_id;
-		row.sequence_number = entry.tracking.sequence_number.value_or(0);
-		row.first_row_id = entry.tracking.first_row_id;
-		rows.push_back(row);
-		if (entry.content == tracked_file::DATA) {
-			append_data(rows.back());
-		} else {
-			root.push_back(&rows.back());
+	if (parent) {
+		auto &entries = parent->parsed.entries;
+		for (idx_t i = 0; i < entries.size(); i++) {
+			auto &entry = entries[i];
+			if (!entry.tracking.IsLive()) {
+				continue;
+			}
+			ManifestRow row;
+			row.kind = ManifestRow::Kind::CARRIED;
+			row.source_row = i;
+			row.content = entry.content;
+			row.record_count = entry.record_count;
+			row.spec_id = entry.spec_id;
+			row.sequence_number = entry.tracking.sequence_number.value_or(0);
+			row.first_row_id = entry.tracking.first_row_id;
+			if (entry.content == tracked_file::DATA) {
+				auto dv = TakeDeletionVector(ResolveTableRelativeLocation(input.relative_base, entry.location),
+				                             entry.record_count, &entry);
+				if (dv) {
+					// the version the vector replaces stays, as REPLACED by this snapshot
+					auto replaced = row;
+					replaced.tracking.status = static_cast<int32_t>(TrackingStatus::REPLACED);
+					replaced.tracking.snapshot_id = input.snapshot_id;
+					root.push_back(&AddRow(std::move(replaced)));
+					row.tracking.status = static_cast<int32_t>(TrackingStatus::MODIFIED);
+					row.tracking.modified_snapshot_id = input.snapshot_id;
+					row.dv = std::move(dv);
+					row.clear_tight_stats = true;
+				}
+				auto &added = AddRow(std::move(row));
+				if (delta.delete_operation) {
+					root.push_back(&added);
+				} else {
+					append_data(added);
+				}
+				continue;
+			}
+			ReferenceState ref;
+			ref.location = entry.location;
+			ref.path = ResolveTableRelativeLocation(input.relative_base, entry.location);
+			ref.parquet = entry.parquet_target;
+			ref.record_count = entry.record_count;
+			ref.spec_id = entry.spec_id;
+			ref.sequence_number = entry.tracking.sequence_number.value_or(0);
+			ref.snapshot_id = entry.tracking.snapshot_id;
+			ref.first_row_id = entry.tracking.first_row_id;
+			ref.timestamp_us =
+			    entry.tracking.snapshot_timestamp_us ? entry.tracking.snapshot_timestamp_us : parent_timestamp_us;
+			ref.info = ToNewManifestInfo(entry.manifest_info);
+			CarryReference(std::move(row), ref);
 		}
 	}
 	for (auto &manifest : input.legacy_manifests) {
@@ -3168,24 +3935,47 @@ IcebergV4RootWritten V4ManifestWriter::Write() {
 		}
 		row.record_count = *manifest.added_files_count + *manifest.existing_files_count + *manifest.deleted_files_count;
 		row.spec_id = manifest.partition_spec_id;
-		row.status = 0;
-		row.snapshot_id = manifest.added_snapshot_id;
 		row.sequence_number = manifest.sequence_number;
+		row.tracking.status = static_cast<int32_t>(TrackingStatus::EXISTING);
+		row.tracking.snapshot_id = manifest.added_snapshot_id;
+		row.tracking.sequence_number = manifest.sequence_number;
+		row.tracking.file_sequence_number = manifest.sequence_number;
 		if (data) {
 			row.first_row_id = manifest.first_row_id;
+			row.tracking.first_row_id = manifest.first_row_id;
 		}
 		// pre-v4 manifests have no tracking timestamp: Iceberg uses the parent snapshot's commit time on upgrade
-		row.timestamp_ms = input.parent_timestamp_ms;
-		row.info.format_version = AVRO_MANIFEST_INFO_FORMAT_VERSION;
-		row.info.added_files = *manifest.added_files_count;
-		row.info.existing_files = *manifest.existing_files_count;
-		row.info.deleted_files = *manifest.deleted_files_count;
-		row.info.added_rows = *manifest.added_rows_count;
-		row.info.existing_rows = *manifest.existing_rows_count;
-		row.info.deleted_rows = *manifest.deleted_rows_count;
-		row.info.min_sequence_number = manifest.min_sequence_number;
-		rows.push_back(std::move(row));
-		root.push_back(&rows.back());
+		row.tracking.timestamp_us = parent_timestamp_us;
+		NewManifestInfo info;
+		info.format_version = AVRO_MANIFEST_INFO_FORMAT_VERSION;
+		info.added_files = static_cast<int32_t>(*manifest.added_files_count);
+		info.existing_files = static_cast<int32_t>(*manifest.existing_files_count);
+		info.deleted_files = static_cast<int32_t>(*manifest.deleted_files_count);
+		info.added_rows = *manifest.added_rows_count;
+		info.existing_rows = *manifest.existing_rows_count;
+		info.deleted_rows = *manifest.deleted_rows_count;
+		info.min_sequence_number = manifest.min_sequence_number;
+		row.info = info;
+		ReferenceState ref;
+		ref.location = row.location;
+		ref.path = manifest.manifest_path;
+		ref.record_count = row.record_count;
+		ref.spec_id = manifest.partition_spec_id;
+		ref.sequence_number = manifest.sequence_number;
+		ref.snapshot_id = manifest.added_snapshot_id;
+		ref.first_row_id = row.first_row_id;
+		ref.timestamp_us = parent_timestamp_us;
+		ref.legacy = &manifest;
+		ref.info = info;
+		CarryReference(std::move(row), ref);
+	}
+	if (!delta.deletion_vectors.empty()) {
+		throw InvalidConfigurationException("Could not find a live V4 manifest entry for the new deletion vector on '" +
+		                                    delta.deletion_vectors.begin()->first + "'");
+	}
+	if (!delta.superseded.empty()) {
+		throw InvalidConfigurationException("Could not find a live V4 manifest entry for superseded delete file '" +
+		                                    delta.superseded.begin()->first + "'");
 	}
 	for (auto &file : input.files) {
 		ManifestRow row;
@@ -3196,8 +3986,12 @@ IcebergV4RootWritten V4ManifestWriter::Write() {
 		row.spec_id = file.spec_id;
 		row.sequence_number = input.sequence_number;
 		row.first_row_id = file.first_row_id;
-		rows.push_back(row);
-		append_data(rows.back());
+		row.tracking.status = static_cast<int32_t>(TrackingStatus::ADDED);
+		row.tracking.snapshot_id = input.snapshot_id;
+		row.tracking.sequence_number = input.sequence_number;
+		row.tracking.file_sequence_number = input.sequence_number;
+		row.tracking.first_row_id = file.first_row_id;
+		append_data(AddRow(std::move(row)));
 	}
 	if (max_inline == 0) {
 		flush_leaves();
@@ -3207,7 +4001,7 @@ IcebergV4RootWritten V4ManifestWriter::Write() {
 	IcebergV4RootWritten result;
 	result.path = JoinPath(input.metadata_directory,
 	                       "snap-" + std::to_string(input.snapshot_id) + "-" + GenerateUUID() + ".parquet");
-	result.size = WriteManifest(result.path, root, true);
+	result.size = WriteManifest(result.path, root, root_schema, false);
 	return result;
 }
 
