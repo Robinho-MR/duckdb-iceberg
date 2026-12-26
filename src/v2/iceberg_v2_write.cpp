@@ -1558,12 +1558,13 @@ std::string ManifestCopyOptions(const IcebergTableWrite &table, bool deletes) {
 static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSummary> &summaries);
 
 //! `previous_positions`: the position of each manifest in the manifest list of the snapshot before.
-//! `previous_source`: the relation the rows of that list are read from, read_avro of `previous_list` when empty
+//! `previous_columns`: the columns of that list. `previous_source`: the relation its rows are read from, read_avro of
+//! `previous_list` when empty
 std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<IcebergWrittenManifest> &manifests,
                               const std::string &previous_list, const std::set<std::string> &replaced,
                               const std::optional<std::map<std::string, int64_t>> &previous_row_ids,
                               const std::map<std::string, int64_t> &previous_positions,
-                              const std::string &previous_source = "") {
+                              const std::set<std::string> &previous_columns, const std::string &previous_source = "") {
 	std::string rows;
 	if (!previous_list.empty()) {
 		// the manifests of the snapshot before stay in the new one
@@ -1594,34 +1595,50 @@ std::string ManifestListQuery(const IcebergTableWrite &table, const std::vector<
 					for (auto &row_id : *previous_row_ids) {
 						cases += " WHEN " + SQLString(row_id.first) + " THEN " + std::to_string(row_id.second);
 					}
-					rows += ", " + (cases.empty() ? std::string("NULL") : "CASE manifest_path" + cases + " END") +
+					rows += ", " + (cases.empty() ? std::string("NULL") : "CASE l.manifest_path" + cases + " END") +
 					        "::BIGINT AS first_row_id";
 					continue;
 				}
 			}
 			auto name = SQLIdentifier(column.first);
-			rows += (rows.empty() ? "SELECT " : ", ") + std::string("CAST(") + name + " AS " + column.second + ") AS " +
-			        name;
+			// a field the list omits is read as the original reads it (storage/metadata/avro/
+			// iceberg_manifest_list_reader.cpp:123-134): a v1 list has DATA content and sequence numbers 0, and an
+			// optional field is NULL. It is selected from the list, qualified, so that it never names its own alias.
+			std::string value = "l." + name;
+			if (!previous_columns.count(column.first)) {
+				auto v1_default = std::string(column.first) == "content" ||
+				                  std::string(column.first) == "sequence_number" ||
+				                  std::string(column.first) == "min_sequence_number";
+				value = v1_default ? "0" : "NULL";
+			}
+			rows += (rows.empty() ? "SELECT " : ", ") + std::string("CAST(") + value + " AS " + column.second +
+			        ") AS " + name;
 		}
 		std::string positions;
 		for (auto &entry : previous_positions) {
 			positions += " WHEN " + SQLString(entry.first) + " THEN " + std::to_string(entry.second);
 		}
 		rows += ", 0 AS __list_part, " +
-		        (positions.empty() ? std::string("NULL") : "CASE manifest_path" + positions + " END") +
+		        (positions.empty() ? std::string("NULL") : "CASE l.manifest_path" + positions + " END") +
 		        "::BIGINT AS __list_position FROM " +
-		        (previous_source.empty() ? "read_avro(" + SQLString(previous_list) + ")" : previous_source);
+		        (previous_source.empty() ? "read_avro(" + SQLString(previous_list) + ")" : previous_source) + " l";
+		std::string conditions;
 		if (!replaced.empty()) {
 			std::string paths;
 			for (auto &path : replaced) {
 				paths += (paths.empty() ? "" : ", ") + SQLString(path);
 			}
-			rows += " WHERE manifest_path NOT IN (" + paths + ")";
+			conditions = "l.manifest_path NOT IN (" + paths + ")";
 		}
 		// as Iceberg Java, a manifest whose files earlier snapshots all deleted is not carried forward: the snapshot
 		// that deleted them still lists it. Manifests with unknown counts stay.
-		rows += std::string(replaced.empty() ? " WHERE " : " AND ") +
-		        "coalesce(added_files_count <> 0 OR existing_files_count <> 0, true)";
+		if (previous_columns.count("added_files_count") && previous_columns.count("existing_files_count")) {
+			conditions += std::string(conditions.empty() ? "" : " AND ") +
+			              "coalesce(l.added_files_count <> 0 OR l.existing_files_count <> 0, true)";
+		}
+		if (!conditions.empty()) {
+			rows += " WHERE " + conditions;
+		}
 	}
 	int64_t position = 0;
 	for (auto &manifest : manifests) {
@@ -1937,8 +1954,17 @@ WriteManifestList(Connection &connection, const IcebergTableWrite &table,
 			previous_positions.emplace(GetText(row[0]), static_cast<int64_t>(previous_positions.size()));
 		}
 	}
+	std::set<std::string> previous_columns;
+	if (previous_rows) {
+		previous_columns.insert(previous_rows->names.begin(), previous_rows->names.end());
+	} else if (!previous_list.empty()) {
+		for (auto &row : FetchAll(connection.Execute("SELECT column_name FROM (DESCRIBE SELECT * FROM read_avro(" +
+		                                             SQLString(previous_list) + "))"))) {
+			previous_columns.insert(GetText(row[0]));
+		}
+	}
 	auto query = ManifestListQuery(table, manifests, previous_list, replaced, previous_row_ids, previous_positions,
-	                               previous_rows ? PREVIOUS_LIST : "");
+	                               previous_columns, previous_rows ? PREVIOUS_LIST : "");
 	auto &factory = connection.GetFactory();
 	std::optional<ColumnDataCollection> previous;
 	if (previous_rows) {
