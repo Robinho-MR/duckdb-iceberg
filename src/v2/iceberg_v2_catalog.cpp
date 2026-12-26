@@ -893,8 +893,6 @@ public:
 	std::mutex update_lock;
 	//! The state of the tables the transaction used, by namespace and name; null when there is no such table
 	std::map<TableKey, std::shared_ptr<LoadedTable>> tables;
-	//! The catalog's error response for a table `tables` holds as missing
-	std::map<TableKey, std::string> missing_errors;
 	//! What the transaction changes: updates of tables, or the drop or rename of one table
 	Change change = Change::NONE;
 	std::map<TableKey, PendingTable> pending;
@@ -2134,11 +2132,6 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
-	if (response.missing) {
-		transaction.missing_errors[key] = response.missing_error;
-	} else {
-		transaction.missing_errors.erase(key);
-	}
 	transaction.first_load_statement.emplace(key, counter.count.load());
 	return result;
 }
@@ -7429,8 +7422,9 @@ std::vector<std::string> QualifyName(Context &context, std::vector<std::string> 
 }
 
 //! The table `database.schema.table` of an attached Iceberg catalog, or of a schema `database.schema`; nullopt when
-//! the name has too few components or names no attached Iceberg catalog
-std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table) {
+//! the name has too few components or names no attached Iceberg catalog. Without `load`, a table is only named.
+std::optional<CatalogObject> FindCatalogObject(Context &context, const std::string &name, bool table,
+                                               bool load = true) {
 	auto parsed = ParseQualifiedName(name);
 	// as the original, a shorter name that looks like a path, or is an existing file or directory, stays a table
 	// location: a path is not looked up in the file system
@@ -7458,7 +7452,9 @@ std::optional<CatalogObject> FindCatalogObject(Context &context, const std::stri
 	result.schema = &result.database->GetSchemaEntry(NameLevels(*result.database, parts, parts.size() - table));
 	if (table) {
 		result.name = parts.back();
-		result.loaded = result.database->LoadTable(context, *result.transaction, *result.schema, result.name);
+		if (load) {
+			result.loaded = result.database->LoadTable(context, *result.transaction, *result.schema, result.name);
+		}
 	}
 	return result;
 }
@@ -9195,13 +9191,17 @@ struct OrphanScanner {
 	std::map<std::string, OrphanCandidate> delete_candidates;
 };
 
-//! A fresh load of a table from the catalog, outside the transaction's view
+//! A fresh load of a table from the catalog, outside the transaction's view; as the original, the catalog's error
+//! response for a missing table is the error
 std::shared_ptr<LoadedTable> LoadCommittedTable(Context &context, const CatalogObject &object) {
 	auto &database = *object.database;
 	auto response =
 	    Request(context, database.options,
 	            database.Url("namespaces/" + object.schema->encoded + "/tables/" + UrlEncode(object.name)), true, true);
 	if (response.missing) {
+		if (!response.missing_error.empty()) {
+			throw HTTPException(response.missing_error);
+		}
 		throw CatalogError("Table with name " + object.name + " does not exist!");
 	}
 	return database.ParseLoadResult(context, response.body, object.name);
@@ -9301,30 +9301,16 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 		return result;
 	}
 	RequireIcebergDatabase(context, input.database, REMOVE_ORPHAN_FILES_NAME);
-	auto object = FindCatalogObject(context, input.name, true);
+	// as the original, the name resolves without a request, and the cleanup loads the table once
+	auto object = FindCatalogObject(context, input.name, true, false);
 	if (!object) {
-		throw CatalogError("Table with name " + input.name + " does not exist!");
-	}
-	if (!object->loaded) {
-		// as the original, which loads the table by its id: the catalog's error response is the error
-		std::string error;
-		{
-			auto &transaction = *object->transaction;
-			std::lock_guard<std::mutex> guard(transaction.lock);
-			auto entry = transaction.missing_errors.find(TableKey(object->schema->encoded, object->name));
-			if (entry != transaction.missing_errors.end()) {
-				error = entry->second;
-			}
-		}
-		if (!error.empty()) {
-			throw HTTPException(error);
-		}
 		throw CatalogError("Table with name " + input.name + " does not exist!");
 	}
 	auto &transaction = *object->transaction;
 	// cleanup is serialized with the other maintenance functions of the statement
 	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
 	auto key = TableKey(object->schema->encoded, object->name);
+	std::shared_ptr<LoadedTable> expected;
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		if (transaction.pending.count(key) || transaction.removed.count(key)) {
@@ -9332,18 +9318,22 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 			                       " requires an unmodified catalog table; use a new transaction for '" + object->name +
 			                       "'");
 		}
+		// a table the transaction loaded before keeps its identity
+		auto entry = transaction.tables.find(key);
+		if (entry != transaction.tables.end()) {
+			expected = entry->second;
+		}
 	}
-	auto expected = object->loaded;
-	auto load_table = [&](const LoadedTable &expect) {
+	auto load_table = [&](const LoadedTable *expect) {
 		auto loaded = LoadCommittedTable(context, *object);
 		auto &metadata = loaded->table.metadata;
-		if (metadata.table_uuid.empty() || metadata.table_uuid != expect.table.metadata.table_uuid ||
-		    metadata.location != expect.table.metadata.location) {
+		if (expect && (metadata.table_uuid.empty() || metadata.table_uuid != expect->table.metadata.table_uuid ||
+		               metadata.location != expect->table.metadata.location)) {
 			throw TransactionError(OrphanError("table identity or location changed during orphan scanning"));
 		}
 		return loaded;
 	};
-	auto response = load_table(*expected);
+	auto response = load_table(expected.get());
 	auto &catalog_metadata = response->table.metadata;
 	ReferencedFileCollector::ValidateOrphanScanMetadata(catalog_metadata);
 	if (!OrphanGCEnabled(catalog_metadata)) {
@@ -9398,7 +9388,7 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 		return result;
 	}
 	// appends publish new files within the retention period: protect what the head of the table names now
-	auto refreshed = load_table(*response);
+	auto refreshed = load_table(response.get());
 	if (refreshed->metadata_location.empty()) {
 		result.error_code = "MISSING_METADATA_LOCATION";
 		return result;
