@@ -769,6 +769,10 @@ struct StagedSnapshot {
 	bool replace_partitions = false;
 	//! The format version of the table the snapshot was staged on: from v3 on, its commit assigns row lineage
 	int32_t format_version = 0;
+	//! V4: the data files the snapshot adds, which each attempt writes into a new root manifest
+	std::vector<IcebergV4DataFile> v4_files;
+	//! V4: the root manifest and the leaves the last attempt wrote
+	std::vector<std::string> v4_written;
 };
 
 //! The changes a transaction commits to a table: the requirements of the state it started from, and the updates
@@ -874,6 +878,18 @@ public:
 				files.push_back(path);
 			}
 		}
+	}
+	//! Records `added` in place of `removed`, files of an attempt a retry staged again
+	void ReplaceWrittenFiles(const TableKey &key, const std::vector<std::string> &removed,
+	                         const std::vector<std::string> &added) {
+		{
+			std::lock_guard<std::mutex> guard(written_lock);
+			auto &files = written_files[key];
+			for (auto &path : removed) {
+				files.erase(std::remove(files.begin(), files.end(), path), files.end());
+			}
+		}
+		AddWrittenFiles(key, added);
 	}
 	//! `rejected`: the commit failed with a known outcome, so the catalog references none of the files
 	void CleanupWrittenFiles(Context &context, bool rejected = false);
@@ -2916,10 +2932,12 @@ IcebergTableWrite TableWrite(const IcebergTableMetadata &metadata) {
 	return result;
 }
 
+//! As the original's GetDataPath: on v4 a relative write.data.path is below the table location
 std::string DataDirectory(const IcebergTableMetadata &metadata) {
 	auto entry = metadata.properties.find("write.data.path");
 	if (entry != metadata.properties.end()) {
-		return entry->second;
+		return metadata.format_version >= 4 ? ResolveTableRelativeLocation(metadata.location, entry->second)
+		                                    : entry->second;
 	}
 	return JoinPath(metadata.location, "data");
 }
@@ -2928,9 +2946,18 @@ std::string DataDirectory(const IcebergTableMetadata &metadata) {
 std::string MetadataDirectory(const IcebergTableMetadata &metadata) {
 	auto entry = metadata.properties.find("write.metadata.path");
 	if (entry != metadata.properties.end()) {
-		return entry->second;
+		return metadata.format_version >= 4 ? ResolveTableRelativeLocation(metadata.location, entry->second)
+		                                    : entry->second;
 	}
 	return JoinPath(metadata.location, "metadata");
+}
+
+//! As upstream's RequireWritableVersion: the operations a format version is written by
+void RequireWritableVersion(const IcebergTableMetadata &metadata, int32_t max_version = MAX_ICEBERG_FORMAT_VERSION) {
+	if (metadata.format_version > max_version) {
+		throw NotImplementedException("This operation is not supported for Iceberg format-version " +
+		                              std::to_string(metadata.format_version) + " tables");
+	}
 }
 
 void CheckWritable(const IcebergTableMetadata &metadata, const std::string &name) {
@@ -2960,8 +2987,8 @@ std::string ClientSortOrderJSON(Context &context, const std::vector<std::string>
 int32_t DefaultFormatVersion(Context &context) {
 	auto rows = QueryInTransaction(context, "SELECT current_setting('iceberg_default_format_version')");
 	auto version = rows.empty() ? 2 : GetInt(rows[0][0], 2);
-	if (version != 2 && version != 3) {
-		throw InvalidInputException("iceberg_default_format_version must be 2 or 3, got " + std::to_string(version));
+	if (version < 2 || version > MAX_ICEBERG_APPEND_VERSION) {
+		throw InvalidInputException("iceberg_default_format_version must be 2, 3 or 4, got " + std::to_string(version));
 	}
 	return static_cast<int32_t>(version);
 }
@@ -3074,9 +3101,9 @@ CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<s
 			if (version < 1) {
 				throw InvalidInputException("The lowest supported iceberg version is 1!");
 			}
-			if (version > MAX_ICEBERG_FORMAT_VERSION) {
+			if (version > MAX_ICEBERG_APPEND_VERSION) {
 				throw InvalidInputException("The highest supported iceberg version is " +
-				                            std::to_string(MAX_ICEBERG_FORMAT_VERSION) + "!");
+				                            std::to_string(MAX_ICEBERG_APPEND_VERSION) + "!");
 			}
 			result.format_version = version;
 			continue;
@@ -4332,6 +4359,7 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 	CheckWritable(metadata, name);
 	auto write = TableWrite(metadata);
 	if (input.IsOverwrite()) {
+		RequireWritableVersion(metadata);
 		// checked as the original checks it, so that EXPLAIN reports it too
 		auto clause = ResolveOverwriteClause(input, write, name);
 		if (!clause.static_values.empty() && !DynamicOverwrite(input.GetContext())) {
@@ -4395,6 +4423,7 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	if (input.GetKind() != Modification::INSERT_ROWS) {
 		auto &metadata = loaded->table.metadata;
 		CheckWritable(metadata, name);
+		RequireWritableVersion(metadata);
 		// The actions of a MERGE INTO follow write.merge.mode instead of the modes of the statements they are.
 		auto merge = input.GetStatementType() == StatementType::MERGE_INTO;
 		auto mode_property = merge                                          ? "write.merge.mode"
@@ -4431,6 +4460,7 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 	}
 	auto &metadata = loaded->table.metadata;
 	CheckWritable(metadata, name);
+	RequireWritableVersion(metadata, MAX_ICEBERG_APPEND_VERSION);
 	// a CREATE TABLE ... AS learns the location and the field ids once the
 	// catalog created the table
 	auto &factory = input.GetContext().GetFactory();
@@ -4492,22 +4522,63 @@ void IcebergRestTable::StageUpdates(IcebergRestTransaction &transaction, const s
 //! and returns the requirement on that snapshot and the updates that add the new one. Reads `previous_rows`, the rows
 //! of the manifest list of the current snapshot, instead when given, and sets `written_rows` to the rows it writes.
 std::pair<std::string, std::vector<std::string>>
-SnapshotUpdates(Connection &connection, const std::string &name, const IcebergTableMetadata &metadata,
+SnapshotUpdates(Context &context, Connection &connection, const std::string &name, const IcebergResolvedTable &table,
                 StagedSnapshot &staged, const IcebergNamedRows *previous_rows = nullptr,
                 std::shared_ptr<const IcebergNamedRows> *written_rows = nullptr) {
+	auto &metadata = table.metadata;
 	auto write = TableWrite(metadata);
+	auto v4 = write.format_version >= 4;
 	const IcebergSnapshot *current =
 	    metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
-	if (current && current->manifest_list.empty()) {
+	if (current && current->manifest_list.empty() && !(v4 && current->root_manifest)) {
 		throw NotImplementedException("Changing the Iceberg table '" + name +
 		                              "', whose snapshot has no manifest list, is not supported");
 	}
+	if (current && current->root_manifest && current->root_key_id) {
+		throw NotImplementedException("Encrypted Iceberg root manifests are not supported");
+	}
 	auto sequence_number = metadata.last_sequence_number + 1;
 	auto first_row_id = metadata.next_row_id.value_or(0);
+	if (v4 && first_row_id < 0) {
+		throw InvalidConfigurationException("Iceberg next-row-id cannot be negative");
+	}
 	auto next_row_id = first_row_id;
+	auto add_row_ids = [](int64_t first, int64_t count) {
+		if (first < 0 || count < 0 || first > std::numeric_limits<int64_t>::max() - count) {
+			throw InvalidConfigurationException("Iceberg row ID allocation exceeds the nonnegative BIGINT range");
+		}
+		return first + count;
+	};
+	// V4: the manifests of a pre-V4 parent, which the first root refers to, get their row ids first, as upstream's
+	// IcebergRowIdAllocator assigns them, then the new files
+	std::vector<IcebergManifest> legacy_manifests;
+	if (v4) {
+		if (!staged.manifests.empty()) {
+			throw NotImplementedException("Unsupported snapshot operation for Iceberg V4");
+		}
+		if (current && !current->root_manifest) {
+			legacy_manifests = ReadSnapshotManifestList(context, table, *current, IcebergOptions());
+			for (auto &manifest : legacy_manifests) {
+				if (manifest.content != ManifestContent::DATA) {
+					continue;
+				}
+				if (!manifest.added_rows_count || !manifest.existing_rows_count) {
+					throw InvalidConfigurationException("Manifest row counts are required to assign row IDs");
+				}
+				auto count = add_row_ids(*manifest.added_rows_count, *manifest.existing_rows_count);
+				auto first = manifest.first_row_id.value_or(next_row_id);
+				next_row_id = std::max(next_row_id, add_row_ids(first, count));
+				manifest.first_row_id = first;
+			}
+		}
+		for (auto &file : staged.v4_files) {
+			file.first_row_id = next_row_id;
+			next_row_id = add_row_ids(next_row_id, file.record_count);
+		}
+	}
 	// after an upgrade to v3, the data manifests carried over get their row ids first, then the new ones
 	std::optional<std::map<std::string, int64_t>> previous_row_ids;
-	if (write.format_version >= 3 && current) {
+	if (write.format_version >= 3 && !v4 && current) {
 		// every data manifest gets its range, also those this snapshot rewrote, whose files keep their row ids
 		previous_row_ids = PreviousManifestRowIds(connection, current->manifest_list, {}, next_row_id, previous_rows);
 		if (previous_row_ids) {
@@ -4537,6 +4608,13 @@ SnapshotUpdates(Connection &connection, const std::string &name, const IcebergTa
 	snapshot.timestamp_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
+	if (v4 && current && snapshot.timestamp_ms <= current->timestamp_ms) {
+		// as upstream, a V4 snapshot is newer than its parent
+		if (current->timestamp_ms == std::numeric_limits<int64_t>::max()) {
+			throw InvalidConfigurationException("Iceberg parent snapshot timestamp cannot be advanced");
+		}
+		snapshot.timestamp_ms = current->timestamp_ms + 1;
+	}
 	if (!staged.operation.empty()) {
 		snapshot.operation = staged.operation;
 	} else if (staged.removed_data_files > 0 && staged.data_files > 0 && staged.delete_files == 0) {
@@ -4549,8 +4627,10 @@ SnapshotUpdates(Connection &connection, const std::string &name, const IcebergTa
 	snapshot.schema_id = metadata.current_schema_id;
 	snapshot.first_row_id = first_row_id;
 	snapshot.added_rows = next_row_id - first_row_id;
-	snapshot.manifest_list = JoinPath(MetadataDirectory(metadata),
-	                                  "snap-" + std::to_string(staged.snapshot_id) + "-1-" + GenerateUUID() + ".avro");
+	if (!v4) {
+		snapshot.manifest_list = JoinPath(MetadataDirectory(metadata), "snap-" + std::to_string(staged.snapshot_id) +
+		                                                                   "-1-" + GenerateUUID() + ".avro");
+	}
 	auto total = [&](const char *key, int64_t added) {
 		return std::to_string(SummaryValue(current, key) + added);
 	};
@@ -4570,7 +4650,7 @@ SnapshotUpdates(Connection &connection, const std::string &name, const IcebergTa
 		}
 	}
 	// as the original, a snapshot that writes a data manifest counts its deleted data files, also when none
-	auto writes_data_manifest = false;
+	auto writes_data_manifest = v4 && !staged.v4_files.empty();
 	for (auto &manifest : staged.manifests) {
 		writes_data_manifest = writes_data_manifest || manifest.content == 0;
 	}
@@ -4609,13 +4689,41 @@ SnapshotUpdates(Connection &connection, const std::string &name, const IcebergTa
 	    "total-position-deletes",
 	    total_delta("total-position-deletes", staged.deleted_positions, staged.removed_positions));
 	snapshot.summary.emplace_back("total-equality-deletes", total("total-equality-deletes", 0));
-	auto rows = WriteManifestList(connection, write, staged.manifests, snapshot.manifest_list,
-	                              current ? current->manifest_list : "", staged.replaced_manifests, previous_row_ids,
-	                              previous_rows, written_rows != nullptr);
-	if (written_rows) {
-		*written_rows = std::move(rows);
+	if (v4) {
+		IcebergV4RootInput root;
+		root.metadata = &metadata;
+		root.write = &write;
+		root.metadata_directory = MetadataDirectory(metadata);
+		root.snapshot_id = staged.snapshot_id;
+		root.sequence_number = sequence_number;
+		root.schema_id = metadata.current_schema_id;
+		root.first_row_id = first_row_id;
+		if (current) {
+			if (current->root_manifest) {
+				root.parent_root = ResolveTableRelativeLocation(table.RelativeBase(), *current->root_manifest);
+			}
+			root.parent_timestamp_ms = current->timestamp_ms;
+		}
+		root.legacy_manifests = std::move(legacy_manifests);
+		root.files = staged.v4_files;
+		auto setting = context.GetConfig().TryGetOption(ROOT_MANIFEST_MAX_INLINED_DATA_FILES);
+		if (setting && !setting->value.IsNull()) {
+			root.max_inlined_data_files = setting->value.Get<uint64_t>();
+		}
+		staged.v4_written.clear();
+		auto written = WriteV4RootManifest(context, root, staged.v4_written);
+		snapshot.root_manifest = RelativizeLocation(metadata.location, written.path);
+		snapshot.root_size_in_bytes = written.size;
+		staged.manifest_list = written.path;
+	} else {
+		auto rows = WriteManifestList(connection, write, staged.manifests, snapshot.manifest_list,
+		                              current ? current->manifest_list : "", staged.replaced_manifests,
+		                              previous_row_ids, previous_rows, written_rows != nullptr);
+		if (written_rows) {
+			*written_rows = std::move(rows);
+		}
+		staged.manifest_list = snapshot.manifest_list;
 	}
-	staged.manifest_list = snapshot.manifest_list;
 
 	auto current_id = current ? std::to_string(current->snapshot_id) : std::string("null");
 	return {"{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", "
@@ -4955,6 +5063,42 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		}
 	}
 	auto connection = context.ConnectInTransaction();
+	if (write.format_version >= 4) {
+		// as upstream's snapshot writer, the root manifest lists the new files: no manifest is written for them
+		if (!changes.removed_files.empty() || !changes.delete_files.empty()) {
+			throw NotImplementedException("Unsupported snapshot operation for Iceberg V4");
+		}
+		auto partitioned = !write.spec.IsUnpartitioned();
+		for (auto &file : files) {
+			IcebergV4DataFile added;
+			added.path = file.path;
+			added.file_format = file.file_format;
+			added.file_size = file.file_size;
+			added.record_count = file.record_count;
+			if (partitioned) {
+				if (file.partition.size() != write.spec.fields.size()) {
+					throw InternalException("The data file " + file.path + " has no value for every partition field");
+				}
+				added.spec_id = write.spec.spec_id;
+				for (idx_t i = 0; i < write.spec.fields.size(); i++) {
+					added.partition.emplace_back(write.spec.fields[i].field_id, file.partition[i]);
+				}
+			}
+			added.sort_order_id = write.sort_order_id;
+			staged.v4_files.push_back(std::move(added));
+		}
+		staged.changed_partitions = static_cast<int64_t>(partitions.size());
+		std::pair<std::string, std::vector<std::string>> updates;
+		try {
+			updates = SnapshotUpdates(context, connection, name, state->table, staged);
+		} catch (...) {
+			transaction.AddWrittenFiles(TableKey(schema.encoded, name), staged.v4_written);
+			throw;
+		}
+		transaction.AddWrittenFiles(TableKey(schema.encoded, name), staged.v4_written);
+		transaction.StageUpdates(schema, name, loaded, {updates.first}, updates.second, &staged);
+		return;
+	}
 	auto sequence_number = metadata.last_sequence_number + 1;
 	// the manifest list of the snapshot this one follows is read once, and the one written is kept for the next
 	auto current = metadata.current_snapshot_id ? metadata.FindSnapshot(*metadata.current_snapshot_id) : nullptr;
@@ -5037,7 +5181,7 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 		staged.manifests.push_back(std::move(manifest));
 	}
 	std::shared_ptr<const IcebergNamedRows> written_list;
-	auto updates = SnapshotUpdates(connection, name, metadata, staged, base_list.get(), &written_list);
+	auto updates = SnapshotUpdates(context, connection, name, state->table, staged, base_list.get(), &written_list);
 	transaction.manifest_lists.Replace(current ? current->manifest_list : "", staged.manifest_list,
 	                                   std::move(written_list));
 	transaction.StageUpdates(schema, name, loaded, {updates.first}, updates.second, &staged);
@@ -6258,10 +6402,29 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 	table.updates.clear();
 	for (auto &append : table.appends) {
 		auto rejected_list = append.manifest_list;
-		auto staged = SnapshotUpdates(connection, table.name, state->table.metadata, append);
+		auto rejected_v4 = std::move(append.v4_written);
+		append.v4_written.clear();
+		std::pair<std::string, std::vector<std::string>> staged;
 		try {
-			fs.Remove(rejected_list);
-		} catch (std::exception &) {
+			staged = SnapshotUpdates(context, connection, table.name, state->table, append);
+		} catch (...) {
+			transaction.AddWrittenFiles(key, append.v4_written);
+			throw;
+		}
+		// the root manifest and leaves of the rejected attempt are not referenced
+		transaction.ReplaceWrittenFiles(key, rejected_v4, append.v4_written);
+		if (!rejected_v4.empty()) {
+			for (auto &path : rejected_v4) {
+				try {
+					fs.Remove(path);
+				} catch (std::exception &) {
+				}
+			}
+		} else {
+			try {
+				fs.Remove(rejected_list);
+			} catch (std::exception &) {
+			}
 		}
 		if (requirement.empty()) {
 			requirement = staged.first;
@@ -6989,6 +7152,9 @@ void IcebergRestSchema::DropTable(VirtualTableEntry &table, TableDropInput &inpu
 	}
 	if (input.IsCascade()) {
 		throw NotImplementedException("DROP TABLE <table_name> CASCADE is not supported for Iceberg tables currently");
+	}
+	if (auto state = transaction.GetState(key, rest_table.loaded)) {
+		RequireWritableVersion(state->table.metadata);
 	}
 	// the transaction drops the table when it commits
 	std::lock_guard<std::mutex> guard(transaction.lock);
@@ -7962,10 +8128,10 @@ void AlterTableOptions(VirtualSchemaEntry::TableAlterInput &input, IcebergRestTr
 			                            std::to_string(metadata.format_version) + " to " +
 			                            std::to_string(*format_version));
 		}
-		if (*format_version > MAX_ICEBERG_FORMAT_VERSION) {
+		if (*format_version > MAX_ICEBERG_APPEND_VERSION) {
 			throw InvalidInputException("Cannot upgrade format-version to " + std::to_string(*format_version) +
 			                            ", the highest supported version is " +
-			                            std::to_string(MAX_ICEBERG_FORMAT_VERSION));
+			                            std::to_string(MAX_ICEBERG_APPEND_VERSION));
 		}
 		if (*format_version > metadata.format_version) {
 			updates.push_back("{\"action\": \"upgrade-format-version\", \"format-version\": " +
@@ -8176,6 +8342,7 @@ void IcebergRestSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &in
 		throw CatalogError("Table with name " + table_name + " does not exist!");
 	}
 	auto &metadata = loaded->table.metadata;
+	RequireWritableVersion(metadata);
 	auto &rest_table =
 	    GetTableEntry(context, transaction, table_name, loaded, IcebergOptions()).Cast<IcebergRestTable>();
 	auto kind = input.GetKind();
@@ -8993,6 +9160,8 @@ void PropertyChangeInit(TableFunction::InitGlobalInput &input) {
 	if (change.table) {
 		// several functions of one statement may change the table: the count is read with the change
 		std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+		RequireWritableVersion(
+		    transaction.GetState(TableKey(object->schema->encoded, object->name), object->loaded)->table.metadata);
 		std::vector<std::string> updates;
 		if (!change.updates.empty()) {
 			std::string entries;
@@ -9095,6 +9264,7 @@ void RollbackToSnapshotInit(TableFunction::InitGlobalInput &input) {
 	auto key = TableKey(object->schema->encoded, object->name);
 	auto current = object->transaction->GetState(key, object->loaded);
 	auto &metadata = current->table.metadata;
+	RequireWritableVersion(metadata);
 	if (!metadata.FindSnapshot(rollback.snapshot_id)) {
 		throw InvalidInputException("Cannot roll back to unknown snapshot id: " + std::to_string(rollback.snapshot_id));
 	}
@@ -11183,6 +11353,7 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		throw NotImplementedException("iceberg_rewrite_data_files on Iceberg V" +
 		                              std::to_string(metadata.format_version) + " tables");
 	}
+	RequireWritableVersion(metadata);
 	auto target = rewrite.target_file_size_bytes ? *rewrite.target_file_size_bytes : TargetFileSizeProperty(metadata);
 	// Spark's SizeBasedFileRewriter: files under 75% or over 180% of the target are rewritten
 	auto min_size = rewrite.min_file_size_bytes.value_or(target * 3 / 4);
