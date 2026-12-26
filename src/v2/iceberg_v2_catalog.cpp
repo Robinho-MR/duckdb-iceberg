@@ -5596,19 +5596,28 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 			}
 			RestResponse response;
 			transaction.commit_outcome_known = false;
+			// as the original (IcebergRestCommit::CommitOutcomeUnknown), only a 4xx status rejects the commit
+			auto send_commit = [&](const std::string &url, const std::string &body) {
+				try {
+					return Request(context, options, url, false, false, HttpMethod::HTTP_POST, body, true,
+					               std::string(), true);
+				} catch (HTTPException &error) {
+					auto status = error.GetStatusCode();
+					transaction.commit_outcome_known = status && *status >= 400 && *status < 500;
+					throw;
+				}
+			};
 			if (multi_table_commit && !creates) {
 				std::string list;
 				for (auto &change : changes) {
 					list += (list.empty() ? "" : ", ") + change.second;
 				}
-				response = Request(context, options, Url("transactions/commit"), false, false, HttpMethod::HTTP_POST,
-				                   "{\"table-changes\": [" + list + "]}", true, std::string(), true);
+				response = send_commit(Url("transactions/commit"), "{\"table-changes\": [" + list + "]}");
 			} else if (changes.size() == 1) {
 				auto &table = *changes[0].first;
-				response = Request(
-				    context, options,
+				response = send_commit(
 				    Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name)),
-				    false, false, HttpMethod::HTTP_POST, changes[0].second, true, std::string(), true);
+				    changes[0].second);
 			} else {
 				transaction.commit_outcome_known = true;
 				throw TransactionError("Iceberg REST Catalog cannot commit this "
