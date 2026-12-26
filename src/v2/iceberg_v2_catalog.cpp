@@ -1144,6 +1144,7 @@ public:
 
 	void BindScan(ScanBindInput &input) override;
 	void PlanModification(ModifyPlanInput &input) override;
+	void PlanRowChanges(RowChangesPlanInput &input) override;
 	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
 
 	IcebergRestSchema &GetRestSchema();
@@ -4387,6 +4388,30 @@ void IcebergRestTable::PlanModification(ModifyPlanInput &input) {
 	if (!write.order_by.empty()) {
 		input.SetOrderBy(write.order_by);
 	}
+}
+
+void IcebergRestTable::PlanRowChanges(RowChangesPlanInput &input) {
+	// as the original's PlanDelete, PlanUpdate and PlanMergeInto, so that EXPLAIN refuses the statement too;
+	// BeginModification refuses it again for a plan made before the table changed
+	auto merge = input.GetStatementType() == StatementType::MERGE_INTO;
+	if (!merge && input.IsReturning()) {
+		// refused for its RETURNING when it begins
+		return;
+	}
+	auto &metadata = loaded->table.metadata;
+	auto delete_rows = input.GetKind() == Modification::DELETE_ROWS;
+	// the actions of a MERGE INTO follow write.merge.mode instead of the modes of the statements they are
+	auto mode_property = merge ? "write.merge.mode" : delete_rows ? "write.delete.mode" : "write.update.mode";
+	auto mode = metadata.properties.find(mode_property);
+	if (metadata.format_version < 4 || mode == metadata.properties.end() || Lower(mode->second) != "copy-on-write") {
+		return;
+	}
+	throw NotImplementedException("Copy-on-write " +
+	                              std::string(merge         ? "MERGE INTO"
+	                                          : delete_rows ? "DELETE"
+	                                                        : "UPDATE") +
+	                              " is not supported for Iceberg format-version " +
+	                              std::to_string(metadata.format_version));
 }
 
 std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(ModifyBeginInput &input) {
