@@ -32,6 +32,8 @@ constexpr int32_t MAX_ICEBERG_FORMAT_VERSION = 3;
 //! The highest format version an append, and a CREATE TABLE or format-version upgrade, writes
 constexpr int32_t MAX_ICEBERG_APPEND_VERSION = 4;
 constexpr int32_t MAX_ICEBERG_DELETE_VERSION = 4;
+constexpr int32_t MAX_ICEBERG_UPDATE_VERSION = 4;
+constexpr int32_t MAX_ICEBERG_MERGE_VERSION = 4;
 constexpr const char *ROOT_MANIFEST_MAX_INLINED_DATA_FILES = "iceberg_root_manifest_max_inlined_data_files";
 constexpr uint64_t DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES = 1000;
 //! The highest format version this implementation reads

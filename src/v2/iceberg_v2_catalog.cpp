@@ -4432,9 +4432,9 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 		CheckWritable(metadata, name);
 		// The actions of a MERGE INTO follow write.merge.mode instead of the modes of the statements they are.
 		auto merge = input.GetStatementType() == StatementType::MERGE_INTO;
-		RequireWritableVersion(metadata, !merge && input.GetKind() == Modification::DELETE_ROWS
-		                                     ? MAX_ICEBERG_DELETE_VERSION
-		                                     : MAX_ICEBERG_FORMAT_VERSION);
+		RequireWritableVersion(metadata, merge                                          ? MAX_ICEBERG_MERGE_VERSION
+		                                 : input.GetKind() == Modification::DELETE_ROWS ? MAX_ICEBERG_DELETE_VERSION
+		                                                                                : MAX_ICEBERG_UPDATE_VERSION);
 		auto mode_property = merge                                          ? "write.merge.mode"
 		                     : input.GetKind() == Modification::DELETE_ROWS ? "write.delete.mode"
 		                                                                    : "write.update.mode";
