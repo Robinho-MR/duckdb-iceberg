@@ -5741,6 +5741,7 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	auto local = std::make_shared<LoadedTable>(*current);
 	local->metadata_json = ApplyTableUpdates(current->metadata_json, updates);
 	local->version = NewLocalVersion();
+	local->table.changed_in_transaction = true;
 	local->table.metadata = ParseTableMetadata(local->metadata_json);
 	local->table.table_location = local->table.metadata.location;
 	if (append) {
@@ -6240,6 +6241,7 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 		auto next = std::make_shared<LoadedTable>(*state);
 		next->metadata_json = ApplyTableUpdates(state->metadata_json, staged.second);
 		next->version = NewLocalVersion();
+		next->table.changed_in_transaction = true;
 		next->table.metadata = ParseTableMetadata(next->metadata_json);
 		next->table.table_location = next->table.metadata.location;
 		state = std::move(next);

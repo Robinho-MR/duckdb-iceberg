@@ -4426,7 +4426,7 @@ std::optional<Value> TableStatisticsOption(Context &context, const IcebergResolv
                                            const IcebergSnapshotScan &scan, const IcebergSchema &schema) {
 	using namespace duckdb_yyjson; // NOLINT
 	// changes made earlier in this transaction are not in any statistics file
-	if (!scan.snapshot || !table.pending_snapshot_ids.empty()) {
+	if (!scan.snapshot || table.changed_in_transaction || !table.pending_snapshot_ids.empty()) {
 		return std::nullopt;
 	}
 	auto setting = context.GetConfig().TryGetOption(ENABLE_TABLE_STATISTICS_CONFIG_VARIABLE);

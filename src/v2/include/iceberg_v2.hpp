@@ -264,6 +264,8 @@ struct IcebergResolvedTable {
 	std::set<int64_t> pending_snapshot_ids;
 	//! The data manifests such a snapshot gives row ids, after an upgrade to v3: theirs are not assigned yet either
 	std::set<std::string> pending_row_id_manifests;
+	//! Whether this is the state a transaction's own changes made, which no statistics file describes
+	bool changed_in_transaction = false;
 
 	IcebergSnapshotScan GetSnapshot(const IcebergOptions &options) const;
 };
