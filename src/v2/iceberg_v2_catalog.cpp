@@ -8665,6 +8665,64 @@ void LoadTableResponseBindReplace(TableFunction::BindReplaceInput &input) {
 	    " AS storage_credentials, " + SQLString(url) + " AS request_url");
 }
 
+//! iceberg_view_metadata(view): the LoadView response of a view of an Iceberg REST catalog, as the original
+//! (function/metadata/iceberg_view_metadata.cpp)
+void ViewMetadataBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto name = ArgumentText(input, 0);
+	CheckTableName(context, name);
+	auto object = FindCatalogObject(context, name, true, false);
+	if (!object) {
+		// as the original's catalog lookup: a view of another catalog, a table, or nothing
+		auto qualified = QualifyName(context, ParseQualifiedName(name), true);
+		if (qualified.size() == 3) {
+			auto where =
+			    " WHERE database_name = " + SQLString(qualified[0]) + " AND schema_name = " + SQLString(qualified[1]);
+			auto views = QueryInTransaction(context, "SELECT count(*) FROM duckdb_views()" + where +
+			                                             " AND view_name = " + SQLString(qualified[2]));
+			if (!views.empty() && GetInt(views[0][0], 0) > 0) {
+				throw InvalidInputException("View '" + name + "' is not in an Iceberg REST catalog");
+			}
+			auto tables = QueryInTransaction(context, "SELECT count(*) FROM duckdb_tables()" + where +
+			                                              " AND table_name = " + SQLString(qualified[2]));
+			if (!tables.empty() && GetInt(tables[0][0], 0) > 0) {
+				throw InvalidInputException("'" + name + "' is not a view");
+			}
+		}
+		throw CatalogError("View with name " + name + " does not exist!");
+	}
+	auto &database = *object->database;
+	auto &schema = *object->schema;
+	if (!schema.FindView(context, *object->transaction, object->name)) {
+		if (database.LoadTable(context, *object->transaction, schema, object->name)) {
+			throw InvalidInputException("'" + name + "' is not a view");
+		}
+		throw CatalogError("View with name " + object->name + " does not exist!");
+	}
+	auto url = database.Url("namespaces/" + schema.encoded + "/views/" + UrlEncode(object->name));
+	RestResponse response;
+	try {
+		response = Request(context, database.options, url);
+	} catch (HTTPException &error) {
+		auto status = error.GetStatusCode();
+		if (!status) {
+			throw;
+		}
+		throw IOException("GET request to '" + url + "' failed with status " + HttpStatusName(*status) + ": " +
+		                  error.GetResponseBody());
+	}
+	JsonDocument doc(response.body, "view load response");
+	auto root = doc.Root();
+	auto location = yyjson_obj_get(root, "metadata-location");
+	auto metadata = yyjson_obj_get(root, "metadata");
+	input.ReplaceWithQuery(
+	    "SELECT " + (yyjson_is_str(location) ? SQLString(yyjson_get_str(location)) : std::string("NULL")) +
+	    "::VARCHAR AS metadata_location, " +
+	    (metadata ? "CAST(" + SQLString(JsonWrite(metadata)) + "::JSON AS VARIANT)" : std::string("NULL::VARIANT")) +
+	    " AS metadata, " + MapLiteral(yyjson_obj_get(root, "config")) + " AS config, " + SQLString(url) +
+	    " AS request_url");
+}
+
 //! The rows of a key/value listing
 std::string PropertiesQuery(const std::map<std::string, std::string> &properties) {
 	if (properties.empty()) {
@@ -11477,6 +11535,7 @@ void RegisterPropertyChange(Extension &extension, Factory &factory, const std::s
 
 void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 	RegisterNameFunction(extension, factory, "iceberg_load_table_response", LoadTableResponseBindReplace);
+	RegisterNameFunction(extension, factory, "iceberg_view_metadata", ViewMetadataBindReplace);
 	RegisterNameFunction(extension, factory, "iceberg_table_properties", TablePropertiesBindReplace);
 	RegisterNameFunction(extension, factory, "iceberg_schema_properties", SchemaPropertiesBindReplace);
 	RegisterPropertyChange(extension, factory, "set_iceberg_table_properties", PropertyChangeBindTemplate<true, true>,
