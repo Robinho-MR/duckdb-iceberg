@@ -436,6 +436,8 @@ struct RestOptions {
 	bool skip_create_table_metadata_updates = false;
 	//! Whether the prefix is one path segment even when it has slashes
 	bool encode_entire_prefix = false;
+	//! How long a LoadTable response serves later transactions without a request (MAX_TABLE_STALENESS)
+	std::optional<int64_t> max_table_staleness_micros;
 	//! Headers every request carries, by lower-case name
 	std::map<std::string, std::string> headers;
 	//! Set when requests are signed with SigV4 instead of a bearer token
@@ -1227,8 +1229,9 @@ public:
 	std::string Url(const std::string &path) const;
 	std::vector<std::vector<std::string>> ListNamespaces(Context &context, const std::vector<std::string> &parent);
 	std::vector<std::string> ListTableNames(Context &context, IcebergRestSchema &schema);
+	//! The table as the transaction sees it; with `refresh`, a first load asks the catalog despite MAX_TABLE_STALENESS
 	std::shared_ptr<LoadedTable> LoadTable(Context &context, IcebergRestTransaction &transaction,
-	                                       IcebergRestSchema &schema, const std::string &name);
+	                                       IcebergRestSchema &schema, const std::string &name, bool refresh = false);
 	//! The table a load, create or commit response describes
 	//! Without `allow_fallback`, a metadata-location file that cannot be read fails instead of using inline metadata
 	std::shared_ptr<LoadedTable> ParseLoadResult(Context &context, const std::string &body, const std::string &name,
@@ -1300,19 +1303,36 @@ private:
 	//! The nested schemas statements named through this catalog, by key: without SUPPORT_NESTED_NAMESPACES the
 	//! listing adds them to the top-level namespaces
 	std::map<std::string, std::vector<std::string>> named_nested_schemas;
-	//! The last LoadTable response of a table that came with an ETag, to revalidate in later transactions
+	//! The last LoadTable response of a table: later transactions revalidate it with its ETag, or reuse it until it
+	//! expires with MAX_TABLE_STALENESS
 	struct CachedLoad {
 		std::string etag;
 		std::string body;
 		std::string location;
+		//! Milliseconds since the epoch: a transaction that began later revalidates it
+		int64_t expire_ms = std::numeric_limits<int64_t>::min();
 	};
 	std::map<TableKey, CachedLoad> load_cache;
+	//! The latest load of each table that may still store its response: a change, or a later load, supersedes it
+	std::map<TableKey, uint64_t> latest_loads;
+	uint64_t load_count = 0;
+	//! Caches a LoadTable response, with the expiry of MAX_TABLE_STALENESS
+	void StoreLoad(const TableKey &key, std::string etag, std::string body, std::string location);
 
 public:
-	//! Forgets the cached LoadTable response of a table this transaction changed
+	//! Forgets the cached LoadTable responses of the tables a transaction changes
+	void ForgetChangedLoads(IcebergRestTransaction &transaction);
+	//! Forgets the cached LoadTable response of a table, and keeps the loads running from storing theirs
 	void ForgetLoad(const TableKey &key) {
 		std::lock_guard<std::mutex> guard(lock);
 		load_cache.erase(key);
+		latest_loads.erase(key);
+	}
+	//! Caches the response the catalog created a table with: other transactions see the table already
+	void StoreCreatedLoad(const TableKey &key, const std::string &body, const std::string &location) {
+		std::lock_guard<std::mutex> guard(lock);
+		latest_loads.erase(key);
+		StoreLoad(key, std::string(), body, location);
 	}
 };
 
@@ -1483,6 +1503,41 @@ std::string S3TablesRegion(const std::string &arn) {
 		                            ") that has an empty REGION section");
 	}
 	return sections[3];
+}
+
+//! The microseconds of a MAX_TABLE_STALENESS interval, a month counting as 30 days (Interval::TryGetMicro)
+int64_t StalenessMicros(Factory &factory, const Value &value) {
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("INTERVAL"));
+	DataChunk chunk(factory, types);
+	auto vector = chunk.GetVector(0);
+	vector.SetSize(1);
+	vector.SetValue(0, value);
+	auto interval_value = vector.GetValue(0);
+	auto interval = interval_value.Get<interval_t>();
+	constexpr int64_t MICROS_PER_DAY = 86400000000LL;
+	constexpr int64_t MICROS_PER_MONTH = 30 * MICROS_PER_DAY;
+	constexpr auto MAX = std::numeric_limits<int64_t>::max();
+	constexpr auto MIN = std::numeric_limits<int64_t>::min();
+	auto add = [&](int64_t lhs, int64_t rhs, int64_t &sum) {
+		if ((rhs > 0 && lhs > MAX - rhs) || (rhs < 0 && lhs < MIN - rhs)) {
+			return false;
+		}
+		sum = lhs + rhs;
+		return true;
+	};
+	auto months = static_cast<int64_t>(interval.months);
+	auto days = static_cast<int64_t>(interval.days);
+	int64_t micros = 0;
+	if (months > MAX / MICROS_PER_MONTH || months < MIN / MICROS_PER_MONTH || days > MAX / MICROS_PER_DAY ||
+	    days < MIN / MICROS_PER_DAY || !add(months * MICROS_PER_MONTH, days * MICROS_PER_DAY, micros) ||
+	    !add(micros, interval.micros, micros)) {
+		throw ConversionException("Could not get interval information from " + interval_value.ToText());
+	}
+	if (micros < 0) {
+		throw InvalidConfigurationException("'max_table_staleness' cannot be negative");
+	}
+	return micros;
 }
 
 IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
@@ -1682,8 +1737,13 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 		client["remove_files_on_delete"] = !remove_files->IsNull() && OptionBool(*remove_files) ? "true" : "false";
 	}
 	// Options of writes this implementation does not use
-	for (auto name : {"default_table_location_from_namespace", "table_resolution", "max_table_staleness"}) {
+	for (auto name : {"default_table_location_from_namespace", "table_resolution"}) {
 		input.GetOption(name);
+	}
+	if (auto staleness = input.GetOption("max_table_staleness")) {
+		if (!staleness->IsNull()) {
+			options.max_table_staleness_micros = StalenessMicros(context.GetFactory(), *staleness);
+		}
 	}
 	if (auto encode = input.GetOption("encode_entire_prefix")) {
 		if (!encode->IsNull()) {
@@ -2127,8 +2187,25 @@ void PinToTransactionStart(Context &context, int64_t start_ms, LoadedTable &tabl
 	table.table.table_location = table.table.metadata.location;
 }
 
+void IcebergRestDatabase::StoreLoad(const TableKey &key, std::string etag, std::string body, std::string location) {
+	// as the original (LoadTableResultCache::Store), without MAX_TABLE_STALENESS a response is kept only to revalidate
+	auto expire_ms = std::numeric_limits<int64_t>::min();
+	if (options.max_table_staleness_micros) {
+		auto now_micros =
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+		        .count();
+		auto staleness = *options.max_table_staleness_micros;
+		auto expire_micros = now_micros > std::numeric_limits<int64_t>::max() - staleness
+		                         ? std::numeric_limits<int64_t>::max()
+		                         : now_micros + staleness;
+		expire_ms = expire_micros / 1000;
+	}
+	load_cache[key] = CachedLoad {std::move(etag), std::move(body), std::move(location), expire_ms};
+}
+
 std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, IcebergRestTransaction &transaction,
-                                                            IcebergRestSchema &schema, const std::string &name) {
+                                                            IcebergRestSchema &schema, const std::string &name,
+                                                            bool refresh) {
 	auto key = std::make_pair(schema.encoded, name);
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
@@ -2138,25 +2215,49 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 		}
 	}
 	std::optional<CachedLoad> cached;
+	uint64_t load_id;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		auto entry = load_cache.find(key);
 		if (entry != load_cache.end()) {
 			cached = entry->second;
 		}
+		load_id = ++load_count;
+		latest_loads[key] = load_id;
+	}
+	std::string qualified;
+	for (auto &level : schema.levels) {
+		qualified += level + ".";
+	}
+	auto &counter = context.GetOrCreateState<IcebergStatementCounter>(
+	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
+	auto record = [&](std::shared_ptr<LoadedTable> result) {
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.tables[key] = result;
+		transaction.first_load_statement.emplace(key, counter.count.load());
+		return result;
+	};
+	// as the original (GetCachedTable), MAX_TABLE_STALENESS serves a transaction that began before the response expired
+	if (cached && options.max_table_staleness_micros && !refresh && transaction.start_ms <= cached->expire_ms) {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			auto latest = latest_loads.find(key);
+			if (latest != latest_loads.end() && latest->second == load_id) {
+				latest_loads.erase(latest);
+			}
+		}
+		auto result = ParseLoadResult(context, cached->body, name);
+		PinToTransactionStart(context, transaction.start_ms, *result, qualified + name);
+		return record(std::move(result));
 	}
 	std::string if_none_match;
 	// an ETag validates the metadata, not the vended credentials: storage without credential refresh needs new ones
-	if (cached &&
+	if (cached && !cached->etag.empty() &&
 	    (options.access_delegation_mode != "vended_credentials" || SupportsCredentialRefresh(cached->location))) {
 		if_none_match = cached->etag;
 	}
 	auto response = Request(context, options, Url("namespaces/" + schema.encoded + "/tables/" + UrlEncode(name)), true,
 	                        true, HttpMethod::HTTP_GET, std::string(), false, if_none_match);
-	std::string qualified;
-	for (auto &level : schema.levels) {
-		qualified += level + ".";
-	}
 	if (response.not_modified) {
 		context.Log(LogLevel::LOG_INFO,
 		            "Iceberg table '" + database_name + "." + qualified + name +
@@ -2171,23 +2272,20 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	if (!response.missing) {
 		result = ParseLoadResult(context, response.body, name);
 		{
+			// as the original (LoadTableResultCache::TryPublish), only the latest load since a change stores its
+			// response
 			std::lock_guard<std::mutex> guard(lock);
-			if (response.etag.empty()) {
-				load_cache.erase(key);
-			} else {
-				load_cache[key] = CachedLoad {response.etag, response.body, result->table.table_location};
+			auto latest = latest_loads.find(key);
+			if (latest != latest_loads.end() && latest->second == load_id) {
+				latest_loads.erase(latest);
+				StoreLoad(key, response.etag, response.body, result->table.table_location);
 			}
 		}
 		PinToTransactionStart(context, transaction.start_ms, *result, qualified + name);
 	} else {
 		ForgetLoad(key);
 	}
-	auto &counter = context.GetOrCreateState<IcebergStatementCounter>(
-	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
-	std::lock_guard<std::mutex> guard(transaction.lock);
-	transaction.tables[key] = result;
-	transaction.first_load_statement.emplace(key, counter.count.load());
-	return result;
+	return record(std::move(result));
 }
 
 std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &context, const std::string &body,
@@ -5813,6 +5911,8 @@ void IcebergRestTransaction::Commit(Context &context) {
 	try {
 		database.CommitTransaction(context, *this);
 	} catch (Exception &error) {
+		// a load during the commit may have stored the state before it
+		database.ForgetChangedLoads(*this);
 		ReleaseTableEntries();
 		if (commit_outcome_known) {
 			// as the original (IcebergTransaction::CleanupFiles), a rejected commit leaves no file referenced
@@ -5822,6 +5922,7 @@ void IcebergRestTransaction::Commit(Context &context) {
 		auto message = error.GetRawMessage().empty() ? std::string(error.what()) : error.GetRawMessage();
 		throw Exception(error.GetCode(), "Failed to commit Iceberg transaction: " + message);
 	}
+	database.ForgetChangedLoads(*this);
 	ReleaseTableEntries();
 	// the catalog committed: a cleanup that fails, or is interrupted, only logs (iceberg_transaction.cpp:197-243)
 	for (auto &expiration : expirations) {
@@ -5912,6 +6013,7 @@ void IcebergRestTransaction::DropCreatedTables(Context &context) {
 	created_tables.clear();
 	auto &options = database.options;
 	for (auto &table : tables) {
+		database.ForgetLoad(TableKey(EncodeNamespace(options, table.levels), table.name));
 		auto table_name = database.QualifiedName(table.levels, table.name);
 		auto url =
 		    database.Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name));
@@ -6192,12 +6294,24 @@ std::string CreateViewRequest(const std::string &name, const IcebergRestTransact
 	       ", \"dialect\": \"duckdb\"}]}, \"properties\": {}}";
 }
 
-void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransaction &transaction) {
-	if (transaction.change != IcebergRestTransaction::Change::NONE) {
-		for (auto &entry : transaction.tables) {
-			ForgetLoad(entry.first);
-		}
+void IcebergRestDatabase::ForgetChangedLoads(IcebergRestTransaction &transaction) {
+	if (transaction.change == IcebergRestTransaction::Change::NONE) {
+		return;
 	}
+	for (auto &entry : transaction.tables) {
+		ForgetLoad(entry.first);
+	}
+	for (auto &entry : transaction.pending) {
+		ForgetLoad(entry.first);
+	}
+	ForgetLoad(transaction.changed_table);
+	if (transaction.change == IcebergRestTransaction::Change::RENAME) {
+		ForgetLoad(TableKey(transaction.changed_table.first, transaction.new_name));
+	}
+}
+
+void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransaction &transaction) {
+	ForgetChangedLoads(transaction);
 	// a parent namespace is created before its children, and dropped after them
 	auto by_depth = [](const std::map<std::string, std::vector<std::string>> &schemas) {
 		std::vector<std::pair<std::string, std::vector<std::string>>> result(schemas.begin(), schemas.end());
@@ -6651,6 +6765,8 @@ VirtualTableEntry &IcebergRestSchema::CreateTable(TableCreateInput &input) {
 	                        HttpMethod::HTTP_POST, body);
 	auto loaded = database.ParseLoadResult(context, response.body, name);
 	if (!stage) {
+		// as the original (OnTableCreated), the table the catalog holds already is cached for other transactions
+		database.StoreCreatedLoad(key, response.body, loaded->table.table_location);
 		// the catalog holds the table already: a transaction that doesn't commit drops it again
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		transaction.created_tables.push_back(
@@ -9338,11 +9454,13 @@ void ValidateGCEnabled(const IcebergTableMetadata &metadata) {
 void ExpireSnapshotsInit(TableFunction::InitGlobalInput &input) {
 	auto &context = input.GetContext();
 	auto &expire = input.GetBindData<ExpireSnapshots>();
-	auto object = FindCatalogObject(context, expire.name, true);
+	auto object = FindCatalogObject(context, expire.name, true, false);
 	if (!object) {
 		throw CatalogError("Table with name " + expire.name + " does not exist!");
 	}
 	auto &transaction = *object->transaction;
+	// as the original (LoadTransactionVisibleTable), the first access of an expiration bypasses MAX_TABLE_STALENESS
+	object->loaded = object->database->LoadTable(context, transaction, *object->schema, object->name, true);
 	// planning and staging see the same state, which no other function of the statement changes in between
 	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
 	auto key = TableKey(object->schema->encoded, object->name);
