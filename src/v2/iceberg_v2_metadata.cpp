@@ -672,6 +672,43 @@ std::optional<IcebergPartitionSpec> ParsePartitionSpecFields(const std::string &
 	}
 }
 
+void CheckManifestWriterSchema(const std::string &json, const std::string &prefix, int64_t format_version) {
+	// as the original (storage/metadata/avro/iceberg_avro_manifest_schema.cpp:152-181)
+	auto doc = yyjson_read(json.data(), json.size(), YYJSON_READ_NOFLAG);
+	std::unique_ptr<yyjson_doc, void (*)(yyjson_doc *)> owner(doc, yyjson_doc_free);
+	auto root = doc ? yyjson_doc_get_root(doc) : nullptr;
+	if (!root || !yyjson_is_obj(root)) {
+		throw InvalidConfigurationException(prefix + " has an invalid 'schema' in its Avro key-value metadata: "
+		                                             "expected a JSON object");
+	}
+	auto id = yyjson_obj_get(root, "schema-id");
+	if (id) {
+		if (!yyjson_is_int(id) || (yyjson_is_uint(id) && yyjson_get_uint(id) > 2147483647ULL)) {
+			throw InvalidConfigurationException(prefix + " has an invalid 'schema-id' in its 'schema' JSON");
+		}
+		return;
+	}
+	if (format_version != 1) {
+		throw InvalidConfigurationException(prefix + " is missing required Avro key-value metadata field 'schema-id' "
+		                                             "and its 'schema' JSON does not contain one");
+	}
+	// the StructType checks of the generated schema parser (rest_catalog/objects/struct_type.cpp:38-53)
+	std::string error;
+	auto type = yyjson_obj_get(root, "type");
+	auto fields = yyjson_obj_get(root, "fields");
+	if (!type) {
+		error = "StructType required property 'type' is missing";
+	} else if (yyjson_is_str(type) && std::string(yyjson_get_str(type)) != "struct") {
+		error = "StructType property 'type' does not match its required const value";
+	} else if (!fields) {
+		error = "StructType required property 'fields' is missing";
+	}
+	if (!error.empty()) {
+		throw InvalidConfigurationException(prefix +
+		                                    " has an invalid 'schema' in its Avro key-value metadata: " + error);
+	}
+}
+
 namespace {
 
 //! A primitive Iceberg type as DuckDB reads it

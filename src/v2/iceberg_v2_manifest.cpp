@@ -167,6 +167,16 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 		}
 	}
 	auto format_version = keys.find("format-version");
+	auto prefix = "Manifest '" + manifest.manifest_path + "'";
+	if (!keys.count("schema-id")) {
+		// as the original (storage/metadata/avro/iceberg_avro_manifest_schema.cpp:268-273)
+		auto schema = keys.find("schema");
+		if (schema == keys.end()) {
+			throw InvalidConfigurationException(prefix + " is missing required Avro key-value metadata field 'schema'");
+		}
+		CheckManifestWriterSchema(schema->second, prefix,
+		                          format_version == keys.end() ? 1 : std::atoll(format_version->second.c_str()));
+	}
 	if (format_version != keys.end() && format_version->second != "1") {
 		if (std::atoll(format_version->second.c_str()) <= metadata.format_version) {
 			return;
@@ -179,7 +189,6 @@ void ResolveV1ManifestSpec(Context &context, const IcebergTableMetadata &metadat
 	if (keys.count("partition-spec-id")) {
 		return;
 	}
-	auto prefix = "Manifest '" + manifest.manifest_path + "'";
 	auto spec_json = keys.find("partition-spec");
 	if (spec_json == keys.end()) {
 		throw InvalidConfigurationException(prefix +
