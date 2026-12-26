@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -24,6 +25,10 @@
 #include <thread>
 #include <tuple>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace iceberg_v2 {
 
 using namespace duckdb_yyjson; // NOLINT
@@ -31,6 +36,7 @@ using namespace duckdb_yyjson; // NOLINT
 namespace {
 
 Exception CatalogError(const std::string &message);
+Exception TransactionError(const std::string &message);
 std::string NamespaceJSON(const std::vector<std::string> &levels);
 
 //===--------------------------------------------------------------------===//
@@ -225,6 +231,30 @@ std::string ApplyTableUpdates(const std::string &metadata_json, const std::vecto
 				MutPut(doc, entry, "timestamp-ms", yyjson_mut_sint(doc, timestamp_ms));
 				yyjson_mut_arr_append(MutContainer(doc, root, "snapshot-log", true), entry);
 				MutPut(doc, root, "current-snapshot-id", yyjson_mut_sint(doc, snapshot_id));
+			}
+		} else if (action == "remove-snapshots") {
+			std::set<int64_t> removed;
+			size_t index, max;
+			yyjson_val *id;
+			yyjson_arr_foreach(yyjson_obj_get(update, "snapshot-ids"), index, max, id) {
+				removed.insert(yyjson_get_sint(id));
+			}
+			auto snapshots = MutContainer(doc, root, "snapshots", true);
+			for (size_t i = yyjson_mut_arr_size(snapshots); i > 0; i--) {
+				if (removed.count(MutInt(yyjson_mut_arr_get(snapshots, i - 1), "snapshot-id", -1))) {
+					yyjson_mut_arr_remove(snapshots, i - 1);
+				}
+			}
+			// the log loses its prefix through the newest removed entry: a lookup by time must not cross a gap
+			auto log = MutContainer(doc, root, "snapshot-log", true);
+			size_t retained_start = 0;
+			for (size_t i = 0; i < yyjson_mut_arr_size(log); i++) {
+				if (removed.count(MutInt(yyjson_mut_arr_get(log, i), "snapshot-id", -1))) {
+					retained_start = i + 1;
+				}
+			}
+			if (retained_start > 0) {
+				yyjson_mut_arr_remove_range(log, 0, retained_start);
 			}
 		} else if (action == "remove-snapshot-ref") {
 			auto ref_name = JsonString(update, "ref-name");
@@ -738,6 +768,11 @@ struct PendingTable {
 	bool rolls_back = false;
 	//! Compacted by iceberg_rewrite_data_files, which plans from the committed files: a later snapshot is refused
 	bool rewrites = false;
+	//! Snapshots removed by iceberg_expire_snapshots, as they were before, and whether the commit deletes the files
+	//! only they reach
+	bool expires = false;
+	bool clean_expired_files = true;
+	std::vector<IcebergSnapshot> expired_snapshots;
 };
 
 //! A transaction stages its changes and commits them to the catalog at once, as one request
@@ -837,6 +872,8 @@ public:
 	//! The tables a MERGE INTO of the transaction changed: their commit is not retried as an append
 	std::set<TableKey> merged_tables;
 	std::mutex written_lock;
+	//! Serializes the additions to temp.main.iceberg_written_files of the writes of a query
+	std::mutex record_lock;
 	//! The files the statements of the transaction wrote, by table
 	std::map<TableKey, std::vector<std::string>> written_files;
 	//! Once a commit was sent, its outcome may be unknown: a rollback keeps the files it would reference
@@ -873,6 +910,10 @@ public:
 	    schema_properties;
 	//! The changes of the statement running, by table
 	std::map<TableKey, IcebergStatementChanges> statement_changes;
+	//! The statement of the connection that first loaded each table in the transaction
+	std::map<TableKey, idx_t> first_load_statement;
+	//! The tables iceberg_expire_snapshots pinned: an expiration may follow only its own first access
+	std::set<TableKey> expiration_initialized;
 
 	//! A table entry the transaction uses: by schema and entry key, the table and its state, and the statement of the
 	//! connection that last used it
@@ -2037,8 +2078,11 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::LoadTable(Context &context, Ic
 	} else {
 		ForgetLoad(key);
 	}
+	auto &counter = context.GetOrCreateState<IcebergStatementCounter>(
+	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
 	std::lock_guard<std::mutex> guard(transaction.lock);
 	transaction.tables[key] = result;
+	transaction.first_load_statement.emplace(key, counter.count.load());
 	return result;
 }
 
@@ -3174,9 +3218,98 @@ WriteDataFiles(Connection &connection, const IcebergTableMetadata &metadata, con
 	return result;
 }
 
+//===--------------------------------------------------------------------===//
+// iceberg_store_written_files: the data files each write stages, in temp.main.iceberg_written_files and the
+// IcebergDataFileWritten log (execution/operator/iceberg_written_files.cpp)
+//===--------------------------------------------------------------------===//
+constexpr const char *STORE_WRITTEN_FILES_SETTING = "iceberg_store_written_files";
+
+bool StoreWrittenFiles(Context &context) {
+	auto option = context.GetConfig().TryGetOption(STORE_WRITTEN_FILES_SETTING);
+	return option && !option->value.IsNull() && option->value.Get<bool>();
+}
+
+//! The name a written file reports its table by: catalog, namespace and table, unquoted
+std::string WrittenFilesTableName(IcebergRestTable &table) {
+	auto &schema = table.GetRestSchema();
+	return schema.GetRestDatabase().database_name + "." + schema.key + "." + table.name;
+}
+
+void RecordWrittenFiles(Context &context, IcebergRestTransaction &transaction, const std::string &table_name,
+                        const std::string &operation, const std::vector<IcebergDataFileWritten> &files) {
+	if (files.empty()) {
+		return;
+	}
+	// a transaction may stage several statements: its start time would give all of them the same time
+	auto written_at =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	if (StoreWrittenFiles(context)) {
+		std::lock_guard<std::mutex> guard(transaction.record_lock);
+		auto connection = context.ConnectInTransaction();
+		FetchAll(connection.Execute(
+		    "CREATE TEMP TABLE IF NOT EXISTS iceberg_written_files (query_id UBIGINT, \"table\" VARCHAR, file_path "
+		    "VARCHAR, record_count BIGINT, file_size_in_bytes BIGINT, operation VARCHAR, written_at TIMESTAMPTZ)"));
+		// the user can create or alter the table: the rows are added by position
+		static constexpr const char *EXPECTED[][2] = {{"query_id", "UBIGINT"},
+		                                              {"table", "VARCHAR"},
+		                                              {"file_path", "VARCHAR"},
+		                                              {"record_count", "BIGINT"},
+		                                              {"file_size_in_bytes", "BIGINT"},
+		                                              {"operation", "VARCHAR"},
+		                                              {"written_at", "TIMESTAMP WITH TIME ZONE"}};
+		auto columns = FetchAll(connection.Execute(
+		    "SELECT column_name, data_type, is_generated FROM information_schema.columns WHERE table_catalog = 'temp' "
+		    "AND table_schema = 'main' AND table_name = 'iceberg_written_files' ORDER BY ordinal_position"));
+		bool compatible = columns.size() == 7;
+		for (idx_t i = 0; compatible && i < columns.size(); i++) {
+			compatible = columns[i][0].ToText() == EXPECTED[i][0] && columns[i][1].ToText() == EXPECTED[i][1] &&
+			             columns[i][2].ToText() == "NEVER";
+		}
+		if (!compatible) {
+			throw InvalidInputException(std::string("temp.main.iceberg_written_files has an incompatible schema. Drop "
+			                                        "or rename it before enabling ") +
+			                            STORE_WRITTEN_FILES_SETTING + ".");
+		}
+		auto query_id = context.GetQueryId();
+		auto query_id_sql = query_id ? std::to_string(*query_id) : std::string("NULL");
+		auto written_at_sql =
+		    "('1970-01-01 00:00:00+00'::TIMESTAMPTZ + to_microseconds(" + std::to_string(written_at) + "))";
+		std::string values;
+		for (auto &file : files) {
+			values += (values.empty() ? "(" : ", (") + query_id_sql + ", " + SQLString(table_name) + ", " +
+			          SQLString(file.path) + ", " + std::to_string(file.record_count) + ", " +
+			          std::to_string(file.file_size) + ", " + SQLString(operation) + ", " + written_at_sql + ")";
+		}
+		FetchAll(connection.Execute("INSERT INTO temp.main.iceberg_written_files VALUES " + values));
+	}
+	auto &factory = context.GetFactory();
+	for (auto &file : files) {
+		std::vector<std::pair<std::string, Value>> fields;
+		fields.emplace_back("table", Value::Create(factory, varchar_t(table_name)));
+		fields.emplace_back("file_path", Value::Create(factory, varchar_t(file.path)));
+		fields.emplace_back("record_count", Value::Create(factory, file.record_count));
+		fields.emplace_back("file_size_in_bytes", Value::Create(factory, file.file_size));
+		fields.emplace_back("operation", Value::Create(factory, varchar_t(operation)));
+		fields.emplace_back("written_at", Value::Create(factory, timestamp_tz_t {written_at}));
+		context.Log(LogLevel::LOG_INFO, Value::CreateStruct(factory, fields).ToText(), "IcebergDataFileWritten");
+	}
+}
+
+std::vector<IcebergDataFileWritten> FilesWithRows(const std::vector<IcebergDataFileWritten> &files) {
+	std::vector<IcebergDataFileWritten> result;
+	for (auto &file : files) {
+		if (file.record_count > 0) {
+			result.push_back(file);
+		}
+	}
+	return result;
+}
+
 class IcebergRestInsert : public VirtualTableModification {
 public:
-	IcebergRestInsert(IcebergRestTable &table, bool publish_empty) : table(table), publish_empty(publish_empty) {
+	IcebergRestInsert(IcebergRestTable &table, bool publish_empty, std::string operation)
+	    : table(table), publish_empty(publish_empty), operation(std::move(operation)) {
 	}
 
 	void Sink(SinkInput &input) override {
@@ -3217,6 +3350,8 @@ public:
 
 	void Finalize(FinalizeInput &input) override {
 		auto &transaction = input.GetTransaction().Cast<IcebergRestTransaction>();
+		RecordWrittenFiles(input.GetContext(), transaction, WrittenFilesTableName(table), operation,
+		                   FilesWithRows(files));
 		table.EndStatementChange(input.GetContext(), transaction, std::nullopt, std::move(files));
 		if (!publish_empty) {
 			return;
@@ -3236,6 +3371,8 @@ private:
 	IcebergRestTable &table;
 	//! A CREATE TABLE ... AS that replaces a table adds a snapshot also without rows, as the original does
 	bool publish_empty;
+	//! INSERT, CTAS or MERGE_INSERT, for iceberg_store_written_files
+	std::string operation;
 	std::vector<IcebergDataFileWritten> files;
 };
 
@@ -3437,7 +3574,10 @@ std::unique_ptr<VirtualTableModification> IcebergRestTable::BeginModification(Mo
 		auto pending = transaction.pending.find(TableKey(GetRestSchema().encoded, name));
 		publish_empty = pending != transaction.pending.end() && pending->second.replaces;
 	}
-	return std::make_unique<IcebergRestInsert>(*this, publish_empty);
+	auto operation = input.GetStatementType() == StatementType::MERGE_INTO ? "MERGE_INSERT"
+	                 : input.GetStatementType() == StatementType::CREATE   ? "CTAS"
+	                                                                       : "INSERT";
+	return std::make_unique<IcebergRestInsert>(*this, publish_empty, operation);
 }
 
 int64_t SummaryValue(const IcebergSnapshot *snapshot, const std::string &key) {
@@ -4241,12 +4381,16 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		if (!updated.empty()) {
 			from = "(SELECT * FROM " + from + updated + ")";
 		}
+		std::vector<IcebergDataFileWritten> rewritten;
 		for (auto &file : WriteDataFiles(connection, metadata, directory, from, nullptr, {}, std::nullopt, lineage,
 		                                 collections, lineage)) {
 			if (file.record_count > 0) {
+				rewritten.push_back(file);
 				changes.data_files.push_back(std::move(file));
 			}
 		}
+		RecordWrittenFiles(context, transaction, WrittenFilesTableName(*this),
+		                   updated.empty() ? "COPY_ON_WRITE_DELETE" : "UPDATE", rewritten);
 	} else if (metadata.format_version >= 3) {
 		// one deletion vector for each data file rows are deleted from, with the positions deleted before: it
 		// replaces the deletion vector the file had
@@ -4435,8 +4579,11 @@ void IcebergRestTable::StageRowChanges(Context &context, IcebergRestTransaction 
 		}
 		// the new rows keep their row ids (v3 row lineage); their sequence number becomes that of the snapshot
 		auto row_ids = std::find(part.names.begin(), part.names.end(), ROW_ID_IDENTITY_COLUMN) != part.names.end();
-		for (auto &file : WriteDataFiles(connection, metadata, directory, "__iceberg_rows", &*part.rows, part.names,
-		                                 std::nullopt, row_ids)) {
+		auto written = WriteDataFiles(connection, metadata, directory, "__iceberg_rows", &*part.rows, part.names,
+		                              std::nullopt, row_ids);
+		RecordWrittenFiles(context, transaction, WrittenFilesTableName(*this),
+		                   part.statement == "MERGE" ? "MERGE_UPDATE" : "UPDATE", FilesWithRows(written));
+		for (auto &file : written) {
 			changes.data_files.push_back(std::move(file));
 		}
 	}
@@ -4563,6 +4710,37 @@ std::string SchemaRequirement(const IcebergTableMetadata &metadata) {
 	       std::to_string(metadata.current_schema_id) + "}";
 }
 
+//! A remove-snapshots table update
+std::string RemoveSnapshotsUpdate(const std::set<int64_t> &ids) {
+	std::string list;
+	for (auto id : ids) {
+		list += (list.empty() ? "" : ", ") + std::to_string(id);
+	}
+	return "{\"action\": \"remove-snapshots\", \"snapshot-ids\": [" + list + "]}";
+}
+
+//! Adds the snapshot ids of a remove-snapshots update to the one a transaction staged already, as one RemoveSnapshots
+//! update with sorted unique ids (table_update.cpp RemoveSnapshots::AddSnapshots); false when there is none yet
+bool MergeRemoveSnapshots(std::vector<std::string> &updates, yyjson_val *update) {
+	for (auto &staged : updates) {
+		JsonDocument doc(staged, "table update");
+		if (JsonString(doc.Root(), "action") != "remove-snapshots") {
+			continue;
+		}
+		std::set<int64_t> ids;
+		for (auto source : {yyjson_obj_get(doc.Root(), "snapshot-ids"), yyjson_obj_get(update, "snapshot-ids")}) {
+			size_t index, max;
+			yyjson_val *id;
+			yyjson_arr_foreach(source, index, max, id) {
+				ids.insert(yyjson_get_sint(id));
+			}
+		}
+		staged = RemoveSnapshotsUpdate(ids);
+		return true;
+	}
+	return false;
+}
+
 void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::string &name,
                                           const std::shared_ptr<LoadedTable> &loaded,
                                           const std::vector<std::string> &requirements,
@@ -4570,6 +4748,27 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	TableKey key(schema.encoded, name);
 	std::lock_guard<std::mutex> guard(lock);
 	CheckChange(key, false);
+	// one snapshot-graph operation model per transaction (iceberg_transaction_data.cpp VerifyNoSnapshotExpiration)
+	auto expiring = pending.find(key);
+	if (expiring != pending.end() && expiring->second.expires) {
+		auto refuse = [](const char *operation) {
+			return TransactionError(std::string(operation) +
+			                        " cannot be combined with snapshot expiration in the same transaction");
+		};
+		if (append) {
+			throw refuse("Data changes");
+		}
+		for (auto &update : updates) {
+			JsonDocument doc(update, "table update");
+			auto action = JsonString(doc.Root(), "action");
+			if (action == "set-properties" || action == "remove-properties") {
+				throw refuse("Table property changes");
+			}
+			if (action == "set-snapshot-ref" && JsonString(doc.Root(), "ref-name") == "main") {
+				throw refuse("Snapshot rollback");
+			}
+		}
+	}
 	auto &visible = tables[key];
 	auto current = visible ? visible : loaded;
 	auto &table = pending[key];
@@ -4631,8 +4830,11 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	}
 	for (auto &update : updates) {
 		JsonDocument doc(update, "table update");
-		if (JsonString(doc.Root(), "action") == "set-snapshot-ref") {
+		auto action = JsonString(doc.Root(), "action");
+		if (action == "set-snapshot-ref") {
 			table.main_snapshot_id = JsonInt(doc.Root(), "snapshot-id", -1);
+		} else if (action == "remove-snapshots" && MergeRemoveSnapshots(table.updates, doc.Root())) {
+			continue;
 		} else {
 			table.updates.push_back(update);
 		}
@@ -4649,10 +4851,163 @@ void IcebergRestTransaction::StageUpdates(IcebergRestSchema &schema, const std::
 	visible = std::move(local);
 }
 
+//! What a committed expiration may delete: the files only the expired snapshots reach
+//! (maintenance/expire_snapshots_cleanup.cpp PlanExpiredSnapshotFiles)
+struct ExpiredSnapshotFiles {
+	std::vector<std::string> data_files;
+	std::vector<std::string> manifests;
+	std::vector<std::string> manifest_lists;
+	std::vector<std::string> statistics_files;
+};
+
+//! The manifests a snapshot lists
+std::vector<std::string> SnapshotManifestPaths(Connection &connection, const IcebergSnapshot &snapshot) {
+	if (snapshot.manifest_list.empty()) {
+		return snapshot.manifests;
+	}
+	std::vector<std::string> result;
+	for (auto &row : FetchAll(
+	         connection.Execute("SELECT manifest_path FROM read_avro(" + SQLString(snapshot.manifest_list) + ")"))) {
+		result.push_back(row[0].ToText());
+	}
+	return result;
+}
+
+//! The paths of the live (ADDED and EXISTING) entries of a manifest: DELETED ones are tombstones
+void ReadLiveFilePaths(Connection &connection, const std::string &manifest, std::set<std::string> &paths) {
+	for (auto &row : FetchAll(connection.Execute("SELECT data_file.file_path FROM read_avro(" + SQLString(manifest) +
+	                                             ") WHERE status <> 2"))) {
+		paths.insert(row[0].ToText());
+	}
+}
+
+//! The statistics and partition statistics files of a table's metadata, by snapshot
+std::vector<std::pair<int64_t, std::string>> StatisticsFiles(const std::string &metadata_json) {
+	std::vector<std::pair<int64_t, std::string>> result;
+	JsonDocument doc(metadata_json, "table metadata");
+	for (auto key : {"statistics", "partition-statistics"}) {
+		size_t index, max;
+		yyjson_val *entry;
+		yyjson_arr_foreach(yyjson_obj_get(doc.Root(), key), index, max, entry) {
+			result.emplace_back(JsonInt(entry, "snapshot-id", -1), JsonString(entry, "statistics-path"));
+		}
+	}
+	return result;
+}
+
+ExpiredSnapshotFiles PlanExpiredSnapshotFiles(Connection &connection, const std::string &before_json,
+                                              const std::vector<IcebergSnapshot> &expired_snapshots,
+                                              const IcebergTableMetadata &after, const std::string &after_json) {
+	ExpiredSnapshotFiles result;
+	std::set<int64_t> expired_ids;
+	std::set<std::string> manifest_lists;
+	std::vector<std::string> candidates;
+	for (auto &snapshot : expired_snapshots) {
+		if (after.FindSnapshot(snapshot.snapshot_id)) {
+			// the catalog kept it: nothing of it may go
+			continue;
+		}
+		expired_ids.insert(snapshot.snapshot_id);
+		if (!snapshot.manifest_list.empty()) {
+			manifest_lists.insert(snapshot.manifest_list);
+		}
+		for (auto &path : SnapshotManifestPaths(connection, snapshot)) {
+			candidates.push_back(path);
+		}
+	}
+	if (expired_ids.empty()) {
+		return result;
+	}
+	// everything a retained snapshot still lists stays, whichever snapshot added it
+	std::set<std::string> current_manifests;
+	for (auto &snapshot : after.snapshots) {
+		for (auto &path : SnapshotManifestPaths(connection, snapshot)) {
+			current_manifests.insert(path);
+		}
+	}
+	std::set<std::string> manifests_to_delete;
+	std::set<std::string> data_files;
+	for (auto &path : candidates) {
+		if (current_manifests.count(path) || !manifests_to_delete.insert(path).second) {
+			continue;
+		}
+		ReadLiveFilePaths(connection, path, data_files);
+	}
+	if (!data_files.empty()) {
+		std::set<std::string> live;
+		for (auto &path : current_manifests) {
+			ReadLiveFilePaths(connection, path, live);
+		}
+		for (auto &path : live) {
+			data_files.erase(path);
+		}
+	}
+	std::set<std::string> retained_statistics;
+	for (auto &entry : StatisticsFiles(after_json)) {
+		retained_statistics.insert(entry.second);
+	}
+	std::set<std::string> statistics;
+	for (auto &entry : StatisticsFiles(before_json)) {
+		if (expired_ids.count(entry.first) && !retained_statistics.count(entry.second)) {
+			statistics.insert(entry.second);
+		}
+	}
+	result.data_files.assign(data_files.begin(), data_files.end());
+	result.manifests.assign(manifests_to_delete.begin(), manifests_to_delete.end());
+	result.manifest_lists.assign(manifest_lists.begin(), manifest_lists.end());
+	result.statistics_files.assign(statistics.begin(), statistics.end());
+	return result;
+}
+
+//! Deletes files, logging the outcome as one batch (iceberg_transaction.cpp RemoveFilesBestEffort)
+void RemoveFilesBestEffort(Context &context, const std::vector<std::string> &paths, const std::string &description) {
+	if (paths.empty()) {
+		return;
+	}
+	auto fs = context.GetFileSystem();
+	std::string error;
+	for (auto &path : paths) {
+		try {
+			fs.Remove(path);
+		} catch (std::exception &ex) {
+			error = ex.what();
+		}
+	}
+	if (error.empty()) {
+		context.Log(LogLevel::LOG_INFO,
+		            "Iceberg Transaction Cleanup, deleted " + std::to_string(paths.size()) + " " + description + "(s)",
+		            "Iceberg");
+	} else {
+		context.Log(LogLevel::LOG_INFO,
+		            "Iceberg Transaction Cleanup, failed to delete one or more of " + std::to_string(paths.size()) +
+		                " " + description + "(s): " + error,
+		            "Iceberg");
+	}
+}
+
 void IcebergRestTransaction::Commit(Context &context) {
 	{
 		std::lock_guard<std::mutex> guard(written_lock);
 		commit_attempted = true;
+	}
+	// the expirations whose files the commit deletes, as the transaction staged them
+	struct CommittedExpiration {
+		std::string encoded;
+		std::string name;
+		std::string before_json;
+		std::string before_uuid;
+		std::vector<IcebergSnapshot> expired;
+	};
+	std::vector<CommittedExpiration> expirations;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &entry : pending) {
+			auto &table = entry.second;
+			if (table.expires && table.clean_expired_files && !table.expired_snapshots.empty() && table.base) {
+				expirations.push_back({entry.first.first, table.name, table.base->metadata_json,
+				                       table.base->table.metadata.table_uuid, table.expired_snapshots});
+			}
+		}
 	}
 	try {
 		database.CommitTransaction(context, *this);
@@ -4665,6 +5020,39 @@ void IcebergRestTransaction::Commit(Context &context) {
 		throw Exception(error.GetCode(), "Failed to commit Iceberg transaction: " + message);
 	}
 	ReleaseTableEntries();
+	// the catalog committed: a cleanup that fails, or is interrupted, only logs (iceberg_transaction.cpp:197-243)
+	for (auto &expiration : expirations) {
+		if (!database.remove_files_on_delete) {
+			context.Log(LogLevel::LOG_INFO,
+			            "Iceberg Snapshot Expiration, kept the files of " + std::to_string(expiration.expired.size()) +
+			                " expired snapshot(s) of table \"" + expiration.name + "\": remove_files_on_delete is off",
+			            "Iceberg");
+			continue;
+		}
+		try {
+			auto response =
+			    Request(context, database.options,
+			            database.Url("namespaces/" + expiration.encoded + "/tables/" + UrlEncode(expiration.name)),
+			            true, false);
+			auto after = database.ParseLoadResult(context, response.body, expiration.name);
+			if (after->table.metadata.table_uuid != expiration.before_uuid) {
+				throw InvalidConfigurationException("The table UUID changed after snapshot expiration");
+			}
+			auto connection = context.Connect();
+			auto files = PlanExpiredSnapshotFiles(connection, expiration.before_json, expiration.expired,
+			                                      after->table.metadata, after->metadata_json);
+			RemoveFilesBestEffort(context, files.data_files, "expired data file");
+			RemoveFilesBestEffort(context, files.manifests, "expired manifest");
+			RemoveFilesBestEffort(context, files.manifest_lists, "expired manifest list");
+			RemoveFilesBestEffort(context, files.statistics_files, "expired statistics file");
+		} catch (std::exception &ex) {
+			context.Log(
+			    LogLevel::LOG_INFO,
+			    "Iceberg Snapshot Expiration, could not determine the files of the expired snapshots of table \"" +
+			        expiration.name + "\", nothing deleted: " + ex.what(),
+			    "Iceberg");
+		}
+	}
 }
 
 void IcebergRestTransaction::CleanupWrittenFiles(Context &context) {
@@ -7420,6 +7808,1288 @@ void RollbackToSnapshotExec(TableFunction::ExecInput &input) {
 }
 
 //===--------------------------------------------------------------------===//
+// iceberg_expire_snapshots: removes snapshots by age, count or id, in the transaction; the commit deletes the files
+// only they reach (function/maintenance/iceberg_expire_snapshots.cpp, maintenance/expire_snapshots_*.cpp)
+//===--------------------------------------------------------------------===//
+constexpr const char *EXPIRE_SNAPSHOTS_NAME = "iceberg_expire_snapshots";
+
+struct ExpireSnapshots {
+	std::string name;
+	std::optional<int64_t> older_than_micros;
+	std::optional<int64_t> retain_last;
+	std::vector<int64_t> snapshot_ids;
+	bool clean_expired_files = true;
+};
+
+struct ExpireSnapshotsState {
+	bool done = false;
+	int64_t deleted = 0;
+	int64_t retained = 0;
+};
+
+std::string ExpireError(const std::string &message) {
+	return std::string(EXPIRE_SNAPSHOTS_NAME) + ": " + message;
+}
+
+bool IsIntegralType(LogicalTypeId id) {
+	switch (id) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsFiniteTimestamp(int64_t micros) {
+	return micros != std::numeric_limits<int64_t>::max() && micros != -std::numeric_limits<int64_t>::max();
+}
+
+//! The database a maintenance function's table name starts with, which has to be an Iceberg catalog
+//! (maintenance_table_loader.cpp GetMaintenanceIcebergCatalog)
+std::string RequireIcebergDatabase(Context &context, const std::string &database, const std::string &function) {
+	auto rows = QueryInTransaction(context, "SELECT database_name, type FROM duckdb_databases() WHERE "
+	                                        "lower(database_name) = lower(" +
+	                                            SQLString(database) +
+	                                            ") ORDER BY database_name = " + SQLString(database) + " DESC");
+	if (rows.empty()) {
+		throw BinderException("Catalog \"" + database + "\" does not exist!");
+	}
+	auto type = rows[0][1].IsNull() ? std::string() : rows[0][1].ToText();
+	if (type != "iceberg") {
+		throw InvalidInputException(function + ": catalog '" + database + "' is not an Iceberg catalog (type='" + type +
+		                            "')");
+	}
+	return rows[0][0].ToText();
+}
+
+void ExpireSnapshotsBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	ExpireSnapshots expire;
+	auto identifier_value = input.GetConstantArgument(0);
+	if (identifier_value.IsNull()) {
+		throw InvalidInputException(ExpireError("table identifier cannot be NULL"));
+	}
+	auto identifier = identifier_value.ToText();
+	auto empty_component = [&]() {
+		return InvalidInputException(ExpireError("table identifier '" + identifier + "' has an empty component"));
+	};
+	if (identifier.empty() || identifier.front() == '.' || identifier.back() == '.') {
+		throw empty_component();
+	}
+	auto parts = ParseQualifiedName(identifier);
+	// a longer name is a nested schema path when it starts with an attached catalog
+	bool attached = false;
+	if (parts.size() > 3) {
+		auto rows = QueryInTransaction(context, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = "
+		                                        "lower(" +
+		                                            SQLString(parts[0]) + ")");
+		attached = !rows.empty() && GetInt(rows[0][0], 0) > 0;
+	}
+	if (parts.size() < 3 || (parts.size() > 3 && !attached)) {
+		throw InvalidInputException(
+		    ExpireError("table identifier must be 'catalog.schema.table', got '" + identifier + "'"));
+	}
+	for (auto &part : parts) {
+		if (part.empty()) {
+			throw empty_component();
+		}
+	}
+	expire.name = identifier;
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		auto option = Lower(input.GetArgName(i));
+		if (option.empty()) {
+			continue;
+		}
+		auto value = input.GetConstantArgument(i);
+		if (value.IsNull()) {
+			if (option == "older_than" || option == "retain_last") {
+				continue;
+			}
+			throw InvalidInputException(ExpireError("'" + option + "' cannot be NULL"));
+		}
+		if (option == "older_than") {
+			auto micros = value.Cast(factory, factory.ParseType("TIMESTAMP")).Get<timestamp_t>().micros;
+			if (!IsFiniteTimestamp(micros)) {
+				throw InvalidInputException(ExpireError("'older_than' must be a finite timestamp"));
+			}
+			expire.older_than_micros = micros;
+		} else if (option == "retain_last") {
+			auto retain_last = value.Cast(factory, factory.ParseType("BIGINT")).Get<int64_t>();
+			if (retain_last < 1) {
+				throw InvalidInputException(
+				    ExpireError("'retain_last' must be >= 1, got " + std::to_string(retain_last)));
+			}
+			expire.retain_last = retain_last;
+		} else if (option == "snapshot_ids") {
+			auto type = value.GetLogicalType();
+			if (type.GetTypeId() != LogicalTypeId::LIST) {
+				throw InvalidInputException(
+				    ExpireError("'snapshot_ids' must be a list of integers, got " + type.ToText()));
+			}
+			for (idx_t c = 0; c < value.GetChildCount(); c++) {
+				auto child = value.GetChild(c);
+				if (child.IsNull()) {
+					throw InvalidInputException(ExpireError("'snapshot_ids' entries cannot be NULL"));
+				}
+				auto child_type = child.GetLogicalType();
+				if (!IsIntegralType(child_type.GetTypeId())) {
+					throw InvalidInputException(
+					    ExpireError("'snapshot_ids' entries must be integers, got " + child_type.ToText()));
+				}
+				expire.snapshot_ids.push_back(child.Cast(factory, factory.ParseType("BIGINT")).Get<int64_t>());
+			}
+		} else if (option == "clean_expired_files") {
+			expire.clean_expired_files = value.Get<bool>();
+		}
+	}
+	auto database = RequireIcebergDatabase(context, parts[0], EXPIRE_SNAPSHOTS_NAME);
+	input.RegisterDatabaseAccess(database, DatabaseAccess::ALTER_CATALOG);
+	input.AddResultColumn("deleted_snapshots", factory.ParseType("BIGINT"));
+	input.AddResultColumn("retained_snapshots", factory.ParseType("BIGINT"));
+	input.SetBindData<ExpireSnapshots>(std::move(expire));
+}
+
+//! A bounded integer table property (expire_snapshots_planner.cpp GetBoundedIntegerTableProperty)
+int64_t BoundedIntegerProperty(const IcebergTableMetadata &metadata, const std::string &name, int64_t default_value,
+                               int64_t minimum_value, int64_t maximum_value) {
+	auto entry = metadata.properties.find(name);
+	if (entry == metadata.properties.end()) {
+		return default_value;
+	}
+	auto &value = entry->second;
+	auto invalid = [&](const std::string &expected) {
+		return InvalidInputException("Invalid value '" + value + "' for table property '" + name + "': expected " +
+		                             expected);
+	};
+	if (value.empty() || std::isspace(static_cast<unsigned char>(value.front()))) {
+		throw invalid("an integer");
+	}
+	errno = 0;
+	char *end = nullptr;
+	auto result = std::strtoll(value.c_str(), &end, 10);
+	if (errno == ERANGE || end != value.c_str() + value.size()) {
+		throw invalid("an integer");
+	}
+	if (result < minimum_value) {
+		throw invalid("a value >= " + std::to_string(minimum_value));
+	}
+	if (result > maximum_value) {
+		throw invalid("a value <= " + std::to_string(maximum_value));
+	}
+	return result;
+}
+
+int64_t SubtractAge(int64_t now_ms, int64_t age_ms) {
+	constexpr int64_t NINFINITY = -std::numeric_limits<int64_t>::max();
+	if (now_ms < NINFINITY + age_ms) {
+		return NINFINITY;
+	}
+	return now_ms - age_ms;
+}
+
+//! Snapshot timestamps have millisecond precision: round up, so `snapshot_time < older_than` stays strict
+int64_t CeilMicrosToMillis(int64_t micros) {
+	return micros / 1000 + (micros % 1000 > 0 ? 1 : 0);
+}
+
+struct RetentionPolicy {
+	int64_t cutoff_ms = 0;
+	int64_t min_snapshots_to_keep = 1;
+};
+
+//! The snapshots to remove, sorted (expire_snapshots_planner.cpp PlanSnapshotExpiration)
+std::vector<int64_t> PlanSnapshotExpiration(const IcebergTableMetadata &metadata, bool has_refs,
+                                            const ExpireSnapshots &input, int64_t now_ms) {
+	const IcebergRef *main_ref = nullptr;
+	std::optional<std::string> unsupported;
+	for (auto &ref : metadata.refs) {
+		if (ref.name == "main") {
+			main_ref = &ref;
+		} else if (!unsupported || ref.name < *unsupported) {
+			unsupported = ref.name;
+		}
+	}
+	if (unsupported) {
+		throw NotImplementedException("iceberg_expire_snapshots currently supports only the main branch; found "
+		                              "unsupported snapshot reference \"" +
+		                              *unsupported + "\"");
+	}
+	if (metadata.current_snapshot_id && !metadata.FindSnapshot(*metadata.current_snapshot_id)) {
+		throw InvalidConfigurationException("current-snapshot-id points to unknown snapshot " +
+		                                    std::to_string(*metadata.current_snapshot_id));
+	}
+	if (!main_ref) {
+		if (has_refs && metadata.current_snapshot_id) {
+			throw InvalidConfigurationException("Snapshot refs must contain 'main' when current-snapshot-id is set");
+		}
+	} else {
+		if (main_ref->type != "branch") {
+			throw InvalidConfigurationException("Snapshot ref 'main' must be a branch");
+		}
+		if (!metadata.current_snapshot_id) {
+			throw InvalidConfigurationException("Snapshot ref 'main' requires current-snapshot-id");
+		}
+		if (main_ref->snapshot_id != *metadata.current_snapshot_id) {
+			throw InvalidConfigurationException("Snapshot ref 'main' does not match current-snapshot-id");
+		}
+		if (main_ref->max_snapshot_age_ms && *main_ref->max_snapshot_age_ms < 1) {
+			throw InvalidConfigurationException(
+			    "Invalid max-snapshot-age-ms for snapshot ref 'main': expected a positive integer");
+		}
+		if (main_ref->min_snapshots_to_keep && *main_ref->min_snapshots_to_keep < 1) {
+			throw InvalidConfigurationException(
+			    "Invalid min-snapshots-to-keep for snapshot ref 'main': expected a positive integer");
+		}
+	}
+
+	RetentionPolicy global;
+	if (input.older_than_micros) {
+		global.cutoff_ms = CeilMicrosToMillis(*input.older_than_micros);
+	} else {
+		auto max_age = BoundedIntegerProperty(metadata, "history.expire.max-snapshot-age-ms", 5LL * 24 * 60 * 60 * 1000,
+		                                      0, std::numeric_limits<int64_t>::max());
+		global.cutoff_ms = SubtractAge(now_ms, max_age);
+	}
+	if (input.retain_last) {
+		global.min_snapshots_to_keep = *input.retain_last;
+	} else {
+		global.min_snapshots_to_keep = BoundedIntegerProperty(metadata, "history.expire.min-snapshots-to-keep", 1, 1,
+		                                                      std::numeric_limits<int32_t>::max());
+	}
+	auto main_policy = global;
+	if (main_ref) {
+		if (main_ref->min_snapshots_to_keep) {
+			main_policy.min_snapshots_to_keep = *main_ref->min_snapshots_to_keep;
+		}
+		if (main_ref->max_snapshot_age_ms) {
+			main_policy.cutoff_ms = SubtractAge(now_ms, *main_ref->max_snapshot_age_ms);
+		}
+	}
+
+	std::set<int64_t> to_expire;
+	// the global age policy, as if the snapshots were unreferenced; the main ancestry below overrides it
+	for (auto &snapshot : metadata.snapshots) {
+		if (snapshot.timestamp_ms < global.cutoff_ms) {
+			to_expire.insert(snapshot.snapshot_id);
+		}
+	}
+	if (metadata.current_snapshot_id) {
+		int64_t depth = 0;
+		bool prefix_open = true;
+		std::set<int64_t> seen;
+		auto snapshot_id = *metadata.current_snapshot_id;
+		while (auto snapshot = metadata.FindSnapshot(snapshot_id)) {
+			if (!seen.insert(snapshot_id).second) {
+				throw InvalidConfigurationException("Cycle detected in snapshot ancestry at snapshot " +
+				                                    std::to_string(snapshot_id));
+			}
+			bool retain = prefix_open && (depth < main_policy.min_snapshots_to_keep ||
+			                              snapshot->timestamp_ms >= main_policy.cutoff_ms);
+			if (retain) {
+				to_expire.erase(snapshot_id);
+			} else {
+				// a newer timestamp further back does not reopen the prefix
+				prefix_open = false;
+				to_expire.insert(snapshot_id);
+			}
+			depth++;
+			if (!snapshot->parent_snapshot_id) {
+				break;
+			}
+			snapshot_id = *snapshot->parent_snapshot_id;
+		}
+	}
+	// explicit ids override age and count retention, but never the current snapshot
+	for (auto snapshot_id : input.snapshot_ids) {
+		if (!metadata.FindSnapshot(snapshot_id)) {
+			throw InvalidInputException(ExpireError("snapshot " + std::to_string(snapshot_id) + " does not exist"));
+		}
+		if (metadata.current_snapshot_id && snapshot_id == *metadata.current_snapshot_id) {
+			throw InvalidInputException(ExpireError("cannot expire snapshot " + std::to_string(snapshot_id) +
+			                                        " because it is still referenced"));
+		}
+		to_expire.insert(snapshot_id);
+	}
+	return std::vector<int64_t>(to_expire.begin(), to_expire.end());
+}
+
+//! Throws when the transaction changed the table in a way the expiration planner does not see
+//! (iceberg_transaction_data.cpp VerifySnapshotExpirationAllowed)
+void VerifySnapshotExpirationAllowed(const PendingTable &table) {
+	if (!table.appends.empty()) {
+		throw TransactionError("Snapshot expiration cannot follow data changes in the same transaction");
+	}
+	if (table.rolls_back || table.main_snapshot_id) {
+		throw TransactionError("Snapshot expiration cannot be combined with snapshot rollback in the same transaction");
+	}
+	for (auto &update : table.updates) {
+		JsonDocument doc(update, "table update");
+		auto action = JsonString(doc.Root(), "action");
+		if (action == "set-properties" || action == "remove-properties") {
+			throw TransactionError("Snapshot expiration cannot follow table property changes in the same transaction");
+		}
+	}
+}
+
+void ValidateGCEnabled(const IcebergTableMetadata &metadata) {
+	auto entry = metadata.properties.find("gc.enabled");
+	if (entry == metadata.properties.end() || Lower(entry->second) == "true") {
+		return;
+	}
+	if (Lower(entry->second) == "false") {
+		throw InvalidInputException(ExpireError("cannot run when table property 'gc.enabled' is false"));
+	}
+	throw InvalidInputException(ExpireError("invalid value '" + entry->second +
+	                                        "' for table property 'gc.enabled': expected 'true' or 'false'"));
+}
+
+void ExpireSnapshotsInit(TableFunction::InitGlobalInput &input) {
+	auto &context = input.GetContext();
+	auto &expire = input.GetBindData<ExpireSnapshots>();
+	auto object = FindCatalogObject(context, expire.name, true);
+	if (!object) {
+		throw CatalogError("Table with name " + expire.name + " does not exist!");
+	}
+	auto &transaction = *object->transaction;
+	// planning and staging see the same state, which no other function of the statement changes in between
+	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+	auto key = TableKey(object->schema->encoded, object->name);
+	auto &counter = context.GetOrCreateState<IcebergStatementCounter>(
+	    "iceberg_statement_counter", [](Context &) { return std::make_unique<IcebergStatementCounter>(); });
+	auto statement = counter.count.load();
+	std::optional<PendingTable> pending;
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		if (transaction.removed.count(key)) {
+			throw TransactionError("Iceberg table '" + object->name + "' was dropped or renamed in this transaction");
+		}
+		auto staged = transaction.pending.find(key);
+		if (staged != transaction.pending.end()) {
+			pending = staged->second;
+		}
+		if (!transaction.expiration_initialized.count(key)) {
+			auto first = transaction.first_load_statement.find(key);
+			if (first != transaction.first_load_statement.end() && first->second < statement) {
+				if (pending) {
+					VerifySnapshotExpirationAllowed(*pending);
+				}
+				throw TransactionError(ExpireError("table '" + CanonicalTableName(*object) +
+				                                   "' was already accessed in this transaction; run expiration in a "
+				                                   "new transaction"));
+			}
+			transaction.expiration_initialized.insert(key);
+		}
+	}
+	if (!object->loaded) {
+		throw CatalogError("Table with name " + object->name + " does not exist!");
+	}
+	auto current = transaction.GetState(key, object->loaded);
+	auto &metadata = current->table.metadata;
+	if (metadata.format_version > 3) {
+		throw NotImplementedException("This operation is not supported for Iceberg format-version " +
+		                              std::to_string(metadata.format_version) + " tables");
+	}
+	if (pending) {
+		VerifySnapshotExpirationAllowed(*pending);
+	}
+	bool has_refs = false;
+	{
+		JsonDocument doc(current->metadata_json, "table metadata");
+		has_refs = yyjson_is_obj(yyjson_obj_get(doc.Root(), "refs"));
+	}
+	auto now_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	auto to_expire = PlanSnapshotExpiration(metadata, has_refs, expire, now_ms);
+	ValidateGCEnabled(metadata);
+	ExpireSnapshotsState state;
+	state.deleted = static_cast<int64_t>(to_expire.size());
+	state.retained = static_cast<int64_t>(metadata.snapshots.size()) - state.deleted;
+	if (!to_expire.empty()) {
+		if (pending && pending->expires && pending->clean_expired_files != expire.clean_expired_files) {
+			throw InvalidInputException(ExpireError("'clean_expired_files' must match the earlier call in this "
+			                                        "transaction"));
+		}
+		std::vector<IcebergSnapshot> expired;
+		for (auto id : to_expire) {
+			expired.push_back(*metadata.FindSnapshot(id));
+		}
+		auto requirement = std::string("{\"type\": \"assert-ref-snapshot-id\", \"ref\": \"main\", \"snapshot-id\": ") +
+		                   (metadata.current_snapshot_id ? std::to_string(*metadata.current_snapshot_id) : "null") +
+		                   "}";
+		transaction.StageUpdates(*object->schema, object->name, object->loaded, {requirement},
+		                         {RemoveSnapshotsUpdate(std::set<int64_t>(to_expire.begin(), to_expire.end()))});
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		auto &table = transaction.pending[key];
+		table.expires = true;
+		table.clean_expired_files = expire.clean_expired_files;
+		table.expired_snapshots.insert(table.expired_snapshots.end(), expired.begin(), expired.end());
+	}
+	input.SetGlobalState<ExpireSnapshotsState>(state);
+}
+
+void ExpireSnapshotsExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<ExpireSnapshotsState>();
+	auto chunk = input.GetOutputChunk();
+	if (state.done) {
+		chunk.GetVector(0).SetSize(0);
+		chunk.GetVector(1).SetSize(0);
+		return;
+	}
+	state.done = true;
+	auto &factory = input.GetContext().GetFactory();
+	for (idx_t i = 0; i < 2; i++) {
+		auto output = chunk.GetVector(i);
+		output.SetSize(1);
+		output.SetValue(0, Value::Create(factory, i == 0 ? state.deleted : state.retained));
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// iceberg_remove_orphan_files: lists the files under a table location that no metadata of the table references, and
+// deletes the old ones (function/maintenance/iceberg_remove_orphan_files.cpp, maintenance/orphan_scanner.cpp,
+// maintenance/remove_orphan_files_operator.cpp). The S3 storage-route checks of the original are not ported.
+//===--------------------------------------------------------------------===//
+constexpr const char *REMOVE_ORPHAN_FILES_NAME = "iceberg_remove_orphan_files";
+constexpr int64_t ORPHAN_DEFAULT_RETENTION_MICROS = 3LL * 24 * 60 * 60 * 1000000;
+
+struct RemoveOrphanFiles {
+	std::string name;
+	std::string database;
+	std::optional<int64_t> older_than_micros;
+	std::string location;
+	bool dry_run = false;
+};
+
+struct RemoveOrphanFilesResult {
+	std::vector<std::string> file_locations;
+	std::vector<std::string> failed_file_locations;
+	int64_t scanned_files = 0;
+	int64_t referenced_files = 0;
+	std::string error_code = "SUCCESS";
+};
+
+struct RemoveOrphanFilesState {
+	bool done = false;
+	bool dry_run = false;
+	RemoveOrphanFilesResult result;
+};
+
+std::string OrphanError(const std::string &message) {
+	return std::string(REMOVE_ORPHAN_FILES_NAME) + ": " + message;
+}
+
+bool HasUriScheme(const std::string &path) {
+	auto colon = path.find("://");
+	if (colon == std::string::npos || colon == 0 || !std::isalpha(static_cast<unsigned char>(path[0]))) {
+		return false;
+	}
+	for (idx_t i = 1; i < colon; i++) {
+		auto c = static_cast<unsigned char>(path[i]);
+		if (!std::isalnum(c) && c != '+' && c != '-' && c != '.') {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool IsLocalOrphanPath(const std::string &path) {
+	return !HasUriScheme(path);
+}
+
+idx_t OrphanPathStart(const std::string &path) {
+	if (IsLocalOrphanPath(path)) {
+		return 0;
+	}
+	return std::min(path.find('/', path.find("://") + 3), path.size());
+}
+
+bool HasParentDirectoryReference(const std::string &path) {
+	auto start = OrphanPathStart(path);
+	for (auto pos = path.find("..", start); pos != std::string::npos; pos = path.find("..", pos + 2)) {
+		if ((pos == start || path[pos - 1] == '/') && (pos + 2 == path.size() || path[pos + 2] == '/')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+std::string NormalizeLocalOrphanPath(const std::string &path) {
+	bool absolute = !path.empty() && path[0] == '/';
+	std::string result;
+	idx_t start = 0;
+	while (start <= path.size()) {
+		auto end = path.find('/', start);
+		if (end == std::string::npos) {
+			end = path.size();
+		}
+		auto part = path.substr(start, end - start);
+		if (!part.empty() && part != ".") {
+			result += (result.empty() ? "" : "/") + part;
+		}
+		start = end + 1;
+	}
+	return (absolute ? "/" : "") + result;
+}
+
+std::string NormalizeOrphanPath(const std::string &path) {
+	return IsLocalOrphanPath(path) ? NormalizeLocalOrphanPath(path) : path;
+}
+
+bool HasNormalizedPathPrefix(const std::string &path, const std::string &prefix) {
+	if (path == prefix) {
+		return true;
+	}
+	return !prefix.empty() && StartsWith(path, prefix) && (prefix.back() == '/' || path[prefix.size()] == '/');
+}
+
+std::string DirectoryPrefix(const std::string &path) {
+	return EndsWith(path, "/") ? path : path + "/";
+}
+
+bool HasOrphanPathPrefix(const std::string &path, const std::string &prefix) {
+	if (!IsLocalOrphanPath(prefix)) {
+		return StartsWith(DirectoryPrefix(path), DirectoryPrefix(prefix));
+	}
+	return HasNormalizedPathPrefix(NormalizeOrphanPath(path), NormalizeOrphanPath(prefix));
+}
+
+std::string JoinOrphanPath(const std::string &directory, const std::string &child) {
+	return DirectoryPrefix(directory) + child;
+}
+
+void RequireAbsoluteOrphanPath(const std::string &path, const std::string &kind) {
+	if (IsLocalOrphanPath(path) && (path.empty() || path[0] != '/')) {
+		throw InvalidConfigurationException("iceberg_remove_orphan_files requires an absolute " + kind +
+		                                    " path: " + path);
+	}
+}
+
+bool IsSymbolicLink(const std::string &path) {
+#ifdef _WIN32
+	(void)path;
+	return false;
+#else
+	struct stat status;
+	if (lstat(path.c_str(), &status) != 0) {
+		auto error = errno;
+		if (error != ENOENT && error != ENOTDIR) {
+			throw IOException(OrphanError("could not inspect path " + path + ": " + std::strerror(error)));
+		}
+		return false;
+	}
+	return S_ISLNK(status.st_mode);
+#endif
+}
+
+//! A local path, or a component of it, must not be a symbolic link: a link could alias a referenced file
+void ValidateOrphanPath(const std::string &path) {
+	if (HasParentDirectoryReference(path)) {
+		throw InvalidConfigurationException(OrphanError("paths containing '..' are not supported: " + path));
+	}
+	if (!IsLocalOrphanPath(path)) {
+		return;
+	}
+	for (idx_t end = 0; end <= path.size(); end++) {
+		if (end != path.size() && path[end] != '/') {
+			continue;
+		}
+		if (end && IsSymbolicLink(path.substr(0, end))) {
+			throw InvalidConfigurationException(
+			    OrphanError("symbolic links in maintenance paths are not supported: " + path));
+		}
+	}
+}
+
+//! The device and inode of a local file, which identify it whatever path names it
+std::optional<std::pair<uint64_t, uint64_t>> LocalFileIdentity(const std::string &path) {
+#ifdef _WIN32
+	(void)path;
+	return std::nullopt;
+#else
+	struct stat status;
+	if (stat(path.c_str(), &status) != 0) {
+		return std::nullopt;
+	}
+	return std::make_pair(static_cast<uint64_t>(status.st_dev), static_cast<uint64_t>(status.st_ino));
+#endif
+}
+
+const char *CanonicalS3Scheme(const std::string &scheme) {
+	if (scheme == "s3" || scheme == "s3a" || scheme == "s3n") {
+		return "s3";
+	}
+	if (scheme == "gcs" || scheme == "gs") {
+		return "gs";
+	}
+	return scheme == "r2" ? "r2" : nullptr;
+}
+
+//! The key a path is compared by: normalized for a local path, with a canonical scheme for an object store
+std::string OrphanReferenceKey(const std::string &path) {
+	if (IsLocalOrphanPath(path)) {
+		return NormalizeLocalOrphanPath(path);
+	}
+	auto scheme_end = path.find("://");
+	auto scheme = Lower(path.substr(0, scheme_end));
+	auto canonical = CanonicalS3Scheme(scheme);
+	if (!canonical) {
+		throw InvalidInputException("iceberg_remove_orphan_files cannot verify a remote path with scheme '" + scheme +
+		                            "'");
+	}
+	return canonical + path.substr(scheme_end);
+}
+
+//! The files the metadata of a table references
+struct OrphanFileReferences {
+	explicit OrphanFileReferences(const std::string &scan_key)
+	    : scan_scheme_prefix(IsLocalOrphanPath(scan_key) ? std::string()
+	                                                     : scan_key.substr(0, scan_key.find("://") + 3)) {
+	}
+
+	bool Add(const std::string &path, const std::string &key, bool count) {
+		bool comparable = scan_scheme_prefix.empty() ? IsLocalOrphanPath(key) : StartsWith(key, scan_scheme_prefix);
+		if (!comparable) {
+			throw InvalidInputException("iceberg_remove_orphan_files cannot compare reference '" + path +
+			                            "' with the scan location");
+		}
+		return (count ? files : lookup_only).insert(key).second;
+	}
+	bool Contains(const std::string &key) const {
+		if (files.count(key) || lookup_only.count(key)) {
+			return true;
+		}
+		// iceberg_scan accepts custom version hint names under the metadata directory
+		if (!EndsWith(key, ".text") && !EndsWith(key, ".txt")) {
+			return false;
+		}
+		for (auto &directory : metadata_directories) {
+			if (HasNormalizedPathPrefix(key, directory)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	std::string scan_scheme_prefix;
+	std::set<std::string> files;
+	std::set<std::string> lookup_only;
+	std::set<std::string> metadata_directories;
+	std::set<std::pair<uint64_t, uint64_t>> local_ids;
+};
+
+std::string ExpandStoredOrphanPath(const FileSystem &fs, const std::string &path, const std::string &kind) {
+	if (StartsWith(path, "file:/") && path.find_first_of("?#%") != std::string::npos) {
+		throw InvalidConfigurationException(
+		    "iceberg_remove_orphan_files cannot verify a file URI with a query, fragment or percent sign");
+	}
+	// a path the writer persisted must not depend on the home directory of the cleanup session
+	auto expanded = StartsWith(path, "~") ? path : fs.Expand(path);
+	RequireAbsoluteOrphanPath(expanded, kind);
+	return expanded;
+}
+
+bool OrphanGCEnabled(const IcebergTableMetadata &metadata) {
+	auto entry = metadata.properties.find("gc.enabled");
+	if (entry == metadata.properties.end() || Lower(entry->second) == "true") {
+		return true;
+	}
+	if (Lower(entry->second) == "false") {
+		return false;
+	}
+	throw InvalidConfigurationException(OrphanError("invalid value '" + entry->second +
+	                                                "' for table property 'gc.enabled': expected 'true' or 'false'"));
+}
+
+std::optional<int64_t> LastUpdatedMs(const std::string &metadata_json) {
+	JsonDocument doc(metadata_json, "table metadata");
+	auto value = yyjson_obj_get(doc.Root(), "last-updated-ms");
+	return yyjson_is_int(value) ? std::optional<int64_t>(yyjson_get_sint(value)) : std::nullopt;
+}
+
+class ReferencedFileCollector {
+public:
+	ReferencedFileCollector(Context &context, const std::string &table_location, OrphanFileReferences &references)
+	    : context(context), fs(context.GetFileSystem()), table_location(table_location), references(references) {
+	}
+
+	void AddReference(const std::string &path, const std::string &kind, bool count = true) {
+		auto expanded = ExpandStoredOrphanPath(fs, path, kind);
+		if (!references.Add(expanded, OrphanReferenceKey(expanded), count)) {
+			return;
+		}
+		ValidateOrphanPath(expanded);
+		if (IsLocalOrphanPath(expanded)) {
+			if (auto identity = LocalFileIdentity(expanded)) {
+				references.local_ids.insert(*identity);
+			}
+		}
+	}
+
+	void ProtectMetadataDirectory(const std::string &directory) {
+		AddReference(JoinOrphanPath(directory, "version-hint.text"), "version hint", false);
+		references.metadata_directories.insert(OrphanReferenceKey(directory));
+	}
+
+	//! The files a metadata document names itself
+	void CollectMetadataFiles(const std::string &metadata_json) {
+		JsonDocument doc(metadata_json, "table metadata");
+		auto root = doc.Root();
+		auto properties = yyjson_obj_get(root, "properties");
+		auto directory = JsonString(properties, "write.metadata.path");
+		if (!directory.empty()) {
+			ProtectMetadataDirectory(ExpandStoredOrphanPath(fs, directory, "metadata directory"));
+		}
+		size_t index, max;
+		yyjson_val *entry;
+		yyjson_arr_foreach(yyjson_obj_get(root, "snapshots"), index, max, entry) {
+			auto list = JsonString(entry, "manifest-list");
+			if (!list.empty()) {
+				AddReference(list, "manifest list");
+			} else {
+				size_t m_index, m_max;
+				yyjson_val *manifest;
+				yyjson_arr_foreach(yyjson_obj_get(entry, "manifests"), m_index, m_max, manifest) {
+					if (yyjson_is_str(manifest)) {
+						AddReference(yyjson_get_str(manifest), "manifest");
+					}
+				}
+			}
+		}
+		yyjson_arr_foreach(yyjson_obj_get(root, "metadata-log"), index, max, entry) {
+			AddReference(JsonString(entry, "metadata-file"), "metadata log");
+		}
+		yyjson_arr_foreach(yyjson_obj_get(root, "statistics"), index, max, entry) {
+			AddReference(JsonString(entry, "statistics-path"), "statistics");
+		}
+		yyjson_arr_foreach(yyjson_obj_get(root, "partition-statistics"), index, max, entry) {
+			AddReference(JsonString(entry, "statistics-path"), "partition statistics");
+		}
+	}
+
+	//! The manifests and data and delete files of the snapshots
+	void CollectSnapshots(const IcebergTableMetadata &metadata) {
+		auto connection = context.ConnectInTransaction();
+		std::set<std::string> manifest_lists;
+		std::set<std::string> manifests;
+		for (auto &snapshot : metadata.snapshots) {
+			if (!snapshot.manifest_list.empty()) {
+				if (!manifest_lists.insert(snapshot.manifest_list).second) {
+					continue;
+				}
+			} else if (snapshot.manifests.empty()) {
+				if (metadata.format_version == 1) {
+					// an explicit empty v1 inline list contributes no files
+					continue;
+				}
+				throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
+			}
+			for (auto &path : SnapshotManifestPaths(connection, snapshot)) {
+				if (!manifests.insert(path).second) {
+					continue;
+				}
+				AddReference(path, "manifest");
+				for (auto &row : FetchAll(
+				         connection.Execute("SELECT data_file.file_path FROM read_avro(" + SQLString(path) + ")"))) {
+					AddReference(row[0].ToText(), "data or delete file");
+				}
+			}
+		}
+	}
+
+	//! Adds a metadata file and what it references; an error code when cleanup has to stop
+	std::optional<std::string> CollectFromMetadataFile(const std::string &path, const IcebergTableMetadata &catalog,
+	                                                   bool scan_manifests) {
+		bool added = references.Add(path, OrphanReferenceKey(path), true);
+		ValidateOrphanPath(path);
+		bool local = IsLocalOrphanPath(path);
+		if (local && !fs.Stat(path)) {
+			return std::string("MISSING_METADATA_LOCATION");
+		}
+		auto json = EndsWith(path, ".metadata.json.gz") ? ReadGzipFile(context, path) : ReadFile(context, path);
+		auto metadata = ParseTableMetadata(json);
+		auto last_updated = LastUpdatedMs(json);
+		// each load response must agree with its own metadata file
+		if (metadata.table_uuid != catalog.table_uuid || metadata.location != catalog.location ||
+		    last_updated != catalog_last_updated || metadata.current_snapshot_id != catalog.current_snapshot_id) {
+			throw TransactionError(OrphanError("metadata file and catalog describe different table versions"));
+		}
+		ValidateOrphanScanMetadata(metadata);
+		ValidateRetainedSnapshots(metadata, catalog);
+		if (!OrphanGCEnabled(metadata)) {
+			return std::string("GC_DISABLED");
+		}
+		if (added && local) {
+			ValidateOrphanPath(path);
+			if (auto identity = LocalFileIdentity(path)) {
+				references.local_ids.insert(*identity);
+			}
+		}
+		CollectMetadataFiles(json);
+		if (scan_manifests) {
+			ProtectMetadataDirectory(JoinOrphanPath(table_location, "metadata"));
+			CollectSnapshots(metadata);
+		}
+		return std::nullopt;
+	}
+
+	static void ValidateOrphanScanMetadata(const IcebergTableMetadata &metadata) {
+		if (metadata.format_version > 3) {
+			throw NotImplementedException("This operation is not supported for Iceberg format-version " +
+			                              std::to_string(metadata.format_version) + " tables");
+		}
+		std::set<int64_t> ids;
+		for (auto &snapshot : metadata.snapshots) {
+			if (!ids.insert(snapshot.snapshot_id).second) {
+				throw InvalidConfigurationException("Duplicate snapshot ID in Iceberg table metadata");
+			}
+		}
+	}
+
+	//! Every snapshot the catalog advertises must be in the metadata file, with the same manifests
+	static void ValidateRetainedSnapshots(const IcebergTableMetadata &file, const IcebergTableMetadata &catalog) {
+		for (auto &snapshot : catalog.snapshots) {
+			auto retained = file.FindSnapshot(snapshot.snapshot_id);
+			if (!retained || retained->manifest_list != snapshot.manifest_list ||
+			    retained->manifests != snapshot.manifests) {
+				throw TransactionError(OrphanError("catalog and metadata file disagree on retained snapshot " +
+				                                   std::to_string(snapshot.snapshot_id)));
+			}
+		}
+		for (auto source : {&file, &catalog}) {
+			for (auto &ref : source->refs) {
+				if (!file.FindSnapshot(ref.snapshot_id)) {
+					throw InvalidConfigurationException(OrphanError("snapshot reference '" + ref.name +
+					                                                "' points to unknown snapshot " +
+					                                                std::to_string(ref.snapshot_id)));
+				}
+			}
+		}
+	}
+
+	std::optional<int64_t> catalog_last_updated;
+
+private:
+	Context &context;
+	FileSystem fs;
+	const std::string &table_location;
+	OrphanFileReferences &references;
+};
+
+struct OrphanCandidate {
+	idx_t observations = 0;
+	std::optional<std::pair<uint64_t, uint64_t>> local_identity;
+};
+
+//! Lists the files under the scan root that no reference names and that are older than the cutoff
+struct OrphanScanner {
+	OrphanScanner(Context &context, const OrphanFileReferences &references, int64_t older_than, bool for_deletion)
+	    : context(context), fs(context.GetFileSystem()), references(references), older_than(older_than),
+	      for_deletion(for_deletion) {
+	}
+
+	void Scan(const std::string &root) {
+		if (IsLocalOrphanPath(root)) {
+			ScanDirectoryTree(root);
+		} else {
+			ScanPrefix(root);
+		}
+		std::sort(candidates.begin(), candidates.end());
+		candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+	}
+
+	void ScanDirectoryTree(const std::string &root) {
+		std::vector<std::string> pending {root};
+		std::set<std::string> visited;
+		while (!pending.empty()) {
+			auto directory = std::move(pending.back());
+			pending.pop_back();
+			auto directory_key = NormalizeOrphanPath(directory);
+			if (!visited.insert(directory_key).second) {
+				continue;
+			}
+			// a queued directory may have changed since its parent was listed
+			ValidateOrphanPath(directory);
+			std::optional<FileListing> listing;
+			try {
+				listing.emplace(fs.List(directory));
+			} catch (std::exception &) {
+				if (directory != root || fs.Stat(root)) {
+					throw IOException(OrphanError("could not list directory: " + directory));
+				}
+				continue;
+			}
+			for (idx_t i = 0; i < listing->GetEntryCount(); i++) {
+				auto name = listing->GetEntryPath(i);
+				if (name.empty()) {
+					continue;
+				}
+				auto path = StartsWith(name, "/") ? fs.Expand(name) : JoinOrphanPath(directory, name);
+				auto key = NormalizeOrphanPath(path);
+				if (!HasNormalizedPathPrefix(key, directory_key)) {
+					throw InvalidConfigurationException(
+					    OrphanError("listed path is outside its scan directory: " + path));
+				}
+				ValidateOrphanPath(path);
+				auto metadata = fs.Stat(path);
+				if (!metadata) {
+					continue;
+				}
+				if (metadata->GetType() == FileType::DIRECTORY) {
+					pending.push_back(std::move(path));
+				} else if (metadata->GetType() == FileType::REGULAR) {
+					scanned++;
+					auto last_modified = metadata->GetLastModified();
+					ScanFile(path, key, last_modified ? std::optional<int64_t>(last_modified->micros) : std::nullopt,
+					         LocalFileIdentity(path), true);
+				}
+			}
+		}
+	}
+
+	void ScanPrefix(const std::string &root) {
+		auto prefix = DirectoryPrefix(root);
+		auto key_prefix = OrphanReferenceKey(prefix);
+		for (auto &path : fs.Glob(prefix + "**")) {
+			if (!StartsWith(path, prefix)) {
+				throw InvalidConfigurationException(
+				    OrphanError("invalid listing result for S3 prefix " + prefix + ": " + path));
+			}
+			scanned++;
+			if (path.find_first_of("?#") != std::string::npos || HasParentDirectoryReference(path)) {
+				continue;
+			}
+			auto metadata = fs.Stat(path);
+			auto last_modified = metadata ? metadata->GetLastModified() : std::nullopt;
+			if (!last_modified || last_modified->micros <= 0) {
+				continue;
+			}
+			ScanFile(path, key_prefix + path.substr(prefix.size()), last_modified->micros, std::nullopt, true);
+		}
+	}
+
+	void ScanFile(const std::string &path, const std::string &key, std::optional<int64_t> last_modified,
+	              std::optional<std::pair<uint64_t, uint64_t>> identity, bool observed) {
+		if (references.Contains(key)) {
+			return;
+		}
+		if (identity && references.local_ids.count(*identity)) {
+			return;
+		}
+		auto modified = last_modified.value_or(0);
+		if (!IsFiniteTimestamp(modified) || modified >= older_than) {
+			return;
+		}
+		if (for_deletion) {
+			auto &candidate = delete_candidates[path];
+			if (observed) {
+				candidate.observations++;
+			}
+			candidate.local_identity = identity;
+		} else {
+			candidates.push_back(path);
+		}
+	}
+
+	Context &context;
+	FileSystem fs;
+	const OrphanFileReferences &references;
+	int64_t older_than;
+	bool for_deletion;
+	int64_t scanned = 0;
+	std::vector<std::string> candidates;
+	std::map<std::string, OrphanCandidate> delete_candidates;
+};
+
+//! A fresh load of a table from the catalog, outside the transaction's view
+std::shared_ptr<LoadedTable> LoadCommittedTable(Context &context, const CatalogObject &object) {
+	auto &database = *object.database;
+	auto response =
+	    Request(context, database.options,
+	            database.Url("namespaces/" + object.schema->encoded + "/tables/" + UrlEncode(object.name)), true, true);
+	if (response.missing) {
+		throw CatalogError("Table with name " + object.name + " does not exist!");
+	}
+	return database.ParseLoadResult(context, response.body, object.name);
+}
+
+void RemoveOrphanFilesBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto identifier_value = input.GetConstantArgument(0);
+	if (identifier_value.IsNull()) {
+		throw InvalidInputException(OrphanError("table identifier cannot be NULL"));
+	}
+	auto identifier = identifier_value.ToText();
+	if (!identifier.empty() && identifier.back() == '.') {
+		throw InvalidInputException("Table name " + identifier + " has an empty component");
+	}
+	CheckTableName(context, identifier);
+	RemoveOrphanFiles orphan;
+	orphan.name = identifier;
+	auto parts = ParseQualifiedName(identifier);
+	if (parts.size() < 3) {
+		// the plan reloads the table by name when it runs: keep the name it resolves to now
+		auto object = FindCatalogObject(context, identifier, true);
+		if (!object) {
+			auto rows = QueryInTransaction(context, "SELECT count(*) FROM duckdb_tables() WHERE table_name = " +
+			                                            SQLString(parts.back()));
+			if (!rows.empty() && GetInt(rows[0][0], 0) > 0) {
+				throw InvalidInputException(OrphanError("'" + identifier + "' is not an Iceberg table"));
+			}
+			throw CatalogError("Table with name " + identifier + " does not exist!");
+		}
+		orphan.name = CanonicalTableName(*object);
+		parts = ParseQualifiedName(orphan.name);
+	}
+	orphan.database = parts[0];
+	for (idx_t i = 0; i < input.GetArgCount(); i++) {
+		auto option = Lower(input.GetArgName(i));
+		if (option.empty()) {
+			continue;
+		}
+		auto value = input.GetConstantArgument(i);
+		if (value.IsNull()) {
+			throw InvalidInputException(OrphanError("'" + option + "' cannot be NULL"));
+		}
+		if (option == "older_than") {
+			auto micros = value.Cast(factory, factory.ParseType("TIMESTAMP")).Get<timestamp_t>().micros;
+			if (!IsFiniteTimestamp(micros)) {
+				throw InvalidInputException(OrphanError("'older_than' must be a finite timestamp"));
+			}
+			orphan.older_than_micros = micros;
+		} else if (option == "location") {
+			orphan.location = value.ToText();
+			if (orphan.location.empty()) {
+				throw InvalidInputException(OrphanError("'location' cannot be empty"));
+			}
+		} else if (option == "dry_run") {
+			orphan.dry_run = value.Get<bool>();
+		}
+	}
+	if (!orphan.dry_run) {
+		orphan.database = RequireIcebergDatabase(context, orphan.database, REMOVE_ORPHAN_FILES_NAME);
+		input.RegisterDatabaseAccess(orphan.database, DatabaseAccess::MODIFY_DATA);
+	}
+	auto varchar_list = factory.ParseType("VARCHAR[]");
+	auto bigint = factory.ParseType("BIGINT");
+	input.AddResultColumn("orphan_file_locations", varchar_list);
+	input.AddResultColumn("deleted_file_count", bigint);
+	input.AddResultColumn("scanned_files", bigint);
+	input.AddResultColumn("referenced_files", bigint);
+	input.AddResultColumn("error_code", factory.ParseType("VARCHAR"));
+	input.AddResultColumn("failed_file_locations", varchar_list);
+	input.AddResultColumn("failed_file_count", bigint);
+	input.SetBindData<RemoveOrphanFiles>(std::move(orphan));
+}
+
+RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveOrphanFiles &input) {
+	if (!input.dry_run && !context.IsAutoCommit()) {
+		throw TransactionError(OrphanError("physical file deletion requires autocommit"));
+	}
+	auto now_micros =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	auto default_cutoff = now_micros - ORPHAN_DEFAULT_RETENTION_MICROS;
+	auto older_than = input.older_than_micros.value_or(default_cutoff);
+	RemoveOrphanFilesResult result;
+	if (!input.dry_run && older_than > default_cutoff) {
+		result.error_code = "RETENTION_TOO_SHORT";
+		return result;
+	}
+	RequireIcebergDatabase(context, input.database, REMOVE_ORPHAN_FILES_NAME);
+	auto object = FindCatalogObject(context, input.name, true);
+	if (!object || !object->loaded) {
+		throw CatalogError("Table with name " + input.name + " does not exist!");
+	}
+	auto &transaction = *object->transaction;
+	// cleanup is serialized with the other maintenance functions of the statement
+	std::lock_guard<std::mutex> update_guard(transaction.update_lock);
+	auto key = TableKey(object->schema->encoded, object->name);
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		if (transaction.pending.count(key) || transaction.removed.count(key)) {
+			throw TransactionError(std::string(REMOVE_ORPHAN_FILES_NAME) +
+			                       " requires an unmodified catalog table; use a new transaction for '" + object->name +
+			                       "'");
+		}
+	}
+	auto expected = object->loaded;
+	auto load_table = [&](const LoadedTable &expect) {
+		auto loaded = LoadCommittedTable(context, *object);
+		auto &metadata = loaded->table.metadata;
+		if (metadata.table_uuid.empty() || metadata.table_uuid != expect.table.metadata.table_uuid ||
+		    metadata.location != expect.table.metadata.location) {
+			throw TransactionError(OrphanError("table identity or location changed during orphan scanning"));
+		}
+		return loaded;
+	};
+	auto response = load_table(*expected);
+	auto &catalog_metadata = response->table.metadata;
+	ReferencedFileCollector::ValidateOrphanScanMetadata(catalog_metadata);
+	if (!OrphanGCEnabled(catalog_metadata)) {
+		result.error_code = "GC_DISABLED";
+		return result;
+	}
+	if (response->metadata_location.empty()) {
+		result.error_code = "MISSING_METADATA_LOCATION";
+		return result;
+	}
+	auto fs = context.GetFileSystem();
+	if (catalog_metadata.location.empty()) {
+		result.error_code = "PREFIX_MISMATCH";
+		return result;
+	}
+	auto table_location = ExpandStoredOrphanPath(fs, catalog_metadata.location, "table location");
+	auto scan_root = input.location.empty() ? table_location : fs.Expand(input.location);
+	if (HasParentDirectoryReference(scan_root) || !HasOrphanPathPrefix(scan_root, table_location)) {
+		result.error_code = "PREFIX_MISMATCH";
+		return result;
+	}
+	RequireAbsoluteOrphanPath(scan_root, "scan location");
+	if (!input.dry_run && NormalizeOrphanPath(scan_root).find_first_not_of('/') == std::string::npos) {
+		throw InvalidConfigurationException(
+		    OrphanError("physical deletion requires a directory below the storage root"));
+	}
+	if (!input.dry_run && !IsLocalOrphanPath(scan_root) && !StartsWith(scan_root, "s3://")) {
+		throw NotImplementedException(OrphanError("physical deletion is only supported for local paths and s3://"));
+	}
+	if (!IsLocalOrphanPath(scan_root) && !CanonicalS3Scheme(Lower(scan_root.substr(0, scan_root.find("://"))))) {
+		throw InvalidInputException(OrphanError("unsupported remote scan location " + scan_root));
+	}
+	auto metadata_location = ExpandStoredOrphanPath(fs, response->metadata_location, "metadata-location");
+	OrphanFileReferences references(OrphanReferenceKey(scan_root));
+	ReferencedFileCollector collector(context, table_location, references);
+	collector.catalog_last_updated = LastUpdatedMs(response->metadata_json);
+	if (auto error = collector.CollectFromMetadataFile(metadata_location, catalog_metadata, true)) {
+		result.error_code = *error;
+		return result;
+	}
+	collector.CollectMetadataFiles(response->metadata_json);
+	OrphanScanner scanner(context, references, older_than, !input.dry_run);
+	scanner.Scan(scan_root);
+	result.scanned_files = scanner.scanned;
+	result.referenced_files = static_cast<int64_t>(references.files.size());
+	if (scanner.delete_candidates.empty()) {
+		result.file_locations = std::move(scanner.candidates);
+		return result;
+	}
+	// appends publish new files within the retention period: protect what the head of the table names now
+	auto refreshed = load_table(*response);
+	if (refreshed->metadata_location.empty()) {
+		result.error_code = "MISSING_METADATA_LOCATION";
+		return result;
+	}
+	ReferencedFileCollector::ValidateOrphanScanMetadata(refreshed->table.metadata);
+	if (!OrphanGCEnabled(refreshed->table.metadata)) {
+		result.error_code = "GC_DISABLED";
+		return result;
+	}
+	if (refreshed->metadata_location != response->metadata_location) {
+		collector.catalog_last_updated = LastUpdatedMs(refreshed->metadata_json);
+		auto path = ExpandStoredOrphanPath(fs, refreshed->metadata_location, "metadata-location");
+		if (auto error = collector.CollectFromMetadataFile(path, refreshed->table.metadata, false)) {
+			result.error_code = *error;
+			return result;
+		}
+	}
+	collector.CollectMetadataFiles(refreshed->metadata_json);
+	for (auto &entry : scanner.delete_candidates) {
+		auto &path = entry.first;
+		auto &file = entry.second;
+		if (references.Contains(OrphanReferenceKey(path)) ||
+		    (file.local_identity && references.local_ids.count(*file.local_identity))) {
+			continue;
+		}
+		bool deleted = false;
+		if (file.observations == 1) {
+			try {
+				if (IsLocalOrphanPath(path)) {
+					ValidateOrphanPath(path);
+				}
+				fs.Remove(path);
+				deleted = true;
+			} catch (Exception &ex) {
+				auto code = ex.GetCode();
+				if (code / 1000 != DUCKDB_V2_ERROR_IO_GENERAL / 1000 &&
+				    code != DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION) {
+					throw;
+				}
+			}
+		}
+		if (deleted) {
+			result.file_locations.push_back(path);
+		} else {
+			result.failed_file_locations.push_back(path);
+			result.error_code = "FILE_DELETE_FAILED";
+		}
+	}
+	return result;
+}
+
+void RemoveOrphanFilesInit(TableFunction::InitGlobalInput &input) {
+	auto &orphan = input.GetBindData<RemoveOrphanFiles>();
+	RemoveOrphanFilesState state;
+	state.dry_run = orphan.dry_run;
+	state.result = ExecuteRemoveOrphanFiles(input.GetContext(), orphan);
+	input.SetGlobalState<RemoveOrphanFilesState>(std::move(state));
+}
+
+Value VarcharList(Factory &factory, const std::vector<std::string> &paths) {
+	if (paths.empty()) {
+		return Value::CreateList(factory, factory.ParseType("VARCHAR"));
+	}
+	std::vector<Value> values;
+	for (auto &path : paths) {
+		values.push_back(Value::Create(factory, varchar_t(path)));
+	}
+	return Value::CreateList(factory, values);
+}
+
+void RemoveOrphanFilesExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<RemoveOrphanFilesState>();
+	auto chunk = input.GetOutputChunk();
+	if (state.done) {
+		for (idx_t i = 0; i < 7; i++) {
+			chunk.GetVector(i).SetSize(0);
+		}
+		return;
+	}
+	state.done = true;
+	auto &factory = input.GetContext().GetFactory();
+	auto &result = state.result;
+	std::vector<Value> values;
+	values.push_back(VarcharList(factory, result.file_locations));
+	values.push_back(Value::Create(factory, static_cast<int64_t>(state.dry_run ? 0 : result.file_locations.size())));
+	values.push_back(Value::Create(factory, result.scanned_files));
+	values.push_back(Value::Create(factory, result.referenced_files));
+	values.push_back(Value::Create(factory, varchar_t(result.error_code)));
+	values.push_back(VarcharList(factory, result.failed_file_locations));
+	values.push_back(Value::Create(factory, static_cast<int64_t>(result.failed_file_locations.size())));
+	for (idx_t i = 0; i < values.size(); i++) {
+		auto output = chunk.GetVector(i);
+		output.SetSize(1);
+		output.SetValue(0, values[i]);
+	}
+}
+
+void RemoveOrphanFilesToString(TableFunction::ToStringInput &input) {
+	auto &orphan = input.GetBindData<RemoveOrphanFiles>();
+	input.Set("Table", orphan.name);
+	input.Set("Dry Run", orphan.dry_run ? "true" : "false");
+}
+
+//===--------------------------------------------------------------------===//
 // iceberg_move_column: moves a column, or a field of a struct, first or before or after a sibling, in a new schema
 //===--------------------------------------------------------------------===//
 enum class ColumnMove : uint8_t { FIRST, BEFORE, AFTER };
@@ -8317,6 +9987,9 @@ void RewriteDataFilesInit(TableFunction::InitGlobalInput &input) {
 		std::lock_guard<std::mutex> guard(object->transaction->lock);
 		object->transaction->pending[key].rewrites = true;
 	}
+	RecordWrittenFiles(context, *object->transaction,
+	                   object->database->database_name + "." + object->schema->key + "." + object->name,
+	                   "REWRITE_DATA_FILES", changes.data_files);
 	input.SetGlobalState<RewriteDataFilesState>(result);
 }
 
@@ -8476,6 +10149,34 @@ void RegisterCatalogFunctions(Extension &extension, Factory &factory) {
 	rewrite.SetInitGlobalCallback(RewriteDataFilesInit);
 	rewrite.SetExecCallback(RewriteDataFilesExec);
 	extension.Register(rewrite);
+
+	auto expire = TableFunction::Create(factory);
+	expire.SetName(EXPIRE_SNAPSHOTS_NAME);
+	expire.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddTypedKwarg("options", "older_than", factory.ParseType("TIMESTAMP"));
+		signature.AddTypedKwarg("options", "retain_last", factory.ParseType("BIGINT"));
+		signature.AddTypedKwarg("options", "snapshot_ids", factory.CreateType(LogicalTypeId::ANY));
+		signature.AddTypedKwarg("options", "clean_expired_files", factory.ParseType("BOOLEAN"));
+	});
+	expire.SetBindCallback(ExpireSnapshotsBind);
+	expire.SetInitGlobalCallback(ExpireSnapshotsInit);
+	expire.SetExecCallback(ExpireSnapshotsExec);
+	extension.Register(expire);
+
+	auto orphan = TableFunction::Create(factory);
+	orphan.SetName(REMOVE_ORPHAN_FILES_NAME);
+	orphan.WithSignature([&](FunctionSignature &signature) {
+		signature.AddParameter(factory.ParseType("VARCHAR"));
+		signature.AddTypedKwarg("options", "older_than", factory.ParseType("TIMESTAMP"));
+		signature.AddTypedKwarg("options", "location", factory.ParseType("VARCHAR"));
+		signature.AddTypedKwarg("options", "dry_run", factory.ParseType("BOOLEAN"));
+	});
+	orphan.SetBindCallback(RemoveOrphanFilesBind);
+	orphan.SetInitGlobalCallback(RemoveOrphanFilesInit);
+	orphan.SetExecCallback(RemoveOrphanFilesExec);
+	orphan.SetToStringCallback(RemoveOrphanFilesToString);
+	extension.Register(orphan);
 }
 
 } // namespace

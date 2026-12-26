@@ -1,15 +1,21 @@
 #include "iceberg_v2.hpp"
 
+#include "yyjson.hpp"
+
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <type_traits>
 
 namespace iceberg_v2 {
+
+using namespace duckdb_yyjson; // NOLINT
 
 namespace {
 
@@ -1052,6 +1058,582 @@ void PartitionsBindReplace(TableFunction::BindReplaceInput &input) {
 	input.ReplaceWithQuery(ValuesQuery(columns, rows));
 }
 
+//===--------------------------------------------------------------------===//
+// iceberg_table_stats and iceberg_partition_statistics: the statistics files the table metadata registers
+// (function/metadata/iceberg_table_stats.cpp, iceberg_partition_statistics.cpp)
+//===--------------------------------------------------------------------===//
+constexpr const char *THETA_SKETCH_BLOB_TYPE = "apache-datasketches-theta-v1";
+
+struct StatisticsBlob {
+	std::string type;
+	int64_t snapshot_id = 0;
+	int64_t sequence_number = 0;
+	std::vector<int32_t> fields;
+	std::map<std::string, std::string> properties;
+	//! For a footer entry: whether it has properties at all
+	bool has_properties = false;
+};
+
+struct StatisticsFile {
+	int64_t snapshot_id = 0;
+	std::string path;
+	int64_t file_size_in_bytes = 0;
+	int64_t file_footer_size_in_bytes = 0;
+	std::vector<StatisticsBlob> blobs;
+};
+
+struct JsonDoc {
+	JsonDoc(const char *data, size_t size) : doc(yyjson_read(data, size, 0)) {
+	}
+	~JsonDoc() {
+		if (doc) {
+			yyjson_doc_free(doc);
+		}
+	}
+	JsonDoc(const JsonDoc &) = delete;
+	JsonDoc &operator=(const JsonDoc &) = delete;
+	yyjson_val *Root() const {
+		return doc ? yyjson_doc_get_root(doc) : nullptr;
+	}
+	yyjson_doc *doc;
+};
+
+int64_t JsonInteger(yyjson_val *object, const char *key) {
+	auto value = yyjson_obj_get(object, key);
+	return yyjson_is_int(value) ? yyjson_get_sint(value) : 0;
+}
+
+std::string JsonText(yyjson_val *object, const char *key) {
+	auto value = yyjson_obj_get(object, key);
+	return yyjson_is_str(value) ? std::string(yyjson_get_str(value), yyjson_get_len(value)) : std::string();
+}
+
+std::map<std::string, std::string> JsonStringMap(yyjson_val *object) {
+	std::map<std::string, std::string> result;
+	size_t index, max;
+	yyjson_val *key, *value;
+	yyjson_obj_foreach(object, index, max, key, value) {
+		if (yyjson_is_str(value)) {
+			result[yyjson_get_str(key)] = std::string(yyjson_get_str(value), yyjson_get_len(value));
+		}
+	}
+	return result;
+}
+
+std::vector<int32_t> JsonFieldIds(yyjson_val *array) {
+	std::vector<int32_t> result;
+	size_t index, max;
+	yyjson_val *value;
+	yyjson_arr_foreach(array, index, max, value) {
+		result.push_back(static_cast<int32_t>(yyjson_get_sint(value)));
+	}
+	return result;
+}
+
+//! The `statistics` or `partition-statistics` entries of a table's metadata
+std::vector<StatisticsFile> RegisteredStatisticsFiles(const std::string &metadata_json, const char *key) {
+	std::vector<StatisticsFile> result;
+	JsonDoc doc(metadata_json.data(), metadata_json.size());
+	size_t index, max;
+	yyjson_val *entry;
+	yyjson_arr_foreach(yyjson_obj_get(doc.Root(), key), index, max, entry) {
+		StatisticsFile file;
+		file.snapshot_id = JsonInteger(entry, "snapshot-id");
+		file.path = JsonText(entry, "statistics-path");
+		file.file_size_in_bytes = JsonInteger(entry, "file-size-in-bytes");
+		file.file_footer_size_in_bytes = JsonInteger(entry, "file-footer-size-in-bytes");
+		size_t b_index, b_max;
+		yyjson_val *blob_entry;
+		yyjson_arr_foreach(yyjson_obj_get(entry, "blob-metadata"), b_index, b_max, blob_entry) {
+			StatisticsBlob blob;
+			blob.type = JsonText(blob_entry, "type");
+			blob.snapshot_id = JsonInteger(blob_entry, "snapshot-id");
+			blob.sequence_number = JsonInteger(blob_entry, "sequence-number");
+			blob.fields = JsonFieldIds(yyjson_obj_get(blob_entry, "fields"));
+			blob.properties = JsonStringMap(yyjson_obj_get(blob_entry, "properties"));
+			file.blobs.push_back(std::move(blob));
+		}
+		result.push_back(std::move(file));
+	}
+	return result;
+}
+
+//! A statistics path relative to the table location, or one `allow_moved_paths` relocates
+std::string ResolveStatisticsPath(const IcebergResolvedTable &table, const IcebergOptions &options,
+                                  const std::string &path) {
+	bool absolute = StartsWith(path, "/") || path.find("://") != std::string::npos ||
+	                (path.size() > 2 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
+	                 (path[2] == '/' || path[2] == '\\'));
+	if (!absolute) {
+		auto &location = table.table_location;
+		return EndsWith(location, "/") || location.empty() ? location + path : location + "/" + path;
+	}
+	return options.ResolvePath(table.table_location, path);
+}
+
+//! Why a Puffin footer blob entry is invalid, or empty
+std::string ParsePuffinBlob(yyjson_val *object, StatisticsBlob &blob) {
+	auto type = yyjson_obj_get(object, "type");
+	if (!yyjson_is_str(type)) {
+		return "Puffin blob metadata property 'type' is missing or not a string";
+	}
+	blob.type = yyjson_get_str(type);
+	auto fields = yyjson_obj_get(object, "fields");
+	if (!yyjson_is_arr(fields)) {
+		return "Puffin blob metadata property 'fields' is missing or not an array";
+	}
+	size_t index, max;
+	yyjson_val *field;
+	yyjson_arr_foreach(fields, index, max, field) {
+		if (!yyjson_is_int(field)) {
+			return "Puffin blob metadata field-id is not an integer";
+		}
+		blob.fields.push_back(static_cast<int32_t>(yyjson_get_sint(field)));
+	}
+	int64_t ignored;
+	for (auto entry :
+	     {std::make_pair("snapshot-id", &blob.snapshot_id), std::make_pair("sequence-number", &blob.sequence_number),
+	      std::make_pair("offset", &ignored), std::make_pair("length", &ignored)}) {
+		auto value = yyjson_obj_get(object, entry.first);
+		if (!value) {
+			return std::string("Puffin blob metadata property '") + entry.first + "' is missing";
+		}
+		if (!yyjson_is_int(value)) {
+			return std::string("Puffin blob metadata property '") + entry.first + "' is not an integer";
+		}
+		*entry.second = yyjson_get_sint(value);
+	}
+	auto codec = yyjson_obj_get(object, "compression-codec");
+	if (codec && !yyjson_is_null(codec) && !yyjson_is_str(codec)) {
+		return "Puffin blob metadata property 'compression-codec' is not a string";
+	}
+	auto properties = yyjson_obj_get(object, "properties");
+	if (properties && !yyjson_is_null(properties)) {
+		if (!yyjson_is_obj(properties)) {
+			return "Puffin blob metadata properties is not an object";
+		}
+		size_t p_index, p_max;
+		yyjson_val *key, *value;
+		yyjson_obj_foreach(properties, p_index, p_max, key, value) {
+			if (!yyjson_is_str(value)) {
+				return "Puffin blob metadata property value is not a string";
+			}
+			blob.properties.emplace(yyjson_get_str(key), std::string(yyjson_get_str(value), yyjson_get_len(value)));
+		}
+		blob.has_properties = true;
+	}
+	return std::string();
+}
+
+uint32_t LoadLittleEndian32(const char *data) {
+	uint32_t result = 0;
+	for (idx_t i = 0; i < 4; i++) {
+		result |= static_cast<uint32_t>(static_cast<uint8_t>(data[i])) << (8 * i);
+	}
+	return result;
+}
+
+//! The blob entries of a Puffin file's footer, or why the footer does not match the registration
+std::string ReadPuffinFooter(Context &context, const std::string &path, int64_t expected_file_size,
+                             int64_t expected_footer_size, std::vector<StatisticsBlob> &blobs) {
+	static constexpr const char MAGIC[] = "PFA1";
+	static constexpr idx_t TRAILER_SIZE = 12;
+	static constexpr idx_t FIXED_SIZE = 4 + TRAILER_SIZE;
+	auto handle = context.GetFileSystem().OpenFile(path, {FileFlags::READ});
+	auto file_size = static_cast<int64_t>(handle.Size());
+	if (file_size != expected_file_size) {
+		return "Puffin file '" + path + "' size mismatch: expected " + std::to_string(expected_file_size) +
+		       " bytes, found " + std::to_string(file_size) + " bytes";
+	}
+	if (file_size < static_cast<int64_t>(4 + FIXED_SIZE)) {
+		return "Puffin file '" + path + "' is too small to be valid";
+	}
+	char trailer[TRAILER_SIZE];
+	if (handle.ReadAt(trailer, TRAILER_SIZE, static_cast<idx_t>(file_size) - TRAILER_SIZE) != TRAILER_SIZE) {
+		return "Puffin file '" + path + "' is too small to be valid";
+	}
+	if (std::memcmp(trailer + 8, MAGIC, 4) != 0) {
+		return "Puffin file '" + path + "' has invalid trailing magic";
+	}
+	if (LoadLittleEndian32(trailer + 4) & 0x1) {
+		return "Puffin file '" + path + "' uses a compressed footer payload, which is not supported";
+	}
+	auto payload_size = static_cast<int32_t>(LoadLittleEndian32(trailer));
+	if (payload_size < 0) {
+		return "Puffin file '" + path + "' has a negative footer payload size";
+	}
+	auto footer_size = static_cast<idx_t>(payload_size) + FIXED_SIZE;
+	if (footer_size != static_cast<idx_t>(expected_footer_size)) {
+		return "Puffin file '" + path + "' footer size mismatch: expected " + std::to_string(expected_footer_size) +
+		       " bytes, found " + std::to_string(footer_size) + " bytes";
+	}
+	if (footer_size > static_cast<idx_t>(file_size)) {
+		return "Puffin file '" + path + "' footer extends past the end of the file";
+	}
+	auto payload_start = file_size - static_cast<int64_t>(TRAILER_SIZE) - payload_size;
+	if (payload_start < 4) {
+		return "Puffin file '" + path + "' has an invalid footer payload offset";
+	}
+	std::string footer(4 + static_cast<idx_t>(payload_size), '\0');
+	handle.ReadAt(&footer[0], footer.size(), static_cast<idx_t>(payload_start - 4));
+	if (std::memcmp(footer.data(), MAGIC, 4) != 0) {
+		return "Puffin file '" + path + "' has invalid footer leading magic";
+	}
+	yyjson_read_err error;
+	auto doc = yyjson_read_opts(&footer[4], static_cast<size_t>(payload_size), 0, nullptr, &error);
+	if (!doc) {
+		return "Puffin file '" + path + "' has invalid footer JSON at byte " + std::to_string(error.pos) + ": " +
+		       error.msg;
+	}
+	std::string message;
+	auto root = yyjson_doc_get_root(doc);
+	auto entries = yyjson_obj_get(root, "blobs");
+	if (!yyjson_is_arr(entries)) {
+		message = "Puffin file metadata property 'blobs' is missing or not an array";
+	} else {
+		size_t index, max;
+		yyjson_val *entry;
+		yyjson_arr_foreach(entries, index, max, entry) {
+			StatisticsBlob blob;
+			message = ParsePuffinBlob(entry, blob);
+			if (!message.empty()) {
+				break;
+			}
+			blobs.push_back(std::move(blob));
+		}
+	}
+	yyjson_doc_free(doc);
+	return message.empty() ? message : "Puffin file '" + path + "' has invalid metadata: " + message;
+}
+
+bool BlobMatches(const StatisticsBlob &registered, const StatisticsBlob &in_file) {
+	if (registered.type != in_file.type || registered.snapshot_id != in_file.snapshot_id ||
+	    registered.sequence_number != in_file.sequence_number || registered.fields != in_file.fields) {
+		return false;
+	}
+	// Iceberg permits the registration to contain a subset of the Puffin blob's properties
+	for (auto &property : registered.properties) {
+		auto entry = in_file.properties.find(property.first);
+		if (!in_file.has_properties || entry == in_file.properties.end() || entry->second != property.second) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Assigns a distinct footer entry to each registration, reassigning earlier ones along a chain when needed
+bool MatchBlob(idx_t index, const std::vector<StatisticsBlob> &registered, const std::vector<StatisticsBlob> &footer,
+               std::vector<std::optional<idx_t>> &owners) {
+	if (index < footer.size() && !owners[index] && BlobMatches(registered[index], footer[index])) {
+		owners[index] = index;
+		return true;
+	}
+	const auto root = footer.size();
+	std::vector<idx_t> pending {root};
+	std::vector<std::optional<idx_t>> parent(footer.size());
+	for (idx_t next = 0; next < pending.size(); next++) {
+		auto from = pending[next];
+		auto &blob = registered[from == root ? index : *owners[from]];
+		for (idx_t i = 0; i < footer.size(); i++) {
+			if (parent[i] || !BlobMatches(blob, footer[i])) {
+				continue;
+			}
+			parent[i] = from;
+			if (owners[i]) {
+				pending.push_back(i);
+				continue;
+			}
+			auto slot = i;
+			while (from != root) {
+				owners[slot] = owners[from];
+				slot = from;
+				from = *parent[slot];
+			}
+			owners[slot] = index;
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The registered blobs of a statistics file, with the properties of the footer entries they match
+std::vector<StatisticsBlob> ReadStatisticsBlobs(Context &context, const StatisticsFile &file, const std::string &path) {
+	std::vector<StatisticsBlob> in_file;
+	auto error = ReadPuffinFooter(context, path, file.file_size_in_bytes, file.file_footer_size_in_bytes, in_file);
+	if (!error.empty()) {
+		throw InvalidConfigurationException("Statistics file of snapshot " + std::to_string(file.snapshot_id) + ": " +
+		                                    error);
+	}
+	std::vector<std::optional<idx_t>> owners(in_file.size());
+	for (idx_t i = 0; i < file.blobs.size(); i++) {
+		if (!MatchBlob(i, file.blobs, in_file, owners)) {
+			auto &blob = file.blobs[i];
+			throw InvalidConfigurationException("Statistics file '" + path +
+			                                    "' has no distinct footer entry matching registered blob '" +
+			                                    blob.type + "' for snapshot " + std::to_string(blob.snapshot_id) +
+			                                    ", sequence number " + std::to_string(blob.sequence_number));
+		}
+	}
+	auto result = file.blobs;
+	for (idx_t i = 0; i < owners.size(); i++) {
+		if (owners[i] && in_file[i].has_properties) {
+			result[*owners[i]].properties = std::move(in_file[i].properties);
+		}
+	}
+	return result;
+}
+
+std::optional<int64_t> DistinctCount(const StatisticsBlob &blob) {
+	if (blob.type != THETA_SKETCH_BLOB_TYPE || blob.fields.size() != 1) {
+		return std::nullopt;
+	}
+	auto property = blob.properties.find("ndv");
+	if (property == blob.properties.end() || property->second.empty()) {
+		return std::nullopt;
+	}
+	errno = 0;
+	char *end = nullptr;
+	auto value = std::strtoll(property->second.c_str(), &end, 10);
+	if (errno != 0 || *end != '\0' || value < 0 || std::isspace(static_cast<unsigned char>(property->second[0]))) {
+		return std::nullopt;
+	}
+	return static_cast<int64_t>(value);
+}
+
+void CollectFullNames(const IcebergColumn &column, const std::string &parent, std::map<int32_t, std::string> &result) {
+	auto name = parent.empty() ? column.name : parent + "." + column.name;
+	result.emplace(column.id, name);
+	for (auto &child : column.children) {
+		CollectFullNames(child, name, result);
+	}
+}
+
+//! The snapshot a lookup option selects, if one; `found` is false when it selects none
+std::optional<int64_t> SelectedStatisticsSnapshot(const IcebergResolvedTable &table, const IcebergOptions &options,
+                                                  bool &found) {
+	found = true;
+	if (options.snapshot_source == SnapshotSource::LATEST) {
+		return std::nullopt;
+	}
+	auto scan = table.GetSnapshot(options);
+	if (!scan.snapshot) {
+		found = false;
+		return std::nullopt;
+	}
+	return scan.snapshot->snapshot_id;
+}
+
+void TableStatsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto &metadata = table.metadata;
+	bool found;
+	auto snapshot_id = SelectedStatisticsSnapshot(table, options, found);
+	std::map<int32_t, std::string> full_names;
+	for (auto &column : metadata.GetSchema(metadata.current_schema_id).columns) {
+		CollectFullNames(column, std::string(), full_names);
+	}
+	std::vector<std::vector<std::string>> rows;
+	for (auto &file :
+	     found ? RegisteredStatisticsFiles(metadata.metadata_json, "statistics") : std::vector<StatisticsFile>()) {
+		if (snapshot_id && file.snapshot_id != *snapshot_id) {
+			continue;
+		}
+		auto path = ResolveStatisticsPath(table, options, file.path);
+		for (auto &blob : ReadStatisticsBlobs(context, file, path)) {
+			std::string field_ids;
+			std::string field_names;
+			bool names_known = true;
+			for (auto field_id : blob.fields) {
+				field_ids += (field_ids.empty() ? "" : ", ") + std::to_string(field_id);
+				auto name = full_names.find(field_id);
+				if (name == full_names.end()) {
+					names_known = false;
+				} else {
+					field_names += (field_names.empty() ? "" : ", ") + SQLString(name->second);
+				}
+			}
+			std::string properties;
+			for (auto &property : blob.properties) {
+				properties +=
+				    (properties.empty() ? "" : ", ") + SQLString(property.first) + ": " + SQLString(property.second);
+			}
+			auto ndv = DistinctCount(blob);
+			rows.push_back({Literal(file.snapshot_id), SQLString(path), Literal(file.file_size_in_bytes),
+			                Literal(file.file_footer_size_in_bytes), SQLString(blob.type), Literal(blob.snapshot_id),
+			                Literal(blob.sequence_number), "[" + field_ids + "]::INTEGER[]",
+			                names_known ? "[" + field_names + "]::VARCHAR[]" : std::string("NULL"), Literal(ndv),
+			                "MAP {" + properties + "}::MAP(VARCHAR, VARCHAR)"});
+		}
+	}
+	input.ReplaceWithQuery(ValuesQuery({{"statistics_snapshot_id", "BIGINT"},
+	                                    {"statistics_path", "VARCHAR"},
+	                                    {"file_size_in_bytes", "BIGINT"},
+	                                    {"file_footer_size_in_bytes", "BIGINT"},
+	                                    {"blob_type", "VARCHAR"},
+	                                    {"blob_snapshot_id", "BIGINT"},
+	                                    {"blob_sequence_number", "BIGINT"},
+	                                    {"field_ids", "INTEGER[]"},
+	                                    {"field_names", "VARCHAR[]"},
+	                                    {"ndv", "BIGINT"},
+	                                    {"properties", "MAP(VARCHAR, VARCHAR)"}},
+	                                   rows));
+}
+
+//! A column of a Parquet file's schema, with its nested columns
+struct ParquetSchemaColumn {
+	std::string name;
+	std::optional<int64_t> field_id;
+	std::string physical_type;
+	std::string converted_type;
+	std::string logical_type;
+	std::vector<ParquetSchemaColumn> children;
+};
+
+std::vector<ParquetSchemaColumn> ReadParquetColumns(Context &context, const std::string &path) {
+	auto rows = QueryInTransaction(context, "SELECT name, field_id, num_children, type, converted_type, logical_type "
+	                                        "FROM parquet_schema(" +
+	                                            SQLString(path) + ")");
+	idx_t next = 0;
+	std::function<ParquetSchemaColumn()> read = [&]() {
+		ParquetSchemaColumn column;
+		auto &row = rows[next++];
+		column.name = row[0].ToText();
+		if (!row[1].IsNull()) {
+			column.field_id = GetInt(row[1]);
+		}
+		auto children = GetInt(row[2], 0);
+		column.physical_type = row[3].IsNull() ? std::string() : row[3].ToText();
+		column.converted_type = row[4].IsNull() ? std::string() : row[4].ToText();
+		column.logical_type = row[5].IsNull() ? std::string() : row[5].ToText();
+		for (int64_t i = 0; i < children && next < rows.size(); i++) {
+			column.children.push_back(read());
+		}
+		return column;
+	};
+	if (rows.empty()) {
+		return {};
+	}
+	return read().children;
+}
+
+//! Parquet field IDs survive renames; a column without one, from an older writer, is found by its name
+const ParquetSchemaColumn *FindParquetColumn(const std::vector<ParquetSchemaColumn> &columns, int64_t id,
+                                             const std::string &name) {
+	const ParquetSchemaColumn *by_name = nullptr;
+	for (auto &column : columns) {
+		if (column.field_id) {
+			if (*column.field_id == id) {
+				return &column;
+			}
+		} else if (Lower(column.name) == Lower(name)) {
+			by_name = &column;
+		}
+	}
+	return by_name;
+}
+
+void PartitionStatisticsBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto options = IcebergOptions::FromArguments(input);
+	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto &metadata = table.metadata;
+	bool found;
+	auto snapshot_id = SelectedStatisticsSnapshot(table, options, found);
+	std::vector<StatisticsFile> files;
+	for (auto &file : found ? RegisteredStatisticsFiles(metadata.metadata_json, "partition-statistics")
+	                        : std::vector<StatisticsFile>()) {
+		if (snapshot_id && file.snapshot_id != *snapshot_id) {
+			continue;
+		}
+		file.path = ResolveStatisticsPath(table, options, file.path);
+		if (!EndsWith(Lower(file.path), ".parquet")) {
+			throw NotImplementedException("Partition statistics file '" + file.path + "' is not a Parquet file");
+		}
+		// the file must be the one the table metadata registered
+		auto handle = context.GetFileSystem().OpenFile(file.path, {FileFlags::READ});
+		auto actual_size = static_cast<int64_t>(handle.Size());
+		if (actual_size != file.file_size_in_bytes) {
+			throw InvalidConfigurationException(
+			    "Partition statistics file '" + file.path + "' has " + std::to_string(actual_size) +
+			    " bytes, but the table metadata registers " + std::to_string(file.file_size_in_bytes) + " bytes");
+		}
+		files.push_back(std::move(file));
+	}
+	auto partition_fields = GetPartitionStructFields(metadata, metadata.GetSchema(metadata.current_schema_id));
+	//! The field IDs and names Iceberg's partition statistics file schema defines
+	static constexpr std::pair<int32_t, const char *> FILE_COLUMNS[] = {{2, "spec_id"},
+	                                                                    {3, "data_record_count"},
+	                                                                    {4, "data_file_count"},
+	                                                                    {5, "total_data_file_size_in_bytes"},
+	                                                                    {6, "position_delete_record_count"},
+	                                                                    {7, "position_delete_file_count"},
+	                                                                    {8, "equality_delete_record_count"},
+	                                                                    {9, "equality_delete_file_count"},
+	                                                                    {10, "total_record_count"},
+	                                                                    {11, "last_updated_at"},
+	                                                                    {12, "last_updated_snapshot_id"},
+	                                                                    {13, "dv_count"}};
+	static constexpr const char *FILE_COLUMN_TYPES[] = {"INTEGER", "BIGINT",       "INTEGER", "BIGINT",
+	                                                    "BIGINT",  "INTEGER",      "BIGINT",  "INTEGER",
+	                                                    "BIGINT",  "TIMESTAMP_MS", "BIGINT",  "INTEGER"};
+	std::vector<std::pair<std::string, std::string>> columns {
+	    {"statistics_snapshot_id", "BIGINT"}, {"statistics_path", "VARCHAR"}, {"file_size_in_bytes", "BIGINT"}};
+	if (!partition_fields.empty()) {
+		columns.emplace_back("partition", PartitionStructType(partition_fields));
+	}
+	for (idx_t i = 0; i < 12; i++) {
+		columns.emplace_back(FILE_COLUMNS[i].second, FILE_COLUMN_TYPES[i]);
+	}
+	if (files.empty()) {
+		input.ReplaceWithQuery(ValuesQuery(columns, {}));
+		return;
+	}
+	std::string query;
+	for (auto &file : files) {
+		auto parquet_columns = ReadParquetColumns(context, file.path);
+		std::string select = Literal(file.snapshot_id) + "::BIGINT AS statistics_snapshot_id, " + SQLString(file.path) +
+		                     " AS statistics_path, " + Literal(file.file_size_in_bytes) +
+		                     "::BIGINT AS file_size_in_bytes";
+		if (!partition_fields.empty()) {
+			auto partition = FindParquetColumn(parquet_columns, 1, "partition");
+			std::string values;
+			for (auto &field : partition_fields) {
+				std::string value = "NULL";
+				if (partition && !partition->children.empty()) {
+					if (auto child = FindParquetColumn(partition->children, field.first, field.second.first)) {
+						value =
+						    "struct_extract(t." + SQLIdentifier(partition->name) + ", " + SQLString(child->name) + ")";
+					}
+				}
+				values += (values.empty() ? "" : ", ") + SQLString(field.second.first) + ": CAST(" + value + " AS " +
+				          field.second.second + ")";
+			}
+			select += ", {" + values + "} AS partition";
+		}
+		for (idx_t i = 0; i < 12; i++) {
+			auto type = std::string(FILE_COLUMN_TYPES[i]);
+			std::string value = "NULL";
+			if (auto column = FindParquetColumn(parquet_columns, FILE_COLUMNS[i].first, FILE_COLUMNS[i].second)) {
+				value = "t." + SQLIdentifier(column->name);
+				// the spec stores last_updated_at as milliseconds since the epoch
+				bool integral = (column->physical_type == "INT32" || column->physical_type == "INT64") &&
+				                column->converted_type.find("TIMESTAMP") == std::string::npos &&
+				                column->logical_type.find("Timestamp") == std::string::npos &&
+				                column->logical_type.find("TIMESTAMP") == std::string::npos;
+				if (type == "TIMESTAMP_MS" && integral) {
+					value = "epoch_ms(" + value + "::BIGINT)";
+				}
+			}
+			select += ", CAST(" + value + " AS " + type + ") AS " + SQLIdentifier(FILE_COLUMNS[i].second);
+		}
+		query += (query.empty() ? "" : " UNION ALL ") + std::string("SELECT ") + select + " FROM read_parquet(" +
+		         SQLString(file.path) + ", hive_partitioning = false, union_by_name = false) t";
+	}
+	input.ReplaceWithQuery(query);
+}
+
 void RegisterBindReplace(Extension &extension, Factory &factory, const std::string &name,
                          TableFunction::BindReplaceCallback callback, bool with_snapshot,
                          bool with_expected_uuid = false) {
@@ -1177,6 +1759,8 @@ void RegisterMetadataFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "iceberg_files", FilesBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_partitions", PartitionsBindReplace, true);
 	RegisterBindReplace(extension, factory, "iceberg_schemas", SchemasBindReplace, false);
+	RegisterBindReplace(extension, factory, "iceberg_table_stats", TableStatsBindReplace, true);
+	RegisterBindReplace(extension, factory, "iceberg_partition_statistics", PartitionStatisticsBindReplace, true);
 }
 
 } // namespace iceberg_v2

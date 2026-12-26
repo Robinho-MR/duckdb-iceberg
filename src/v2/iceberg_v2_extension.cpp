@@ -161,6 +161,9 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 	               "bound expression per delete row. Unsupported types retain "
 	               "the upstream expression path.",
 	               true);
+	RegisterOption(extension, factory, "iceberg_store_written_files", "BOOLEAN", boolean(false),
+	               "Add the data files each Iceberg write stages to the temporary table "
+	               "iceberg_written_files, with their operation and written_at time, in the write's transaction");
 }
 
 } // namespace
@@ -181,6 +184,13 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	auto log_type = LogType::Create(factory);
 	log_type.SetName("Iceberg").SetLevel(LogLevel::LOG_DEBUG);
 	extension.Register(log_type);
+	// one structured entry per data file a write staged, as iceberg_store_written_files stores them
+	auto written_log_type = LogType::Create(factory);
+	written_log_type.SetName("IcebergDataFileWritten")
+	    .SetLevel(LogLevel::LOG_INFO)
+	    .SetMessageType(factory.ParseType("STRUCT(\"table\" VARCHAR, file_path VARCHAR, record_count BIGINT, "
+	                                      "file_size_in_bytes BIGINT, operation VARCHAR, written_at TIMESTAMPTZ)"));
+	extension.Register(written_log_type);
 	iceberg_v2::RegisterScanFunctions(extension, factory);
 	iceberg_v2::RegisterMetadataFunctions(extension, factory);
 	iceberg_v2::RegisterTransformFunctions(extension, factory);
