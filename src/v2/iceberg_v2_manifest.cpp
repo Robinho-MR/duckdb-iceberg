@@ -2187,6 +2187,10 @@ struct MumblingBindData {
 };
 
 struct MumblingState {
+	explicit MumblingState(std::string path_p) : path(std::move(path_p)) {
+	}
+	//! The file being written, which is a temporary name while an existing file is overwritten
+	std::string path;
 	std::mutex lock;
 	std::vector<uint32_t> positions;
 };
@@ -2222,7 +2226,7 @@ void MumblingBind(CopyFunction::CopyToBindInput &input) {
 }
 
 void MumblingInit(CopyFunction::CopyToInitInput &input) {
-	input.SetInitData<MumblingState>();
+	input.SetInitData<MumblingState>(input.GetFilePath());
 }
 
 void MumblingBatch(CopyFunction::CopyToBatchInput &input) {
@@ -2266,17 +2270,17 @@ void MumblingFlush(CopyFunction::CopyToFlushInput &input) {
 }
 
 void MumblingFinalize(CopyFunction::CopyToFinalizeInput &input) {
-	auto &data = input.GetBindData<MumblingBindData>();
-	auto &positions = input.GetInitData<MumblingState>().positions;
+	auto &state = input.GetInitData<MumblingState>();
+	auto &positions = state.positions;
 	std::sort(positions.begin(), positions.end());
 	positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
 	auto bytes = EncodeMumblingBitmap(positions);
-	auto file = input.GetContext().GetFileSystem().OpenFile(data.path, {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
+	auto file = input.GetContext().GetFileSystem().OpenFile(state.path, {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
 	idx_t offset = 0;
 	while (offset < bytes.size()) {
 		auto written = file.Write(bytes.data() + offset, bytes.size() - offset);
 		if (written == 0) {
-			throw IOException("Failed to write Mumbling bitmap to '" + data.path + "'");
+			throw IOException("Failed to write Mumbling bitmap to '" + state.path + "'");
 		}
 		offset += written;
 	}
