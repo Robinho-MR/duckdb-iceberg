@@ -149,6 +149,10 @@ const IcebergSchema &IcebergTableMetadata::GetSchema(int32_t schema_id) const {
 }
 
 const IcebergPartitionSpec &IcebergTableMetadata::GetPartitionSpec(int32_t spec_id) const {
+	if (spec_id == NO_SPEC_ID && format_version >= 4) {
+		static const IcebergPartitionSpec UNPARTITIONED {NO_SPEC_ID, {}};
+		return UNPARTITIONED;
+	}
 	auto entry = partition_specs.find(spec_id);
 	if (entry == partition_specs.end()) {
 		throw InvalidConfigurationException("Partition spec id " + std::to_string(spec_id) +
@@ -622,7 +626,24 @@ IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version) {
 		snapshot.sequence_number = GetOptInt(json, "sequence-number");
 	}
 	snapshot.timestamp_ms = GetRequiredInt(json, "timestamp-ms", "Snapshot");
-	if (auto manifest_list = GetOptString(json, "manifest-list")) {
+	auto root_manifest = Get(json, "root-manifest");
+	auto root_size = Get(json, "root-size-in-bytes");
+	auto has_list = Get(json, "manifest-list") || Get(json, "manifests");
+	if (root_manifest) {
+		auto size = root_size ? GetOptInt(json, "root-size-in-bytes") : std::nullopt;
+		if (format_version < 4 || has_list || !yyjson_is_str(root_manifest) || yyjson_get_len(root_manifest) == 0 ||
+		    (root_size && (!size || *size < 0))) {
+			throw InvalidConfigurationException("Invalid root-manifest reference in snapshot " +
+			                                    std::to_string(snapshot.snapshot_id));
+		}
+		snapshot.root_manifest = std::string(yyjson_get_str(root_manifest), yyjson_get_len(root_manifest));
+		snapshot.root_size_in_bytes = size;
+		auto key_id = Get(json, "key-id");
+		snapshot.root_key_id = key_id && !yyjson_is_null(key_id);
+	} else if (root_size) {
+		throw InvalidConfigurationException("Snapshot " + std::to_string(snapshot.snapshot_id) +
+		                                    " has root-size-in-bytes without root-manifest");
+	} else if (auto manifest_list = GetOptString(json, "manifest-list")) {
 		snapshot.manifest_list = *manifest_list;
 	} else if (auto manifests = Get(json, "manifests")) {
 		size_t idx, max;
@@ -630,9 +651,13 @@ IcebergSnapshot ParseSnapshot(yyjson_val *json, int32_t format_version) {
 		yyjson_arr_foreach(manifests, idx, max, manifest) {
 			snapshot.manifests.emplace_back(yyjson_get_str(manifest), yyjson_get_len(manifest));
 		}
-	} else {
+	} else if (format_version < 4) {
 		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
+	} else {
+		throw InvalidConfigurationException("Snapshot must contain 'root-manifest', 'manifest-list' or 'manifests'");
 	}
+	snapshot.first_row_id = GetOptInt(json, "first-row-id");
+	snapshot.added_rows = GetOptInt(json, "added-rows");
 	// optional in every format version: a snapshot may not record the schema it was written with
 	auto schema_id = GetOptInt(json, "schema-id");
 	if (schema_id) {
@@ -1094,10 +1119,10 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 			throw InvalidConfigurationException(std::string("Iceberg metadata has a negative '") + key + "'");
 		}
 	}
-	if (metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
+	if (metadata.format_version > MAX_ICEBERG_READ_VERSION) {
 		throw NotImplementedException("Iceberg format-version " + std::to_string(metadata.format_version) +
 		                              " is not supported, the highest supported version is " +
-		                              std::to_string(MAX_ICEBERG_FORMAT_VERSION));
+		                              std::to_string(MAX_ICEBERG_READ_VERSION));
 	}
 	if (auto properties = Get(root, "properties")) {
 		size_t idx, max;
@@ -1117,10 +1142,11 @@ IcebergTableMetadata ParseTableMetadata(const std::string &json) {
 	}
 	metadata.table_uuid = GetOptString(root, "table-uuid").value_or("");
 	auto location = GetOptString(root, "location");
-	if (!location) {
+	// optional in V4, where the table location takes its place
+	if (!location && metadata.format_version < 4) {
 		throw InvalidConfigurationException("'location' field is missing from the metadata.json file");
 	}
-	metadata.location = *location;
+	metadata.location = location.value_or("");
 	if (!GetOptInt(root, "last-updated-ms")) {
 		throw InvalidConfigurationException("'last-updated-ms' field is missing from the metadata.json file");
 	}
@@ -1408,7 +1434,62 @@ IcebergResolvedTable ResolveTableMetadata(Context &context, const std::string &p
 		json = ReadFile(context, metadata_path, true);
 	}
 	result.metadata = ParseTableMetadata(json);
+	auto &metadata = result.metadata;
+	if (metadata.format_version >= 4) {
+		// as upstream (iceberg_catalog_lookup.cpp), a metadata file resolves against the table's location, or with
+		// `allow_moved_paths` (or without a location) against the directory above metadata/
+		auto base = path;
+		if (metadata_path == path) {
+			base = metadata.location;
+			if (options.allow_moved_paths || metadata.location.empty()) {
+				auto end = path.find_last_not_of("/\\");
+				auto slash = end == std::string::npos ? std::string::npos : path.find_last_of("/\\", end);
+				if (slash != std::string::npos) {
+					auto parent = path.substr(0, slash);
+					auto parent_slash = parent.find_last_of("/\\");
+					auto name = parent_slash == std::string::npos ? parent : parent.substr(parent_slash + 1);
+					if (name == "metadata") {
+						base = parent_slash == std::string::npos ? std::string() : parent.substr(0, parent_slash);
+					}
+				}
+			}
+		}
+		if (metadata.location.empty()) {
+			if (base.empty()) {
+				throw InvalidConfigurationException("'location' field is missing from the metadata.json file");
+			}
+			metadata.location = base;
+		}
+		result.relative_base = base;
+	}
 	return result;
+}
+
+std::string ResolveTableRelativeLocation(const std::string &table_location, const std::string &location) {
+	if (location.empty()) {
+		throw InvalidConfigurationException("Empty file location in Iceberg V4 metadata");
+	}
+	if (std::isalpha(static_cast<unsigned char>(location.front()))) {
+		auto end = location.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-.");
+		if (end != std::string::npos && location[end] == ':') {
+			return location;
+		}
+	}
+	// Iceberg does not support '..' in relative paths
+	idx_t path_start = 0;
+	auto scheme = location.find("://");
+	if (scheme != std::string::npos && scheme > 0) {
+		path_start = std::min(location.find('/', scheme + 3), location.size());
+	}
+	for (auto pos = location.find("..", path_start); pos != std::string::npos; pos = location.find("..", pos + 2)) {
+		if ((pos == path_start || location[pos - 1] == '/') &&
+		    (pos + 2 == location.size() || location[pos + 2] == '/')) {
+			throw InvalidConfigurationException("Iceberg V4 relative location '" + location +
+			                                    "' contains a '..' path component");
+		}
+	}
+	// Iceberg specifies a literal URI separator, also when either side already has one
+	return table_location + "/" + location;
 }
 
 } // namespace iceberg_v2

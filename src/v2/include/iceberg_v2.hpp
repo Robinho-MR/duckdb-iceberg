@@ -27,8 +27,14 @@ namespace iceberg_v2 {
 
 using namespace duckdb::cxx;
 
-//! The highest format version this implementation reads
+//! The highest format version this implementation writes
 constexpr int32_t MAX_ICEBERG_FORMAT_VERSION = 3;
+//! The highest format version this implementation reads
+constexpr int32_t MAX_ICEBERG_READ_VERSION = 4;
+//! The spec ID of a V4 data file that records none: it is unpartitioned
+constexpr int32_t NO_SPEC_ID = -1;
+//! The positions a Mumbling v1 bitmap can hold
+constexpr uint32_t MUMBLING_MAX_POSITIONS = 8192 * 256;
 constexpr const char *VERSION_GUESSING_CONFIG_VARIABLE = "unsafe_enable_version_guessing";
 constexpr const char *SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE = "iceberg_unsafe_skip_puffin_verification";
 constexpr const char *METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE = "iceberg_metadata_log_clock_skew_ms";
@@ -205,6 +211,14 @@ struct IcebergSnapshot {
 	std::string operation;
 	std::vector<std::pair<std::string, std::string>> summary;
 	std::optional<int32_t> schema_id;
+	//! v3 row lineage: the first row id and the number of rows the snapshot added
+	std::optional<int64_t> first_row_id;
+	std::optional<int64_t> added_rows;
+	//! V4: the root manifest, as stored, instead of a manifest list
+	std::optional<std::string> root_manifest;
+	std::optional<int64_t> root_size_in_bytes;
+	//! Whether the root manifest is encrypted
+	bool root_key_id = false;
 };
 
 //! A branch or tag of a table
@@ -266,9 +280,17 @@ struct IcebergResolvedTable {
 	std::set<std::string> pending_row_id_manifests;
 	//! Whether this is the state a transaction's own changes made, which no statistics file describes
 	bool changed_in_transaction = false;
+	//! The location V4 relative paths resolve against, when it is not the metadata's location
+	std::string relative_base;
 
 	IcebergSnapshotScan GetSnapshot(const IcebergOptions &options) const;
+	const std::string &RelativeBase() const {
+		return relative_base.empty() ? metadata.location : relative_base;
+	}
 };
+
+//! A V4 location: a URI with a scheme as it is, otherwise relative to the table location
+std::string ResolveTableRelativeLocation(const std::string &table_location, const std::string &location);
 
 //! Parses table metadata JSON
 IcebergTableMetadata ParseTableMetadata(const std::string &json);
@@ -321,6 +343,8 @@ struct IcebergPartitionSummary {
 	std::optional<std::string> upper_bound;
 };
 
+struct IcebergRootReference;
+
 struct IcebergManifest {
 	std::string manifest_path;
 	int64_t manifest_length = 0;
@@ -341,6 +365,8 @@ struct IcebergManifest {
 	std::vector<IcebergPartitionSummary> partitions;
 	//! v3 row lineage: the first row id of the first data file without one
 	std::optional<int64_t> first_row_id;
+	//! V4: the root manifest entry the manifest is, or the root's own data files
+	std::shared_ptr<const IcebergRootReference> root_reference;
 };
 
 struct IcebergDataFile {
@@ -368,6 +394,8 @@ struct IcebergDataFile {
 	//! As recorded, for the metadata functions
 	std::vector<int64_t> split_offsets;
 	std::optional<int32_t> sort_order_id;
+	//! A V4 deletion vector does not record the size of its Puffin file
+	bool file_size_unknown = false;
 };
 
 struct IcebergManifestEntry {
@@ -382,6 +410,35 @@ struct IcebergManifestEntry {
 	bool sequence_number_missing = false;
 	bool file_sequence_number_missing = false;
 	IcebergDataFile data_file;
+	//! V4: the spec of the entry itself, NO_SPEC_ID when it records none
+	std::optional<int32_t> spec_id;
+	//! V4: the deletion vector colocated with the data file
+	std::shared_ptr<const IcebergDataFile> deletion_vector;
+};
+
+//! The partition spec of a data entry: its own in V4, otherwise its manifest's
+inline int32_t EntrySpecId(const IcebergManifest &manifest, const IcebergManifestEntry &entry) {
+	return entry.spec_id ? *entry.spec_id : manifest.partition_spec_id;
+}
+
+//! What a manifest that a V4 root manifest describes inherits from its root entry
+struct IcebergRootReference {
+	enum class Kind : uint8_t { DIRECT, LEAF, AVRO };
+	Kind kind = Kind::DIRECT;
+	//! The location of the child as the root records it
+	std::string location;
+	//! The schema the content statistics of the scan bind with
+	int32_t stats_schema_id = 0;
+	//! The physical entries of the child
+	int64_t record_count = 0;
+	//! The physical positions of the child this root hides, sorted
+	std::vector<uint32_t> masked_positions;
+	//! The content statistics of the child as metrics, for pruning; null when it records none
+	std::shared_ptr<const IcebergDataFile> stats;
+	//! DIRECT: the root's live data files
+	std::vector<IcebergManifestEntry> entries;
+
+	bool IsMasked(idx_t position) const;
 };
 
 struct IcebergManifestWithEntries {
@@ -439,6 +496,28 @@ private:
 };
 
 //! Reads the manifest list of a snapshot, through `lists` when given
+//! A row of iceberg_manifests for a V4 snapshot: the root manifest itself, then each live manifest it references
+struct IcebergRootManifestRow {
+	std::string path;
+	std::string file_format;
+	std::optional<int64_t> length;
+	//! nullopt for the root manifest
+	std::optional<ManifestContent> content;
+	std::optional<int32_t> spec_id;
+	std::optional<int64_t> added_snapshot_id;
+	std::optional<int64_t> added_files_count;
+	std::optional<int64_t> existing_files_count;
+	std::optional<int64_t> deleted_files_count;
+	std::optional<int64_t> modified_files_count;
+	std::optional<int64_t> replaced_files_count;
+	std::optional<int64_t> added_rows_count;
+	std::optional<int64_t> existing_rows_count;
+	std::optional<int64_t> deleted_rows_count;
+	std::optional<int64_t> modified_rows_count;
+	std::optional<int64_t> replaced_rows_count;
+};
+std::vector<IcebergRootManifestRow> ReadRootManifestRows(Context &context, const IcebergResolvedTable &table,
+                                                         const IcebergSnapshot &snapshot);
 std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const IcebergResolvedTable &table,
                                                       const IcebergSnapshot &snapshot, const IcebergOptions &options,
                                                       IcebergManifestListCache *lists = nullptr);
@@ -485,7 +564,7 @@ struct IcebergScanFile {
 	std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> column_statistics;
 	//! The manifest of the plan that lists the file
 	idx_t manifest_index = 0;
-	//! The partition spec of the file
+	//! The partition spec of the file, NO_SPEC_ID for a V4 file that records none
 	int32_t spec_id = 0;
 	//! The manifest entry of the file: its path as recorded, partition values and metrics
 	std::shared_ptr<const IcebergDataFile> data_file;
@@ -499,6 +578,8 @@ struct IcebergScanFile {
 	bool deletes_deferred = false;
 	//! The identity partition values of the file by source field id, for the equality deletes of deferred deletes
 	std::map<int32_t, std::string> identity_constants;
+	//! V4: the deletion vector colocated with the file, which replaces its position deletes
+	std::shared_ptr<const IcebergDataFile> deletion_vector;
 };
 
 struct IcebergScanPlan {
@@ -817,6 +898,11 @@ std::string TableMetadataJSON(const IcebergTableWrite &table, const std::vector<
 // Registration
 //===--------------------------------------------------------------------===//
 void RegisterWriteFunctions(Extension &extension, Factory &factory);
+//! COPY (FORMAT mumbling)
+void RegisterMumblingFunctions(Extension &extension, Factory &factory);
+//! Iceberg Mumbling v1 position bitmaps; positions are sorted and distinct
+std::vector<uint32_t> DecodeMumblingBitmap(const std::string &bytes);
+std::string EncodeMumblingBitmap(const std::vector<uint32_t> &positions);
 void RegisterScanFunctions(Extension &extension, Factory &factory);
 void RegisterMetadataFunctions(Extension &extension, Factory &factory);
 void RegisterTransformFunctions(Extension &extension, Factory &factory);
