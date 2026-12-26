@@ -20,6 +20,19 @@ SELECT count(*) FROM (
 ----
 0
 
+# A filtered scan of a table without a name mapping whose manifests are read at bind
+query II
+SELECT user_id, event_type FROM iceberg_scan('{WORKING_DIRECTORY}/data/persistent/manifest_list_large_counts/metadata/{count_case}.metadata.json')
+WHERE user_id = 67890;
+----
+67890	purchase
+
+query I
+SELECT user_id FROM iceberg_scan('{WORKING_DIRECTORY}/data/persistent/manifest_list_large_counts/metadata/{count_case}.metadata.json')
+WHERE partition_col;
+----
+12345
+
 endloop
 
 statement error
