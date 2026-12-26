@@ -699,6 +699,8 @@ struct LoadedTable {
 	std::string metadata_location;
 	//! The metadata as JSON, to apply the updates of a transaction to
 	std::string metadata_json;
+	//! The metadata the LoadTable response embeds, which metadata_json replaces under USE_METADATA_LOCATION
+	std::string response_metadata_json;
 	//! Identifies this state of the table: its metadata location, or a state of a transaction
 	std::string version;
 	IcebergResolvedTable table;
@@ -706,6 +708,11 @@ struct LoadedTable {
 	//! each storage credential
 	std::vector<std::string> sse_types;
 };
+
+//! The metadata of the LoadTable response the table came from, else the table's metadata
+const std::string &ResponseMetadataJson(const LoadedTable &table) {
+	return table.response_metadata_json.empty() ? table.metadata_json : table.response_metadata_json;
+}
 
 //! Refuses a table whose files need an S3 server-side encryption this extension cannot do: a customer-provided key
 //! for reads and writes, any encryption but SSE-S3 for writes
@@ -2151,6 +2158,7 @@ std::shared_ptr<LoadedTable> IcebergRestDatabase::ParseLoadResult(Context &conte
 			auto json =
 			    EndsWith(path, "gz.metadata.json") ? ReadGzipFile(context, path) : ReadFile(context, path, true);
 			auto file_metadata = ParseTableMetadata(json);
+			result->response_metadata_json = std::move(result->metadata_json);
 			result->metadata_json = std::move(json);
 			result->table.metadata = std::move(file_metadata);
 			result->table.metadata.location = result->table.table_location;
@@ -9353,7 +9361,8 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 		result.error_code = *error;
 		return result;
 	}
-	collector.CollectMetadataFiles(response->metadata_json);
+	// as the original, the files the catalog response names are protected too (GetSpecMetadata)
+	collector.CollectMetadataFiles(ResponseMetadataJson(*response));
 	OrphanScanner scanner(context, references, older_than, !input.dry_run);
 	scanner.Scan(scan_root);
 	result.scanned_files = scanner.scanned;
@@ -9381,7 +9390,7 @@ RemoveOrphanFilesResult ExecuteRemoveOrphanFiles(Context &context, const RemoveO
 			return result;
 		}
 	}
-	collector.CollectMetadataFiles(refreshed->metadata_json);
+	collector.CollectMetadataFiles(ResponseMetadataJson(*refreshed));
 	for (auto &entry : scanner.delete_candidates) {
 		auto &path = entry.first;
 		auto &file = entry.second;
