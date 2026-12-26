@@ -449,7 +449,7 @@ std::string HttpMethodName(HttpMethod method) {
 RestResponse Request(Context &context, const RestOptions &options, const std::string &url, bool load_table = false,
                      bool allow_missing = false, HttpMethod method = HttpMethod::HTTP_GET,
                      const std::string &body = std::string(), bool allow_conflict = false,
-                     const std::string &if_none_match = std::string()) {
+                     const std::string &if_none_match = std::string(), bool access_delegation = false) {
 	HttpRequest request;
 	request.method = method;
 	request.url = url;
@@ -463,7 +463,14 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 	if (!options.sigv4 && !options.token.empty()) {
 		request.headers.emplace_back("Authorization", "Bearer " + options.token);
 	}
-	if (load_table && options.access_delegation_mode == "vended_credentials") {
+	// as the original (catalog/rest/api/catalog_api.cpp), table loads and creates, commits, namespace loads and table
+	// listings ask for vended credentials, which take precedence over a header of the client's
+	if ((load_table || access_delegation) && options.access_delegation_mode == "vended_credentials") {
+		request.headers.erase(std::remove_if(request.headers.begin(), request.headers.end(),
+		                                     [](const std::pair<std::string, std::string> &header) {
+			                                     return Lower(header.first) == "x-iceberg-access-delegation";
+		                                     }),
+		                      request.headers.end());
 		request.headers.emplace_back("X-Iceberg-Access-Delegation", "vended-credentials");
 	}
 	if (!if_none_match.empty()) {
@@ -524,6 +531,26 @@ RestResponse Request(Context &context, const RestOptions &options, const std::st
 	throw HTTPException::FromResponse(error_message, response.status, std::string(), response.body, response.headers);
 }
 
+//! Standard base64 with padding
+std::string Base64Encode(const std::string &data) {
+	static constexpr const char *ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string result;
+	for (size_t i = 0; i < data.size(); i += 3) {
+		uint32_t chunk = static_cast<uint8_t>(data[i]) << 16;
+		if (i + 1 < data.size()) {
+			chunk |= static_cast<uint8_t>(data[i + 1]) << 8;
+		}
+		if (i + 2 < data.size()) {
+			chunk |= static_cast<uint8_t>(data[i + 2]);
+		}
+		result += ALPHABET[(chunk >> 18) & 0x3F];
+		result += ALPHABET[(chunk >> 12) & 0x3F];
+		result += i + 1 < data.size() ? ALPHABET[(chunk >> 6) & 0x3F] : '=';
+		result += i + 2 < data.size() ? ALPHABET[chunk & 0x3F] : '=';
+	}
+	return result;
+}
+
 //! Gets a token with the OAuth2 client credentials flow
 std::string FetchToken(Context &context, const std::string &server_uri, const std::string &client_id,
                        const std::string &client_secret, const std::string &scope, const std::string &grant_type) {
@@ -531,8 +558,9 @@ std::string FetchToken(Context &context, const std::string &server_uri, const st
 	request.method = HttpMethod::HTTP_POST;
 	request.url = server_uri;
 	request.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
-	request.body = "grant_type=" + UrlEncode(grant_type) + "&client_id=" + UrlEncode(client_id) +
-	               "&client_secret=" + UrlEncode(client_secret) + "&scope=" + UrlEncode(scope);
+	// as the original (catalog/rest/storage/authorization/oauth2.cpp:133-141), the client authenticates with HTTP Basic
+	request.headers.emplace_back("Authorization", "Basic " + Base64Encode(client_id + ":" + client_secret));
+	request.body = "grant_type=" + UrlEncode(grant_type) + "&scope=" + UrlEncode(scope);
 	request.content_type = "application/x-www-form-urlencoded";
 	auto response = context.SendHttpRequest(request);
 	if (response.status != 200) {
@@ -1347,7 +1375,18 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			                                    "' (possibly supplied through an alias)");
 		}
 	};
-	if (auto authorization_type = AttachText(input, "authorization_type")) {
+	// as the original (catalog/iceberg_attach_options.cpp:19-56), an option can also be given by its Iceberg catalog
+	// property name; giving both spellings is an error
+	auto attach_alias = [&](const char *name, const char *alias) {
+		auto value = AttachText(input, name);
+		auto alias_value = AttachText(input, alias);
+		if (value && alias_value) {
+			throw InvalidConfigurationException(std::string("Duplicate Iceberg option '") + name +
+			                                    "' (possibly supplied through an alias)");
+		}
+		return value ? value : alias_value;
+	};
+	if (auto authorization_type = attach_alias("authorization_type", "rest.auth.type")) {
 		set_client("authorization_type", CheckAuthorizationType(*authorization_type));
 	}
 	if (auto enabled = input.GetOption("rest.sigv4-enabled")) {
@@ -1355,9 +1394,16 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			set_client("authorization_type", OptionBool(*enabled) ? "sigv4" : "oauth2");
 		}
 	}
-	for (auto name : {"sigv4_region", "sigv4_service", "token", "default_schema", "default_region"}) {
+	for (auto name : {"token", "default_schema"}) {
 		if (auto value = AttachText(input, name)) {
 			set_client(name, *value);
+		}
+	}
+	for (auto names :
+	     {std::make_pair("sigv4_region", "rest.signing-region"), std::make_pair("sigv4_service", "rest.signing-name"),
+	      std::make_pair("default_region", "client.region")}) {
+		if (auto value = attach_alias(names.first, names.second)) {
+			set_client(names.first, *value);
 		}
 	}
 	if (auto headers = input.GetOption("extra_http_headers")) {
@@ -1524,8 +1570,19 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 	}
 	auto client_id = AttachText(input, "client_id");
 	auto client_secret = AttachText(input, "client_secret");
-	auto server_uri = AttachText(input, "oauth2_server_uri");
-	auto scope = AttachText(input, "oauth2_scope");
+	// Iceberg's 'credential' is '<client_id>:<client_secret>', or a secret without a client id
+	if (auto credential = AttachText(input, "credential")) {
+		if (client_id || client_secret) {
+			throw InvalidConfigurationException(std::string("Duplicate Iceberg option '") +
+			                                    (client_id ? "client_id" : "client_secret") +
+			                                    "' (possibly supplied through an alias)");
+		}
+		auto separator = credential->find(':');
+		client_id = separator == std::string::npos ? std::string() : credential->substr(0, separator);
+		client_secret = separator == std::string::npos ? *credential : credential->substr(separator + 1);
+	}
+	auto server_uri = attach_alias("oauth2_server_uri", "oauth2-server-uri");
+	auto scope = attach_alias("oauth2_scope", "scope");
 	auto grant_type = AttachText(input, "oauth2_grant_type");
 
 	auto bootstrap = fallback;
@@ -1716,7 +1773,9 @@ IcebergRestDatabase::IcebergRestDatabase(VirtualCatalog::AttachInput &input)
 			return;
 		}
 		auto namespace_url = Url("namespaces/" + EncodeNamespace(options, levels));
-		if (Request(context, options, namespace_url, false, true).missing) {
+		if (Request(context, options, namespace_url, false, true, HttpMethod::HTTP_GET, std::string(), false,
+		            std::string(), true)
+		        .missing) {
 			if (default_schema_policy != "create") {
 				throw InvalidConfigurationException("default_schema '" + schema_name +
 				                                    "' does not exist. ATTACH with no DEFAULT_SCHEMA to successfully "
@@ -1795,7 +1854,10 @@ std::vector<std::string> IcebergRestDatabase::ListTableNames(Context &context, I
 		if (!page_token.empty()) {
 			url += "?pageToken=" + UrlEncode(page_token);
 		}
-		JsonDocument doc(Request(context, options, url).body, "table list");
+		JsonDocument doc(Request(context, options, url, false, false, HttpMethod::HTTP_GET, std::string(), false,
+		                         std::string(), true)
+		                     .body,
+		                 "table list");
 		size_t index, max;
 		yyjson_val *entry;
 		yyjson_arr_foreach(yyjson_obj_get(doc.Root(), "identifiers"), index, max, entry) {
@@ -2137,8 +2199,9 @@ void IcebergRestDatabase::SetNamedNestedSchema(const std::string &name, const st
 
 bool IcebergRestDatabase::VerifySchema(Context &context, const std::string &name,
                                        const std::vector<std::string> &levels) {
-	auto missing =
-	    Request(context, options, Url("namespaces/" + EncodeNamespace(options, levels)), false, true).missing;
+	auto missing = Request(context, options, Url("namespaces/" + EncodeNamespace(options, levels)), false, true,
+	                       HttpMethod::HTTP_GET, std::string(), false, std::string(), true)
+	                   .missing;
 	SetSchemaState(name, missing ? SchemaState::MISSING : SchemaState::EXISTS);
 	return !missing;
 }
@@ -5040,13 +5103,13 @@ void IcebergRestDatabase::CommitTransaction(Context &context, IcebergRestTransac
 					list += (list.empty() ? "" : ", ") + change.second;
 				}
 				response = Request(context, options, Url("transactions/commit"), false, false, HttpMethod::HTTP_POST,
-				                   "{\"table-changes\": [" + list + "]}", true);
+				                   "{\"table-changes\": [" + list + "]}", true, std::string(), true);
 			} else if (changes.size() == 1) {
 				auto &table = *changes[0].first;
 				response = Request(
 				    context, options,
 				    Url("namespaces/" + EncodeNamespace(options, table.levels) + "/tables/" + UrlEncode(table.name)),
-				    false, false, HttpMethod::HTTP_POST, changes[0].second, true);
+				    false, false, HttpMethod::HTTP_POST, changes[0].second, true, std::string(), true);
 			} else {
 				transaction.commit_outcome_known = true;
 				throw TransactionError("Iceberg REST Catalog cannot commit this "
@@ -6955,6 +7018,80 @@ std::string MapLiteral(yyjson_val *object) {
 	return "MAP {" + entries + "}::MAP(VARCHAR, VARCHAR)";
 }
 
+//! The name DuckDB gives an HTTP status code (EnumUtil::ToString of HTTPStatusCode), e.g. Forbidden_403
+std::string HttpStatusName(int status) {
+	static constexpr const char *NAMES[] = {"Continue_100",
+	                                        "SwitchingProtocol_101",
+	                                        "Processing_102",
+	                                        "EarlyHints_103",
+	                                        "OK_200",
+	                                        "Created_201",
+	                                        "Accepted_202",
+	                                        "NonAuthoritativeInformation_203",
+	                                        "NoContent_204",
+	                                        "ResetContent_205",
+	                                        "PartialContent_206",
+	                                        "MultiStatus_207",
+	                                        "AlreadyReported_208",
+	                                        "IMUsed_226",
+	                                        "MultipleChoices_300",
+	                                        "MovedPermanently_301",
+	                                        "Found_302",
+	                                        "SeeOther_303",
+	                                        "NotModified_304",
+	                                        "UseProxy_305",
+	                                        "unused_306",
+	                                        "TemporaryRedirect_307",
+	                                        "PermanentRedirect_308",
+	                                        "BadRequest_400",
+	                                        "Unauthorized_401",
+	                                        "PaymentRequired_402",
+	                                        "Forbidden_403",
+	                                        "NotFound_404",
+	                                        "MethodNotAllowed_405",
+	                                        "NotAcceptable_406",
+	                                        "ProxyAuthenticationRequired_407",
+	                                        "RequestTimeout_408",
+	                                        "Conflict_409",
+	                                        "Gone_410",
+	                                        "LengthRequired_411",
+	                                        "PreconditionFailed_412",
+	                                        "PayloadTooLarge_413",
+	                                        "UriTooLong_414",
+	                                        "UnsupportedMediaType_415",
+	                                        "RangeNotSatisfiable_416",
+	                                        "ExpectationFailed_417",
+	                                        "ImATeapot_418",
+	                                        "MisdirectedRequest_421",
+	                                        "UnprocessableContent_422",
+	                                        "Locked_423",
+	                                        "FailedDependency_424",
+	                                        "TooEarly_425",
+	                                        "UpgradeRequired_426",
+	                                        "PreconditionRequired_428",
+	                                        "TooManyRequests_429",
+	                                        "RequestHeaderFieldsTooLarge_431",
+	                                        "UnavailableForLegalReasons_451",
+	                                        "InternalServerError_500",
+	                                        "NotImplemented_501",
+	                                        "BadGateway_502",
+	                                        "ServiceUnavailable_503",
+	                                        "GatewayTimeout_504",
+	                                        "HttpVersionNotSupported_505",
+	                                        "VariantAlsoNegotiates_506",
+	                                        "InsufficientStorage_507",
+	                                        "LoopDetected_508",
+	                                        "NotExtended_510",
+	                                        "NetworkAuthenticationRequired_511"};
+	auto suffix = "_" + std::to_string(status);
+	for (auto name : NAMES) {
+		if (EndsWith(name, suffix)) {
+			return name;
+		}
+	}
+	return std::to_string(status);
+}
+
 void LoadTableResponseBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto name = ArgumentText(input, 0);
@@ -6962,7 +7099,18 @@ void LoadTableResponseBindReplace(TableFunction::BindReplaceInput &input) {
 	auto table = RequireCatalogTable(context, name, "iceberg_load_table_response");
 	auto &database = *table.database;
 	auto url = database.Url("namespaces/" + table.schema->encoded + "/tables/" + UrlEncode(table.name));
-	auto response = Request(context, database.options, url, true);
+	RestResponse response;
+	try {
+		response = Request(context, database.options, url, true);
+	} catch (HTTPException &error) {
+		// as the original (function/catalog/iceberg_load_table_response.cpp:57-60)
+		auto status = error.GetStatusCode();
+		if (!status) {
+			throw;
+		}
+		throw IOException("GET request to '" + url + "' failed with status " + HttpStatusName(*status) + ": " +
+		                  error.GetResponseBody());
+	}
 	JsonDocument doc(response.body, "table load response");
 	auto root = doc.Root();
 	auto location = yyjson_obj_get(root, "metadata-location");
@@ -8196,8 +8344,8 @@ void RewriteDataFilesExec(TableFunction::ExecInput &input) {
 //! The properties of a schema, with the changes of the transaction
 std::map<std::string, std::string> SchemaProperties(Context &context, const CatalogObject &object) {
 	auto &database = *object.database;
-	auto response =
-	    Request(context, database.options, database.Url("namespaces/" + object.schema->encoded), false, true);
+	auto response = Request(context, database.options, database.Url("namespaces/" + object.schema->encoded), false,
+	                        true, HttpMethod::HTTP_GET, std::string(), false, std::string(), true);
 	if (response.missing) {
 		throw CatalogError("Schema with name " + object.schema->key + " does not exist!");
 	}
