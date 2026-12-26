@@ -1847,12 +1847,23 @@ static std::string PartitionSummariesSQL(const std::vector<IcebergPartitionSumma
 	return "[" + result + "]::" + TYPE;
 }
 
+//! The directory of the metadata files of a table: its write.metadata.path, as the original's GetMetadataPath, or the
+//! metadata directory of its location
+static std::string MetadataDirectory(const std::string &location,
+                                     const std::map<std::string, std::string> &properties) {
+	auto entry = properties.find("write.metadata.path");
+	if (entry != properties.end()) {
+		return entry->second;
+	}
+	return JoinPath(location, "metadata");
+}
+
 IcebergWrittenManifest WriteDataManifest(Context &context, Connection &connection, const IcebergTableWrite &table,
                                          int64_t snapshot_id, int64_t sequence_number, const std::string &files,
                                          const ColumnDataCollection *collection, const std::string &collection_name,
                                          bool deletes, std::optional<int64_t> data_sequence_number) {
 	IcebergWrittenManifest result;
-	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.path = JoinPath(MetadataDirectory(table.location, table.properties), GenerateUUID() + "-m0.avro");
 	auto sql = "COPY (" + ManifestEntriesQuery(table, snapshot_id, files, deletes, data_sequence_number) + ") TO " +
 	           SQLString(result.path) + " (" + ManifestCopyOptions(table, deletes) + ")";
 	auto statements = connection.ParseSQL(sql);
@@ -2053,7 +2064,7 @@ IcebergWrittenManifest RewriteManifest(Context &context, Connection &connection,
                                        std::optional<int64_t> first_row_id) {
 	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
 	IcebergWrittenManifest result;
-	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.path = JoinPath(MetadataDirectory(table.location, table.properties), GenerateUUID() + "-m0.avro");
 	result.snapshot_id = snapshot_id;
 	result.partition_spec_id = table.spec.spec_id;
 	result.content = deletes ? 1 : 0;
@@ -2080,7 +2091,7 @@ IcebergWrittenManifest ShiftManifestIdentities(Context &context, Connection &con
                                                const IcebergIdentityShift &shift) {
 	auto deletes = manifest.manifest.content == ManifestContent::DELETES;
 	auto result = written;
-	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.path = JoinPath(MetadataDirectory(table.location, table.properties), GenerateUUID() + "-m0.avro");
 	result.min_sequence_number = 0;
 	result.added_files = result.existing_files = result.deleted_files = 0;
 	result.added_rows = result.existing_rows = result.deleted_rows = 0;
@@ -2104,7 +2115,7 @@ std::optional<IcebergWrittenManifest> MergeManifests(Context &context, Connectio
                                                      const std::vector<std::optional<int64_t>> &first_row_ids) {
 	auto deletes = manifests[0]->manifest.content == ManifestContent::DELETES;
 	IcebergWrittenManifest result;
-	result.path = JoinPath(JoinPath(table.location, "metadata"), GenerateUUID() + "-m0.avro");
+	result.path = JoinPath(MetadataDirectory(table.location, table.properties), GenerateUUID() + "-m0.avro");
 	result.snapshot_id = snapshot_id;
 	result.partition_spec_id = table.spec.spec_id;
 	result.content = deletes ? 1 : 0;
@@ -2277,7 +2288,7 @@ void CopyBind(CopyFunction::CopyToBindInput &input) {
 	table.location = QualifyTableLocation(context, data.raw_path);
 	table.table_uuid = GenerateUUID();
 	// fail before any data is written; the commit checks again
-	if (HasFiles(context, JoinPath(table.location, "metadata"))) {
+	if (HasFiles(context, MetadataDirectory(table.location, table.properties))) {
 		ThrowTableExists(data.raw_path);
 	}
 	input.SetBindData<CopyBindData>(std::move(data));
@@ -2308,7 +2319,7 @@ void CopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 	auto &state = input.GetInitData<CopyState>();
 	auto &table = data.table;
 	auto fs = context.GetFileSystem();
-	auto metadata_dir = JoinPath(table.location, "metadata");
+	auto metadata_dir = MetadataDirectory(table.location, table.properties);
 	auto data_dir = table.properties.count("write.data.path") ? table.properties.at("write.data.path")
 	                                                          : JoinPath(table.location, "data");
 	auto connection = context.ConnectInTransaction();

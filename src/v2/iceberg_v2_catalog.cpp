@@ -2722,6 +2722,15 @@ std::string DataDirectory(const IcebergTableMetadata &metadata) {
 	return JoinPath(metadata.location, "data");
 }
 
+//! The directory a write puts the metadata files of a table in, as the original's GetMetadataPath
+std::string MetadataDirectory(const IcebergTableMetadata &metadata) {
+	auto entry = metadata.properties.find("write.metadata.path");
+	if (entry != metadata.properties.end()) {
+		return entry->second;
+	}
+	return JoinPath(metadata.location, "metadata");
+}
+
 void CheckWritable(const IcebergTableMetadata &metadata, const std::string &name) {
 	if (metadata.format_version < 2) {
 		throw NotImplementedException("Writing to the Iceberg v1 table '" + name + "' is not supported");
@@ -3768,7 +3777,7 @@ std::pair<std::string, std::vector<std::string>> SnapshotUpdates(Connection &con
 	snapshot.schema_id = metadata.current_schema_id;
 	snapshot.first_row_id = first_row_id;
 	snapshot.added_rows = next_row_id - first_row_id;
-	snapshot.manifest_list = JoinPath(JoinPath(metadata.location, "metadata"),
+	snapshot.manifest_list = JoinPath(MetadataDirectory(metadata),
 	                                  "snap-" + std::to_string(staged.snapshot_id) + "-1-" + GenerateUUID() + ".avro");
 	auto total = [&](const char *key, int64_t added) {
 		return std::to_string(SummaryValue(current, key) + added);
