@@ -1158,6 +1158,30 @@ std::vector<StatisticsFile> RegisteredStatisticsFiles(const std::string &metadat
 	return result;
 }
 
+//! As upstream (iceberg_catalog_lookup.cpp), a metadata file argument resolves statistics paths against the table's
+//! location, or with `allow_moved_paths` (or a v4 table without one) against the directory above metadata/
+IcebergResolvedTable ResolveStatisticsTable(Context &context, const std::string &path, const IcebergOptions &options) {
+	auto table = ResolveTableMetadata(context, path, options);
+	if (table.table_location != path || !EndsWith(path, ".json")) {
+		return table;
+	}
+	table.table_location = table.metadata.location;
+	if (options.allow_moved_paths || (table.metadata.format_version >= 4 && table.metadata.location.empty())) {
+		auto end = path.find_last_not_of("/\\");
+		auto slash = end == std::string::npos ? std::string::npos : path.find_last_of("/\\", end);
+		if (slash != std::string::npos) {
+			auto parent = path.substr(0, slash);
+			auto parent_slash = parent.find_last_of("/\\");
+			auto name = parent_slash == std::string::npos ? parent : parent.substr(parent_slash + 1);
+			if (name == "metadata") {
+				table.table_location =
+				    parent_slash == std::string::npos ? std::string() : parent.substr(0, parent_slash);
+			}
+		}
+	}
+	return table;
+}
+
 //! A statistics path relative to the table location, or one `allow_moved_paths` relocates
 std::string ResolveStatisticsPath(const IcebergResolvedTable &table, const IcebergOptions &options,
                                   const std::string &path) {
@@ -1426,7 +1450,7 @@ std::optional<int64_t> SelectedStatisticsSnapshot(const IcebergResolvedTable &ta
 void TableStatsBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto options = IcebergOptions::FromArguments(input);
-	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto table = ResolveStatisticsTable(context, PathArgument(input), options);
 	auto &metadata = table.metadata;
 	bool found;
 	auto snapshot_id = SelectedStatisticsSnapshot(table, options, found);
@@ -1537,7 +1561,7 @@ const ParquetSchemaColumn *FindParquetColumn(const std::vector<ParquetSchemaColu
 void PartitionStatisticsBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto options = IcebergOptions::FromArguments(input);
-	auto table = ResolveTableMetadata(context, PathArgument(input), options);
+	auto table = ResolveStatisticsTable(context, PathArgument(input), options);
 	auto &metadata = table.metadata;
 	bool found;
 	auto snapshot_id = SelectedStatisticsSnapshot(table, options, found);
