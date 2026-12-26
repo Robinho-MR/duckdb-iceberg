@@ -3501,7 +3501,16 @@ public:
 		auto &metadata = table.loaded->table.metadata;
 		auto &schema = metadata.GetSchema(metadata.current_schema_id);
 		auto &spec = metadata.GetPartitionSpec(metadata.default_spec_id);
-		for (auto &file : input.GetWrittenFiles()) {
+		auto written_files = input.GetWrittenFiles();
+		// a rollback removes the files also when the statement fails before it stages them
+		std::vector<std::string> paths;
+		for (auto &file : written_files) {
+			paths.push_back(table.options.ResolvePath(table.loaded->table.table_location,
+			                                          WrittenFilePath(DataDirectory(metadata), file.path)));
+		}
+		input.GetTransaction().Cast<IcebergRestTransaction>().AddWrittenFiles(
+		    TableKey(table.GetRestSchema().encoded, table.name), paths);
+		for (auto &file : written_files) {
 			for (auto &column : schema.columns) {
 				if (!column.required || !column.children.empty()) {
 					continue;
