@@ -4562,6 +4562,14 @@ void IcebergRestTable::StageUpdates(IcebergRestTransaction &transaction, const s
 	transaction.StageUpdates(GetRestSchema(), name, loaded, requirements, updates);
 }
 
+//! `first` + `count` row ids, as upstream's IcebergRowIdAllocator checks them
+int64_t AddRowIds(int64_t first, int64_t count) {
+	if (first < 0 || count < 0 || first > std::numeric_limits<int64_t>::max() - count) {
+		throw InvalidConfigurationException("Iceberg row ID allocation exceeds the nonnegative BIGINT range");
+	}
+	return first + count;
+}
+
 //! Adds the staged snapshot to the table in `metadata`: writes its manifest list on the current snapshot of the table,
 //! and returns the requirement on that snapshot and the updates that add the new one. Reads `previous_rows`, the rows
 //! of the manifest list of the current snapshot, instead when given, and sets `written_rows` to the rows it writes.
@@ -4587,12 +4595,6 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 		throw InvalidConfigurationException("Iceberg next-row-id cannot be negative");
 	}
 	auto next_row_id = first_row_id;
-	auto add_row_ids = [](int64_t first, int64_t count) {
-		if (first < 0 || count < 0 || first > std::numeric_limits<int64_t>::max() - count) {
-			throw InvalidConfigurationException("Iceberg row ID allocation exceeds the nonnegative BIGINT range");
-		}
-		return first + count;
-	};
 	// V4: the manifests of a pre-V4 parent, which the first root refers to, get their row ids first, as upstream's
 	// IcebergRowIdAllocator assigns them, then the new files
 	std::vector<IcebergManifest> legacy_manifests;
@@ -4610,15 +4612,15 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 				if (!manifest.added_rows_count || !manifest.existing_rows_count) {
 					throw InvalidConfigurationException("Manifest row counts are required to assign row IDs");
 				}
-				auto count = add_row_ids(*manifest.added_rows_count, *manifest.existing_rows_count);
+				auto count = AddRowIds(*manifest.added_rows_count, *manifest.existing_rows_count);
 				auto first = manifest.first_row_id.value_or(next_row_id);
-				next_row_id = std::max(next_row_id, add_row_ids(first, count));
+				next_row_id = std::max(next_row_id, AddRowIds(first, count));
 				manifest.first_row_id = first;
 			}
 		}
 		for (auto &file : staged.v4_files) {
 			file.first_row_id = next_row_id;
-			next_row_id = add_row_ids(next_row_id, file.record_count);
+			next_row_id = AddRowIds(next_row_id, file.record_count);
 		}
 	}
 	// after an upgrade to v3, the data manifests carried over get their row ids first, then the new ones
@@ -4640,7 +4642,7 @@ SnapshotUpdates(Context &context, Connection &connection, const std::string &nam
 		manifest.min_sequence_number = sequence_number;
 		if (manifest.content == 0 && write.format_version >= 3) {
 			manifest.first_row_id = next_row_id;
-			next_row_id += manifest.added_rows + manifest.existing_rows;
+			next_row_id = AddRowIds(next_row_id, AddRowIds(manifest.added_rows, manifest.existing_rows));
 		}
 	}
 
@@ -5100,7 +5102,9 @@ void StageFileChanges(Context &context, IcebergRestTransaction &transaction, Ice
 	staged.format_version = write.format_version;
 	std::set<std::pair<int32_t, std::vector<std::optional<std::string>>>> partitions;
 	for (auto &file : files) {
-		staged.added_rows += file.record_count;
+		// the added rows of a data manifest take row ids from V3 on
+		staged.added_rows = write.format_version >= 3 ? AddRowIds(staged.added_rows, file.record_count)
+		                                              : staged.added_rows + file.record_count;
 		staged.added_size += file.file_size;
 		partitions.emplace(write.spec.spec_id, file.partition);
 	}
@@ -6467,7 +6471,10 @@ void IcebergRestDatabase::RestageAppends(Context &context, Connection &connectio
 	shift.pending_sequence_number = base.last_sequence_number;
 	shift.sequence_delta = now.last_sequence_number - base.last_sequence_number;
 	shift.pending_row_id = base.next_row_id.value_or(0);
-	shift.row_id_delta = now.next_row_id.value_or(0) - base.next_row_id.value_or(0);
+	if (shift.pending_row_id < 0 || now.next_row_id.value_or(0) < 0) {
+		throw InvalidConfigurationException("Iceberg next-row-id cannot be negative");
+	}
+	shift.row_id_delta = now.next_row_id.value_or(0) - shift.pending_row_id;
 	if (shift.sequence_delta != 0 || shift.row_id_delta != 0) {
 		std::map<std::string, std::string> moved;
 		for (auto &append : table.appends) {

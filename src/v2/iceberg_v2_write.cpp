@@ -2000,6 +2000,15 @@ WriteManifestList(Connection &connection, const IcebergTableWrite &table,
 	return rows;
 }
 
+//! `row_id` moved by `delta`, which must stay a BIGINT
+static int64_t MoveRowId(int64_t row_id, int64_t delta) {
+	if ((delta > 0 && row_id > std::numeric_limits<int64_t>::max() - delta) ||
+	    (delta < 0 && row_id < std::numeric_limits<int64_t>::min() - delta)) {
+		throw InvalidConfigurationException("Iceberg row ID allocation exceeds the nonnegative BIGINT range");
+	}
+	return row_id + delta;
+}
+
 std::optional<std::map<std::string, int64_t>>
 PreviousManifestRowIds(Connection &connection, const std::string &previous_list, const std::set<std::string> &replaced,
                        int64_t &next_row_id, const IcebergNamedRows *previous_rows) {
@@ -2029,9 +2038,9 @@ PreviousManifestRowIds(Connection &connection, const std::string &previous_list,
 				auto &existing = row[*existing_column];
 				result[path] = next_row_id;
 				// a NULL count makes the sum NULL, as the query below adds them
-				next_row_id += added.IsNull()      ? GetInt(added)
-				               : existing.IsNull() ? GetInt(existing)
-				                                   : GetInt(added) + GetInt(existing);
+				next_row_id = MoveRowId(next_row_id, added.IsNull()      ? GetInt(added)
+				                                     : existing.IsNull() ? GetInt(existing)
+				                                                         : MoveRowId(GetInt(added), GetInt(existing)));
 			}
 			return result;
 		}
@@ -2050,7 +2059,7 @@ PreviousManifestRowIds(Connection &connection, const std::string &previous_list,
 			continue;
 		}
 		result[path] = next_row_id;
-		next_row_id += GetInt(row[1]);
+		next_row_id = MoveRowId(next_row_id, GetInt(row[1]));
 	}
 	return result;
 }
@@ -2082,10 +2091,10 @@ static std::string RewrittenEntriesQuery(const IcebergTableWrite &table, const I
 		auto row_id = file.first_row_id;
 		if (!row_id && next_row_id) {
 			row_id = next_row_id;
-			*next_row_id += file.record_count;
+			*next_row_id = MoveRowId(*next_row_id, file.record_count);
 		}
 		if (shift && row_id && *row_id >= shift->pending_row_id) {
-			*row_id += shift->row_id_delta;
+			*row_id = MoveRowId(*row_id, shift->row_id_delta);
 		}
 		auto is_removed = !was_deleted && removed.count(RemovedFileKey(file)) > 0;
 		auto sequence_number = shift_sequence(entry.sequence_number);
@@ -2223,7 +2232,7 @@ IcebergWrittenManifest ShiftManifestIdentities(Context &context, Connection &con
 	result.added_files = result.existing_files = result.deleted_files = 0;
 	result.added_rows = result.existing_rows = result.deleted_rows = 0;
 	if (result.first_row_id && *result.first_row_id >= shift.pending_row_id) {
-		*result.first_row_id += shift.row_id_delta;
+		*result.first_row_id = MoveRowId(*result.first_row_id, shift.row_id_delta);
 	}
 	auto query = RewrittenEntriesQuery(table, manifest, path, {}, written.snapshot_id, std::nullopt, result, &shift);
 	if (query.empty()) {
