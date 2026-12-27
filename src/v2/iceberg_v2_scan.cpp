@@ -1304,6 +1304,8 @@ struct DeferredDeletes {
 	std::vector<std::shared_ptr<const DeleteCandidateIndex>> indexes;
 	//! The number of filters pushed into the scan
 	idx_t filter_count = 0;
+	//! iceberg_enable_manifest_cache of the scan, which the filter queries that load the deletes do not see
+	bool manifest_cache = true;
 	//! The files whose deletes are deferred, by path
 	std::map<std::string, IcebergScanFile> files;
 	//! The delete planning work of the current listing of the files
@@ -3376,8 +3378,8 @@ std::vector<FoldedFile> FoldDeferredDeletes(Context &context, DeferredDeletes &d
 		            "Iceberg");
 		std::vector<std::unique_ptr<IcebergManifestWithEntries>> manifests;
 		for (auto m : load) {
-			manifests.push_back(std::make_unique<IcebergManifestWithEntries>(
-			    ReadManifestWithEntries(context, deferred.table, deferred.manifests[m], deferred.options)));
+			manifests.push_back(std::make_unique<IcebergManifestWithEntries>(ReadManifestWithEntries(
+			    context, deferred.table, deferred.manifests[m], deferred.options, nullptr, deferred.manifest_cache)));
 		}
 		// as the original, the whole load is indexed before any of it is used
 		std::vector<std::shared_ptr<const DeleteCandidateIndex>> indexes;
@@ -4985,6 +4987,7 @@ static void BindScanInternal(INPUT &input, const IcebergResolvedTable &table, co
 		deferred->table = table;
 		deferred->options = TableScanOptions(table, options);
 		deferred->schema = schema;
+		deferred->manifest_cache = ManifestCacheEnabled(context);
 		deferred->loaded.resize(plan.delete_manifests.size());
 		deferred->indexes.resize(plan.delete_manifests.size());
 		deferred->manifests = std::move(plan.delete_manifests);

@@ -108,6 +108,11 @@ std::optional<std::string> PartitionValueText(const Value &value) {
 	return value.ToText();
 }
 
+bool ManifestCacheEnabled(Context &context) {
+	auto setting = context.GetConfig().TryGetOption("iceberg_enable_manifest_cache");
+	return setting && !setting->value.IsNull() && setting->value.Get<bool>();
+}
+
 namespace {
 
 std::optional<int64_t> OptInt(const Value &value) {
@@ -353,11 +358,6 @@ struct ParsedManifest {
 	std::vector<IcebergManifestEntry> entries;
 	std::vector<std::pair<std::string, LogicalTypeId>> fields;
 };
-
-bool ManifestCacheEnabled(Context &context) {
-	auto setting = context.GetConfig().TryGetOption("iceberg_enable_manifest_cache");
-	return setting && !setting->value.IsNull() && setting->value.Get<bool>();
-}
 
 void CacheKeyPart(std::string &key, const std::string &part) {
 	key += std::to_string(part.size()) + ":" + part;
@@ -1940,13 +1940,14 @@ namespace {
 std::vector<IcebergManifestEntry> ReadAvroManifest(Context &context, const IcebergResolvedTable &table,
                                                    const IcebergManifest &manifest, const IcebergOptions &options,
                                                    std::vector<std::pair<std::string, LogicalTypeId>> *fields,
-                                                   Connection *connection, std::string *key) {
+                                                   Connection *connection, std::string *key,
+                                                   std::optional<bool> manifest_cache = std::nullopt) {
 	// a manifest a V4 root references is resolved against the table location already
 	auto path = manifest.root_reference ? manifest.manifest_path
 	                                    : options.ResolvePath(table.table_location, manifest.manifest_path);
 	// as the original (AvroManifestCache), a manifest file is immutable: a decoded one is reused across queries
 	// a read with its own connection runs outside the context's transaction (a commit): it is not cached
-	auto cache_enabled = !connection && ManifestCacheEnabled(context);
+	auto cache_enabled = !connection && manifest_cache.value_or(ManifestCacheEnabled(context));
 	std::string cache_key;
 	if (cache_enabled) {
 		cache_key = ManifestCacheKey(context, table, manifest, path);
@@ -2103,9 +2104,10 @@ std::vector<IcebergManifestEntry> ReadAvroManifest(Context &context, const Icebe
 std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergResolvedTable &table,
                                                const IcebergManifest &manifest, const IcebergOptions &options,
                                                std::vector<std::pair<std::string, LogicalTypeId>> *fields = nullptr,
-                                               Connection *connection = nullptr, std::string *key = nullptr) {
+                                               Connection *connection = nullptr, std::string *key = nullptr,
+                                               std::optional<bool> manifest_cache = std::nullopt) {
 	if (!manifest.root_reference) {
-		return ReadAvroManifest(context, table, manifest, options, fields, connection, key);
+		return ReadAvroManifest(context, table, manifest, options, fields, connection, key, manifest_cache);
 	}
 	auto &reference = *manifest.root_reference;
 	switch (reference.kind) {
@@ -2116,7 +2118,7 @@ std::vector<IcebergManifestEntry> ReadManifest(Context &context, const IcebergRe
 	default:
 		break;
 	}
-	auto entries = ReadAvroManifest(context, table, manifest, options, fields, connection, key);
+	auto entries = ReadAvroManifest(context, table, manifest, options, fields, connection, key, manifest_cache);
 	if (entries.size() != static_cast<idx_t>(std::max<int64_t>(reference.record_count, 0))) {
 		throw InvalidConfigurationException("Avro manifest '" + manifest.manifest_path + "' has entry count " +
 		                                    std::to_string(entries.size()) + ", expected " +
@@ -2173,10 +2175,10 @@ std::vector<IcebergManifest> ReadSnapshotManifestList(Context &context, const Ic
 
 IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
                                                    IcebergManifest manifest, const IcebergOptions &options,
-                                                   Connection *connection) {
+                                                   Connection *connection, std::optional<bool> manifest_cache) {
 	IcebergManifestWithEntries result;
-	result.entries =
-	    ReadManifest(context, table, manifest, options, &result.data_file_fields, connection, &result.cache_key);
+	result.entries = ReadManifest(context, table, manifest, options, &result.data_file_fields, connection,
+	                              &result.cache_key, manifest_cache);
 	result.manifest = std::move(manifest);
 	return result;
 }

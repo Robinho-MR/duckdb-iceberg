@@ -551,10 +551,14 @@ ReadManifestListRows(Context &context, const IcebergResolvedTable &table, const 
 std::vector<IcebergManifestWithEntries> ReadSnapshotManifests(Context &context, const IcebergResolvedTable &table,
                                                               const IcebergSnapshot &snapshot,
                                                               const IcebergOptions &options);
-//! Reads the entries of a manifest of the manifest list of a snapshot, with `connection` when given
+//! Whether iceberg_enable_manifest_cache is set in `context`
+bool ManifestCacheEnabled(Context &context);
+//! Reads the entries of a manifest of the manifest list of a snapshot, with `connection` when given; `manifest_cache`
+//! overrides iceberg_enable_manifest_cache of `context`
 IcebergManifestWithEntries ReadManifestWithEntries(Context &context, const IcebergResolvedTable &table,
                                                    IcebergManifest manifest, const IcebergOptions &options,
-                                                   Connection *connection = nullptr);
+                                                   Connection *connection = nullptr,
+                                                   std::optional<bool> manifest_cache = std::nullopt);
 std::string ManifestContentToString(ManifestContent content);
 std::string EntryStatusToString(EntryStatus status);
 std::string FileContentToString(FileContent content);
