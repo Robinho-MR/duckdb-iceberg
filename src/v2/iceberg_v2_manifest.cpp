@@ -1506,11 +1506,20 @@ idx_t EstimateParsedV4Manifest(const ParsedV4Manifest &manifest) {
 	return size;
 }
 
+//! Fails when a leaf manifest does not hold the entries its root entry counts
+void CheckLeafEntryCount(const IcebergRootReference &reference, idx_t count) {
+	auto expected = static_cast<idx_t>(std::max<int64_t>(reference.record_count, 0));
+	if (count != expected) {
+		throw InvalidInputException("Leaf manifest '" + reference.location + "' contains " + std::to_string(count) +
+		                            " entries, expected " + std::to_string(expected));
+	}
+}
+
 //! A Parquet manifest, through the manifest cache when it is enabled: it is immutable, and keyed by its access scope,
-//! table, path and size
+//! table, path and size. A leaf is checked against the root entry that references it before it is cached.
 std::shared_ptr<const ParsedV4Manifest> LoadParquetManifest(Context &context, const IcebergResolvedTable &table,
                                                             const std::string &path, std::optional<int64_t> size,
-                                                            bool root) {
+                                                            bool root, const IcebergRootReference *leaf = nullptr) {
 	auto type = root ? PARSED_ROOT_MANIFEST_CACHE_TYPE : PARSED_LEAF_MANIFEST_CACHE_TYPE;
 	if (!ManifestCacheEnabled(context)) {
 		return std::make_shared<const ParsedV4Manifest>(ReadParquetManifest(context, path, root));
@@ -1538,6 +1547,10 @@ std::shared_ptr<const ParsedV4Manifest> LoadParquetManifest(Context &context, co
 		return cached;
 	}
 	auto parsed = std::make_shared<ParsedV4Manifest>(ReadParquetManifest(context, path, root));
+	// as the original, a leaf with the wrong number of entries is not cached: the next root reads it afresh
+	if (leaf) {
+		CheckLeafEntryCount(*leaf, parsed->entries.size());
+	}
 	context.GetObjectCache().Put(type, key, parsed, 2 * key.size() + EstimateParsedV4Manifest(*parsed));
 	return parsed;
 }
@@ -1855,14 +1868,10 @@ std::vector<IcebergManifest> ReadRootManifestList(Context &context, const Iceber
 std::vector<IcebergManifestEntry> ReadLeafManifest(Context &context, const IcebergResolvedTable &table,
                                                    const IcebergManifest &manifest) {
 	auto &reference = *manifest.root_reference;
-	auto leaf = LoadParquetManifest(context, table, manifest.manifest_path, manifest.manifest_length, false);
+	auto leaf =
+	    LoadParquetManifest(context, table, manifest.manifest_path, manifest.manifest_length, false, &reference);
 	(void)table.metadata.GetSchema(leaf->schema_id);
-	auto expected = static_cast<idx_t>(std::max<int64_t>(reference.record_count, 0));
-	if (leaf->entries.size() != expected) {
-		throw InvalidInputException("Leaf manifest '" + reference.location + "' contains " +
-		                            std::to_string(leaf->entries.size()) + " entries, expected " +
-		                            std::to_string(expected));
-	}
+	CheckLeafEntryCount(reference, leaf->entries.size());
 	auto &metadata = table.metadata;
 	auto schema = &metadata.GetSchema(reference.stats_schema_id);
 	std::vector<IcebergManifestEntry> result;
