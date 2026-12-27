@@ -1317,8 +1317,8 @@ struct DeferredDeletes {
 //! files, keyed by the token of the scan
 constexpr const char *DEFERRED_DELETES_CACHE_TYPE = "iceberg_deferred_deletes";
 
-//! Deletes the deferred deletes a query left in the object cache once the query ends; a query of the connection run
-//! on behalf of another ends within it
+//! Deletes the deferred deletes, and the plans of iceberg_scan_plan, a query left in the object cache once the query
+//! ends; a query of the connection run on behalf of another ends within it
 class DeferredDeletesTokens : public ContextState {
 public:
 	void OnQueryBegin(Context &) override {
@@ -1326,7 +1326,7 @@ public:
 		depth++;
 	}
 	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
-		std::set<std::string> ended;
+		std::set<std::pair<std::string, std::string>> ended;
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			if (--depth > 0) {
@@ -1337,21 +1337,22 @@ public:
 		}
 		for (auto &token : ended) {
 			try {
-				context.GetObjectCache().Delete(DEFERRED_DELETES_CACHE_TYPE, token);
+				context.GetObjectCache().Delete(token.first, token.second);
 			} catch (...) {
 			}
 		}
 	}
-	void Add(const std::string &token) {
+	void Add(const std::string &token, const char *type = DEFERRED_DELETES_CACHE_TYPE) {
 		std::lock_guard<std::mutex> guard(lock);
-		tokens.insert(token);
+		tokens.emplace(type, token);
 	}
 
 private:
 	std::mutex lock;
 	//! Created within a query, which then ends
 	int64_t depth = 1;
-	std::set<std::string> tokens;
+	//! The cache type and token of each entry
+	std::set<std::pair<std::string, std::string>> tokens;
 };
 
 //! What reading the data manifests of a scan needs, once pruning kept them
@@ -3862,6 +3863,175 @@ void CheckNotOtherTable(Context &context, const std::string &name) {
 	throw InvalidInputException("Table '" + name + "' is not an Iceberg REST catalog table");
 }
 
+//! The columns of the files iceberg_scan_plan lists, before the ones of the table it adds
+constexpr const char *SCAN_PLAN_FILE_COLUMNS[] = {"file_path",         "file_format",         "file_size_in_bytes",
+                                                  "record_count",      "sequence_number",     "first_row_id",
+                                                  "partition_spec_id", "partition_constants", "delete_files",
+                                                  "snapshot_id",       "schema_id",           "partition_values"};
+
+std::string ScanPlanFileColumns() {
+	std::string result;
+	for (auto column : SCAN_PLAN_FILE_COLUMNS) {
+		result += (result.empty() ? "" : ", ") + std::string(column);
+	}
+	return result;
+}
+
+//! The rows iceberg_scan_plan lists the files of a scan with, as SQL literals of SCAN_PLAN_FILE_COLUMNS
+class ScanPlanRows {
+public:
+	ScanPlanRows(const IcebergTableMetadata &metadata, const IcebergSchema &schema, const IcebergSnapshotScan &scan,
+	             bool produce_sequence_number)
+	    : specs(metadata.partition_specs), schema_id(scan.schema_id), produce_sequence_number(produce_sequence_number),
+	      snapshot_id(scan.snapshot ? std::to_string(scan.snapshot->snapshot_id) : std::string("NULL")) {
+		// the identity partition sources of every spec, also those the selected schema does not have
+		for (auto &spec : metadata.partition_specs) {
+			for (auto &field : spec.second.fields) {
+				auto source = PartitionSource(metadata, schema, field.source_id);
+				if (field.transform == "identity" && source && source->children.empty()) {
+					sources.emplace(field.source_id, DuckDBTypeSQLWithoutCrs(*source));
+				}
+			}
+		}
+		// the partition tuple by partition field id, as the scan reads it: one type per field id over every spec, the
+		// live field's over a void one, and none where specs disagree
+		for (auto &spec : metadata.partition_specs) {
+			for (auto &field : spec.second.fields) {
+				auto source = PartitionSource(metadata, schema, field.source_id);
+				if (!source) {
+					continue;
+				}
+				bool is_void = field.transform == "void";
+				bool keeps_type = field.transform == "identity" || StartsWith(field.transform, "truncate") || is_void;
+				PartitionValueField value_field {keeps_type ? DuckDBTypeSQLWithoutCrs(*source) : "INTEGER", is_void,
+				                                 false, field.transform == "day"};
+				auto entry = value_fields.emplace(field.field_id, value_field);
+				auto &existing = entry.first->second;
+				if (existing.is_void && !is_void) {
+					existing = value_field;
+				} else if (existing.is_void == is_void && existing.type != value_field.type) {
+					existing.conflict = true;
+				}
+			}
+		}
+	}
+
+	std::string Row(const IcebergScanFile &file) const {
+		auto &data_file = *file.data_file;
+		std::string deletes;
+		for (auto &delete_file : file.delete_files) {
+			deletes += (deletes.empty() ? "" : ", ") + DeleteFileLiteral(*delete_file);
+		}
+		return "(" + SQLString(data_file.file_path) + ", " + SQLString(data_file.file_format) + ", " +
+		       std::to_string(data_file.file_size_in_bytes) + "::BIGINT, " + std::to_string(data_file.record_count) +
+		       "::BIGINT, " + (produce_sequence_number ? std::to_string(file.sequence_number) : std::string("NULL")) +
+		       "::BIGINT, " + OptionalLiteral(file.first_row_id) + "::BIGINT, " +
+		       (file.spec_id == NO_SPEC_ID ? std::string("NULL") : std::to_string(file.spec_id)) + "::INTEGER, {" +
+		       PartitionConstants(&data_file, file.spec_id) + "}, CAST([" + deletes + "] AS " + DELETE_FILE_TYPE +
+		       "[]), " + snapshot_id + "::BIGINT, " + std::to_string(schema_id) + "::INTEGER, " +
+		       PartitionValues(&data_file, file.spec_id) + ")";
+	}
+
+	//! A row of the types, which no row passes
+	std::string EmptyRow() const {
+		return "(NULL::VARCHAR, NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, "
+		       "NULL::INTEGER, {" +
+		       PartitionConstants(nullptr, -1) + "}, CAST([] AS " + DELETE_FILE_TYPE +
+		       "[]), NULL::BIGINT, NULL::INTEGER, " + PartitionValues(nullptr, -1) + ")";
+	}
+
+private:
+	struct PartitionValueField {
+		std::string type;
+		bool is_void = false;
+		bool conflict = false;
+		//! a day value is a date, which partition_values holds as days since 1970-01-01
+		bool is_day = false;
+	};
+
+	std::string PartitionConstants(const IcebergDataFile *data_file, int32_t spec_id) const {
+		auto spec = specs.find(spec_id);
+		std::string constants;
+		for (auto &source : sources) {
+			std::optional<std::string> value;
+			if (data_file && spec != specs.end()) {
+				for (auto &field : spec->second.fields) {
+					if (field.transform != "identity" || field.source_id != source.first) {
+						continue;
+					}
+					for (auto &partition_value : data_file->partition) {
+						if (partition_value.first == field.name) {
+							value = partition_value.second;
+						}
+					}
+				}
+			}
+			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(" +
+			             OptionalLiteral(value) + " AS " + source.second + ")";
+		}
+		return constants;
+	}
+
+	std::string PartitionValues(const IcebergDataFile *data_file, int32_t spec_id) const {
+		auto spec = specs.find(spec_id);
+		std::string result;
+		for (auto &value_field : value_fields) {
+			if (value_field.second.conflict) {
+				continue;
+			}
+			std::optional<std::string> value;
+			if (data_file && spec != specs.end()) {
+				for (auto &field : spec->second.fields) {
+					if (field.field_id != value_field.first) {
+						continue;
+					}
+					for (auto &partition_value : data_file->partition) {
+						if (partition_value.first == field.name) {
+							value = partition_value.second;
+						}
+					}
+				}
+			}
+			auto literal = OptionalLiteral(value);
+			if (value_field.second.is_day && value && value->find('-', 1) != std::string::npos) {
+				literal = "(CAST(" + literal + " AS DATE) - DATE '1970-01-01')";
+			}
+			result += (result.empty() ? "" : ", ") + SQLString(std::to_string(value_field.first)) + ": CAST(" +
+			          literal + " AS " + value_field.second.type + ")";
+		}
+		return "{" + result + "}";
+	}
+
+	std::map<int32_t, IcebergPartitionSpec> specs;
+	//! The type of the identity partition source of each field id
+	std::map<int32_t, std::string> sources;
+	std::map<int32_t, PartitionValueField> value_fields;
+	int32_t schema_id;
+	bool produce_sequence_number;
+	std::string snapshot_id;
+};
+
+//! The object cache entry type under which iceberg_scan_plan leaves the plan of a V4 root, whose files
+//! __iceberg_scan_plan_files lists as it reads the leaf manifests, keyed by a token
+constexpr const char *SCAN_PLAN_STREAM_CACHE_TYPE = "iceberg_scan_plan_stream";
+
+//! What listing the files of a V4 root as its manifests are read needs
+struct ScanPlanStream {
+	explicit ScanPlanStream(ScanPlanRows rows_p) : rows(std::move(rows_p)) {
+	}
+	ScanPlanRows rows;
+	IcebergResolvedTable table;
+	IcebergOptions options;
+	IcebergSchema schema;
+	//! The data manifests, read one at a time
+	std::vector<IcebergManifest> data_manifests;
+	//! The delete manifests, read at bind as every data manifest needs them
+	std::vector<IcebergManifestWithEntries> delete_manifests;
+	//! The paths of the files a row filter keeps, if it gives them
+	std::optional<std::set<std::string>> matching;
+	std::vector<LogicalType> types;
+};
+
 void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
 	auto first = input.GetConstantArgument(0);
@@ -3948,147 +4118,166 @@ void ScanPlanBindReplace(TableFunction::BindReplaceInput &input) {
 			}
 		}
 	}
-	// the manifests of a V4 root the pushdown ruled out are not opened
+	ScanPlanRows assembler(metadata, schema, scan, produce_sequence_number);
+	auto plan_query = [&](const std::string &files, const std::string &where) {
+		return "SELECT t.* EXCLUDE (partition_values), m.metadata, CAST(NULL AS " + SchemaStructSQL(schema) +
+		       ") AS \"schema\", CAST(" + OptionalLiteral(row_filter) +
+		       " AS VARCHAR) AS row_filter, t.partition_values" +
+		       (metadata.format_version >= 4
+		            ? std::string(", ") + (scan.snapshot && scan.snapshot->root_manifest ? "true" : "false") +
+		                  " AS qualify_delete_paths"
+		            : std::string()) +
+		       " FROM " + files + ", (SELECT CAST(CAST(" + SQLString(metadata.metadata_json) +
+		       " AS JSON) AS VARIANT) AS metadata) m" + where;
+	};
+	auto columns = ScanPlanFileColumns();
+	// a V4 root lists the files of its manifests as the query reads them, which opens a manifest only once the files
+	// of those before it are used up
+	if (scan.snapshot && scan.snapshot->root_manifest) {
+		if (!scan.snapshot->sequence_number) {
+			throw InvalidConfigurationException("snapshot.sequence_number is not set");
+		}
+		auto stream = std::make_shared<ScanPlanStream>(assembler);
+		stream->table = table;
+		stream->options = TableScanOptions(table, options);
+		stream->schema = schema;
+		stream->matching = matching;
+		for (auto &manifest : ReadSnapshotManifestList(context, table, *scan.snapshot, stream->options)) {
+			// the manifests of a V4 root the pushdown ruled out are not opened
+			if (kept_manifests && manifest.root_reference &&
+			    manifest.root_reference->kind != IcebergRootReference::Kind::DIRECT &&
+			    !kept_manifests->count(manifest.manifest_path)) {
+				continue;
+			}
+			CheckManifestSpec(metadata, manifest);
+			CheckReservedManifestEntries(context, manifest);
+			if (manifest.content == ManifestContent::DELETES) {
+				stream->delete_manifests.push_back(
+				    ReadManifestWithEntries(context, table, std::move(manifest), stream->options));
+			} else {
+				stream->data_manifests.push_back(std::move(manifest));
+			}
+		}
+		auto connection = context.ConnectInTransaction();
+		auto result =
+		    connection.Execute("SELECT * FROM (VALUES " + assembler.EmptyRow() + ") t(" + columns + ") WHERE false");
+		auto result_schema = result.GetSchema();
+		for (idx_t i = 0; i < result_schema.GetFieldCount(); i++) {
+			stream->types.push_back(result_schema.GetFieldType(i));
+		}
+		FetchAll(std::move(result));
+		static std::atomic<uint64_t> next_stream {0};
+		auto token = std::to_string(reinterpret_cast<uintptr_t>(stream.get())) + "-" + std::to_string(++next_stream);
+		context.GetObjectCache().Put(SCAN_PLAN_STREAM_CACHE_TYPE, token, stream);
+		context
+		    .GetOrCreateState<DeferredDeletesTokens>(
+		        "iceberg_deferred_deletes", [](Context &) { return std::make_unique<DeferredDeletesTokens>(); })
+		    .Add(token, SCAN_PLAN_STREAM_CACHE_TYPE);
+		input.ReplaceWithQuery(plan_query("__iceberg_scan_plan_files(" + SQLString(token) + ") t", std::string()));
+		return;
+	}
 	auto plan = PlanScanInternal(context, table, scan, options, false, nullptr,
 	                             kept_manifests && metadata.format_version >= 4 ? &*kept_manifests : nullptr);
-
-	// the identity partition sources of every spec, also those the selected schema does not have
-	std::map<int32_t, const IcebergColumn *> sources;
-	for (auto &spec : metadata.partition_specs) {
-		for (auto &field : spec.second.fields) {
-			auto source = PartitionSource(metadata, schema, field.source_id);
-			if (field.transform == "identity" && source && source->children.empty()) {
-				sources.emplace(field.source_id, source);
-			}
-		}
-	}
-	// the partition tuple by partition field id, as the scan reads it: one type per field id over every spec, the
-	// live field's over a void one, and none where specs disagree
-	struct PartitionValueField {
-		std::string type;
-		bool is_void = false;
-		bool conflict = false;
-		//! a day value is a date, which partition_values holds as days since 1970-01-01
-		bool is_day = false;
-	};
-	std::map<int32_t, PartitionValueField> value_fields;
-	for (auto &spec : metadata.partition_specs) {
-		for (auto &field : spec.second.fields) {
-			auto source = PartitionSource(metadata, schema, field.source_id);
-			if (!source) {
-				continue;
-			}
-			bool is_void = field.transform == "void";
-			bool keeps_type = field.transform == "identity" || StartsWith(field.transform, "truncate") || is_void;
-			PartitionValueField value_field {keeps_type ? DuckDBTypeSQLWithoutCrs(*source) : "INTEGER", is_void, false,
-			                                 field.transform == "day"};
-			auto entry = value_fields.emplace(field.field_id, value_field);
-			auto &existing = entry.first->second;
-			if (existing.is_void && !is_void) {
-				existing = value_field;
-			} else if (existing.is_void == is_void && existing.type != value_field.type) {
-				existing.conflict = true;
-			}
-		}
-	}
-	auto partition_values = [&](const IcebergDataFile *data_file, int32_t spec_id) {
-		auto spec = metadata.partition_specs.find(spec_id);
-		std::string result;
-		for (auto &value_field : value_fields) {
-			if (value_field.second.conflict) {
-				continue;
-			}
-			std::optional<std::string> value;
-			if (data_file && spec != metadata.partition_specs.end()) {
-				for (auto &field : spec->second.fields) {
-					if (field.field_id != value_field.first) {
-						continue;
-					}
-					for (auto &partition_value : data_file->partition) {
-						if (partition_value.first == field.name) {
-							value = partition_value.second;
-						}
-					}
-				}
-			}
-			auto literal = OptionalLiteral(value);
-			if (value_field.second.is_day && value && value->find('-', 1) != std::string::npos) {
-				literal = "(CAST(" + literal + " AS DATE) - DATE '1970-01-01')";
-			}
-			result += (result.empty() ? "" : ", ") + SQLString(std::to_string(value_field.first)) + ": CAST(" +
-			          literal + " AS " + value_field.second.type + ")";
-		}
-		return "{" + result + "}";
-	};
-	auto snapshot_id = scan.snapshot ? std::to_string(scan.snapshot->snapshot_id) : std::string("NULL");
 	std::vector<std::string> rows;
 	for (auto &file : plan.files) {
 		if (matching && !matching->count(file.path)) {
 			continue;
 		}
-		auto &data_file = *file.data_file;
-		auto spec = metadata.partition_specs.find(file.spec_id);
-		std::string constants;
-		for (auto &source : sources) {
-			std::optional<std::string> value;
-			if (spec != metadata.partition_specs.end()) {
-				for (auto &field : spec->second.fields) {
-					if (field.transform != "identity" || field.source_id != source.first) {
-						continue;
-					}
-					for (auto &partition_value : data_file.partition) {
-						if (partition_value.first == field.name) {
-							value = partition_value.second;
-						}
-					}
-				}
-			}
-			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(" +
-			             OptionalLiteral(value) + " AS " + DuckDBTypeSQLWithoutCrs(*source.second) + ")";
-		}
-		std::string deletes;
-		for (auto &delete_file : file.delete_files) {
-			deletes += (deletes.empty() ? "" : ", ") + DeleteFileLiteral(*delete_file);
-		}
-		rows.push_back(
-		    "(" + SQLString(data_file.file_path) + ", " + SQLString(data_file.file_format) + ", " +
-		    std::to_string(data_file.file_size_in_bytes) + "::BIGINT, " + std::to_string(data_file.record_count) +
-		    "::BIGINT, " + (produce_sequence_number ? std::to_string(file.sequence_number) : std::string("NULL")) +
-		    "::BIGINT, " + OptionalLiteral(file.first_row_id) + "::BIGINT, " +
-		    (file.spec_id == NO_SPEC_ID ? std::string("NULL") : std::to_string(file.spec_id)) + "::INTEGER, {" +
-		    constants + "}, CAST([" + deletes + "] AS " + DELETE_FILE_TYPE + "[]), " + snapshot_id + "::BIGINT, " +
-		    std::to_string(scan.schema_id) + "::INTEGER, " + partition_values(&data_file, file.spec_id) + ")");
+		rows.push_back(assembler.Row(file));
 	}
 	std::string where;
 	if (rows.empty()) {
-		// a row of the types, which no row passes
-		std::string constants;
-		for (auto &source : sources) {
-			constants += (constants.empty() ? "" : ", ") + SQLString(std::to_string(source.first)) + ": CAST(NULL AS " +
-			             DuckDBTypeSQLWithoutCrs(*source.second) + ")";
-		}
-		rows.push_back("(NULL::VARCHAR, NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, "
-		               "NULL::INTEGER, {" +
-		               constants + "}, CAST([] AS " + DELETE_FILE_TYPE + "[]), NULL::BIGINT, NULL::INTEGER, " +
-		               partition_values(nullptr, -1) + ")");
+		rows.push_back(assembler.EmptyRow());
 		where = " WHERE false";
 	}
 	std::string values;
 	for (auto &row : rows) {
 		values += (values.empty() ? "" : ", ") + row;
 	}
-	input.ReplaceWithQuery(
-	    "SELECT t.* EXCLUDE (partition_values), m.metadata, CAST(NULL AS " + SchemaStructSQL(schema) +
-	    ") AS \"schema\", CAST(" + OptionalLiteral(row_filter) + " AS VARCHAR) AS row_filter, t.partition_values" +
-	    (metadata.format_version >= 4
-	         ? std::string(", ") + (scan.snapshot && scan.snapshot->root_manifest ? "true" : "false") +
-	               " AS qualify_delete_paths"
-	         : std::string()) +
-	    " FROM (VALUES " + values +
-	    ") t(file_path, file_format, file_size_in_bytes, record_count, sequence_number, first_row_id, "
-	    "partition_spec_id, partition_constants, delete_files, snapshot_id, schema_id, partition_values), "
-	    "(SELECT CAST(CAST(" +
-	    SQLString(metadata.metadata_json) + " AS JSON) AS VARIANT) AS metadata) m" + where);
+	input.ReplaceWithQuery(plan_query("(VALUES " + values + ") t(" + columns + ")", where));
+}
+
+struct ScanPlanFilesData {
+	std::shared_ptr<const ScanPlanStream> stream;
+};
+
+struct ScanPlanFilesState {
+	idx_t next_manifest = 0;
+	//! The rows of the files of the manifest read last, and the next one to list
+	std::vector<std::vector<Value>> rows;
+	idx_t next_row = 0;
+	//! The delete manifests, then the data manifest being read
+	std::vector<IcebergManifestWithEntries> manifests;
+};
+
+//! The files of a V4 root iceberg_scan_plan lists, by the token of its plan
+void ScanPlanFilesBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto token = input.GetConstantArgument(0);
+	std::shared_ptr<ScanPlanStream> stream;
+	if (!token.IsNull()) {
+		stream = context.GetObjectCache().Get<ScanPlanStream>(SCAN_PLAN_STREAM_CACHE_TYPE, token.ToText());
+	}
+	if (!stream) {
+		throw InvalidInputException(
+		    "__iceberg_scan_plan_files is internal to iceberg_scan_plan: no plan has the token '" +
+		    (token.IsNull() ? std::string("NULL") : token.ToText()) + "'");
+	}
+	for (idx_t i = 0; i < stream->types.size(); i++) {
+		input.AddResultColumn(SCAN_PLAN_FILE_COLUMNS[i], stream->types[i]);
+	}
+	// the files the manifests count, so that the plan streams the files rather than collecting them
+	idx_t files = 0;
+	for (auto &manifest : stream->data_manifests) {
+		for (auto count : {manifest.added_files_count, manifest.existing_files_count}) {
+			files += static_cast<idx_t>(std::max<int64_t>(count.value_or(0), 0));
+		}
+	}
+	input.SetCardinality(files, false);
+	input.SetBindData<ScanPlanFilesData>(ScanPlanFilesData {std::move(stream)});
+}
+
+void ScanPlanFilesInit(TableFunction::InitGlobalInput &input) {
+	ScanPlanFilesState state;
+	state.manifests = input.GetBindData<ScanPlanFilesData>().stream->delete_manifests;
+	input.SetGlobalState<ScanPlanFilesState>(std::move(state));
+}
+
+void ScanPlanFilesExec(TableFunction::ExecInput &input) {
+	auto &stream = *input.GetBindData<ScanPlanFilesData>().stream;
+	auto &state = input.GetGlobalState<ScanPlanFilesState>();
+	auto &context = input.GetContext();
+	while (state.next_row >= state.rows.size() && state.next_manifest < stream.data_manifests.size()) {
+		state.manifests.push_back(ReadManifestWithEntries(
+		    context, stream.table, stream.data_manifests[state.next_manifest++], stream.options));
+		IcebergScanPlan plan;
+		std::vector<idx_t> indexes(state.manifests.size(), 0);
+		AddPlanFiles(context, stream.table, stream.schema, stream.options, state.manifests, indexes, false, plan, true);
+		state.manifests.pop_back();
+		std::string values;
+		for (auto &file : plan.files) {
+			if (!stream.matching || stream.matching->count(file.path)) {
+				values += (values.empty() ? "" : ", ") + stream.rows.Row(file);
+			}
+		}
+		state.rows.clear();
+		state.next_row = 0;
+		if (!values.empty()) {
+			// the same literals as the rows of a plan listed at bind, so the same values
+			state.rows =
+			    QueryInTransaction(context, "SELECT * FROM (VALUES " + values + ") t(" + ScanPlanFileColumns() + ")");
+		}
+	}
+	auto chunk = input.GetOutputChunk();
+	auto count = std::min<idx_t>(state.rows.size() - state.next_row, chunk.GetCapacity());
+	for (idx_t c = 0; c < stream.types.size(); c++) {
+		auto vector = chunk.GetVector(c);
+		vector.SetSize(count);
+		for (idx_t r = 0; r < count; r++) {
+			vector.SetValue(r, state.rows[state.next_row + r][c]);
+		}
+	}
+	state.next_row += count;
 }
 
 //! Where the columns of a scan task are in the task structs of a call
@@ -5131,6 +5320,15 @@ void RegisterScanFunctions(Extension &extension, Factory &factory) {
 	scan_plan.SetBindCallback(ScanPlanUnreachableBind);
 	scan_plan.SetExecCallback(ScanPlanUnreachableExec);
 	extension.Register(scan_plan);
+
+	auto scan_plan_files = TableFunction::Create(factory);
+	scan_plan_files.SetName("__iceberg_scan_plan_files");
+	scan_plan_files.WithSignature(
+	    [&](FunctionSignature &signature) { signature.AddParameter(factory.ParseType("VARCHAR")); });
+	scan_plan_files.SetBindCallback(ScanPlanFilesBind);
+	scan_plan_files.SetInitGlobalCallback(ScanPlanFilesInit);
+	scan_plan_files.SetExecCallback(ScanPlanFilesExec);
+	extension.Register(scan_plan_files);
 
 	auto deferred_deletes = TableFunction::Create(factory);
 	deferred_deletes.SetName("__iceberg_deferred_deletes");
