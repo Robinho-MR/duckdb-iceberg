@@ -1,0 +1,116 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/test_deferred_deletes_metric_filter.test
+# description: Deletes are applied to the data files that a filter on a non-partition column keeps
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+set iceberg_use_server_side_scan_planning=false;
+
+statement ok
+drop table if exists my_datalake.default.deferred_deletes_partitioned;
+
+statement ok
+drop table if exists my_datalake.default.deferred_deletes_unpartitioned;
+
+statement ok
+create table my_datalake.default.deferred_deletes_partitioned (part integer, payload integer)
+partitioned by (part) with ('commit.manifest-merge.enabled' = 'false');
+
+statement ok
+insert into my_datalake.default.deferred_deletes_partitioned select 1, range from range(10, 20);
+
+statement ok
+insert into my_datalake.default.deferred_deletes_partitioned select 2, range from range(20, 30);
+
+statement ok
+insert into my_datalake.default.deferred_deletes_partitioned select 3, range from range(30, 40);
+
+statement ok
+delete from my_datalake.default.deferred_deletes_partitioned where payload in (11, 25);
+
+statement ok
+delete from my_datalake.default.deferred_deletes_partitioned where payload = 35;
+
+query II
+select count(*), sum(payload) from my_datalake.default.deferred_deletes_partitioned;
+----
+27	664
+
+# the bounds of payload rule out the file of part 1; the deletes of the others still apply
+query II
+select count(*), sum(payload) from my_datalake.default.deferred_deletes_partitioned where payload >= 25;
+----
+13	420
+
+query II
+select count(*), sum(payload) from my_datalake.default.deferred_deletes_partitioned where payload < 12;
+----
+1	10
+
+query II
+select count(*), sum(payload) from my_datalake.default.deferred_deletes_partitioned where payload between 24 and 26;
+----
+2	50
+
+# a partition filter together with a filter on another column
+query II
+select count(*), sum(payload) from my_datalake.default.deferred_deletes_partitioned where part = 3 and payload > 33;
+----
+5	184
+
+statement ok
+create table my_datalake.default.deferred_deletes_unpartitioned (id integer)
+with ('commit.manifest-merge.enabled' = 'false');
+
+statement ok
+insert into my_datalake.default.deferred_deletes_unpartitioned select range from range(1, 11);
+
+statement ok
+insert into my_datalake.default.deferred_deletes_unpartitioned select range from range(11, 21);
+
+statement ok
+delete from my_datalake.default.deferred_deletes_unpartitioned where id = 5 or id = 15;
+
+query II
+select count(*), sum(id) from my_datalake.default.deferred_deletes_unpartitioned where id > 12;
+----
+7	117
+
+query II
+select count(*), sum(id) from my_datalake.default.deferred_deletes_unpartitioned where id <= 5;
+----
+4	10
+
+query II
+select count(*), sum(id) from my_datalake.default.deferred_deletes_unpartitioned;
+----
+18	190
+
+# a prepared scan folds the deletes in again each time it runs
+statement ok
+prepare deferred_scan as select count(*), sum(payload) from my_datalake.default.deferred_deletes_partitioned where payload >= $1;
+
+query II
+execute deferred_scan(25);
+----
+13	420
+
+query II
+execute deferred_scan(30);
+----
+9	310
+
+# the filter queries of a scan find its deletes only while it runs
+statement error
+select * from __iceberg_deferred_deletes('no-such-scan', 'file.parquet');
+----
+no running scan has the token 'no-such-scan'
+
+statement ok
+drop table my_datalake.default.deferred_deletes_partitioned;
+
+statement ok
+drop table my_datalake.default.deferred_deletes_unpartitioned;

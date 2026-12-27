@@ -1,4 +1,6 @@
+#include "storage/metadata/iceberg_loaded_manifest.hpp"
 #include "catalog/rest/api/iceberg_scan_planning.hpp"
+#include "catalog/rest/iceberg_rest_backend.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -12,11 +14,11 @@
 
 #include "iceberg_logging.hpp"
 #include "catalog/rest/api/catalog_utils.hpp"
-#include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
-#include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
-#include "catalog/rest/iceberg_catalog.hpp"
+#include "catalog/catalog_entry/schema/iceberg_schema_entry.hpp"
+#include "catalog/catalog_entry/table/iceberg_table.hpp"
+#include "catalog/iceberg_catalog.hpp"
 #include "catalog/rest/storage/iceberg_authorization.hpp"
-#include "core/expression/iceberg_value.hpp"
+#include "common/iceberg_value.hpp"
 #include "core/metadata/partition/iceberg_partition_spec.hpp"
 #include "rest_catalog/objects/completed_planning_result.hpp"
 #include "rest_catalog/objects/data_file.hpp"
@@ -74,7 +76,7 @@ struct PlanningAccumulator {
 };
 
 static IRCEndpointBuilder TableEndpoint(IcebergTable &table_info) {
-	auto &catalog = table_info.catalog;
+	auto &catalog = IcebergRestBackend::Get(table_info.catalog);
 	auto result = catalog.GetBaseUrl();
 	result.AddPrefixComponents(catalog.prefix);
 	result.AddPathComponent(IRCPathComponent::RegularComponent("namespaces"));
@@ -87,7 +89,7 @@ static IRCEndpointBuilder TableEndpoint(IcebergTable &table_info) {
 
 static HTTPHeaders PlanningHeaders(ClientContext &context) {
 	HTTPHeaders headers(*context.db);
-	headers.Insert("Content-Type", "application/json");
+	headers.InsertIfAbsent("Content-Type", "application/json");
 	return headers;
 }
 
@@ -113,7 +115,11 @@ static void CopyCountMap(const optional<rest_api_objects::CountMap> &source, uno
 		throw InvalidInputException("Iceberg server-side scan-planning returned a malformed CountMap");
 	}
 	for (idx_t i = 0; i < source->keys->size(); i++) {
-		target[(*source->keys)[i].value] = (*source->values)[i].value;
+		auto value = (*source->values)[i].value;
+		if (value < 0) {
+			throw InvalidConfigurationException("Iceberg server-side scan-planning returned a negative count");
+		}
+		target[(*source->keys)[i].value] = value;
 	}
 }
 
@@ -168,6 +174,13 @@ static void CopyValueMap(const optional<rest_api_objects::ValueMap> &source, con
 static IcebergDataFile ConvertContentFile(const rest_api_objects::ContentFile &source,
                                           const IcebergTableMetadata &metadata,
                                           IcebergManifestEntryContentType content) {
+	if (source.file_path.empty()) {
+		throw InvalidConfigurationException("Iceberg server-side scan-planning returned an empty file path");
+	}
+	if (source.record_count < 0 || source.file_size_in_bytes < 0) {
+		throw InvalidConfigurationException(
+		    "Iceberg server-side scan-planning returned a negative record count or file size");
+	}
 	IcebergDataFile result;
 	result.content = content;
 	result.file_path = source.file_path;
@@ -209,7 +222,8 @@ static IcebergDataFile ConvertContentFile(const rest_api_objects::ContentFile &s
 			auto serialized_type = transform.GetSerializedType(column->type);
 			partition_value = IcebergColumnDefinition::ParsePrimitiveValue(serialized_type, partition);
 		}
-		result.partition_info.push_back(IcebergPartitionInfo {field.partition_field_id, partition_value});
+		result.partition_info.push_back(IcebergPartitionInfo {
+		    field.partition_field_id, IcebergValue::NormalizePartitionNaN(std::move(partition_value))});
 	}
 	return result;
 }
@@ -309,23 +323,23 @@ static void FetchPlanTasks(ClientContext &context, IcebergTable &table_info, Pla
 		auto body = writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
 		ICUtils::LogPostBody(context, endpoint, body);
 		auto headers = PlanningHeaders(context);
-		headers.Insert("Idempotency-Key", UUID::ToString(UUID::GenerateRandomUUID()));
-		auto response =
-		    table_info.catalog.auth_handler->Request(RequestType::POST_REQUEST, context, endpoint, headers, body);
+		headers.InsertIfAbsent("Idempotency-Key", UUID::ToString(UUID::GenerateRandomUUID()));
+		auto response = IcebergRestBackend::Get(table_info.catalog)
+		                    .auth_handler->Request(RequestType::POST_REQUEST, context, endpoint, headers, body);
 		if (response->status != HTTPStatusCode::OK_200) {
 			ThrowResponseError(endpoint, *response);
 		}
 		auto response_doc = ICUtils::APIResultToDoc(response->body);
 		auto tasks = rest_api_objects::FetchScanTasksResult::FromJSON(response_doc->GetRoot()).scan_tasks;
-		AppendTasks(std::move(tasks), table_info.table_metadata, accumulator);
+		AppendTasks(std::move(tasks), table_info.GetMetadata(), accumulator);
 	}
 }
 
 static void FetchCredentials(ClientContext &context, IcebergTable &table_info, const optional<string> &plan_id,
                              IcebergServerSideScanPlan &result) {
 	if (!result.storage_credentials.empty() ||
-	    table_info.catalog.supported_urls.find(IcebergServerSideScanPlanning::CREDENTIALS_ENDPOINT) ==
-	        table_info.catalog.supported_urls.end()) {
+	    IcebergRestBackend::Get(table_info.catalog)
+	            .supported_urls.count(IcebergServerSideScanPlanning::CREDENTIALS_ENDPOINT) == 0) {
 		return;
 	}
 	if (context.IsInterrupted()) {
@@ -338,13 +352,14 @@ static void FetchCredentials(ClientContext &context, IcebergTable &table_info, c
 		endpoint.SetParam("planId", IRCPathComponent::RegularComponent(*plan_id));
 	}
 	auto headers = PlanningHeaders(context);
-	auto response = table_info.catalog.auth_handler->Request(RequestType::GET_REQUEST, context, endpoint, headers);
+	auto response = IcebergRestBackend::Get(table_info.catalog)
+	                    .auth_handler->Request(RequestType::GET_REQUEST, context, endpoint, headers);
 	if (response->status != HTTPStatusCode::OK_200) {
 		ThrowResponseError(endpoint, *response);
 	}
 	auto doc = ICUtils::APIResultToDoc(response->body);
 	auto credentials = rest_api_objects::LoadCredentialsResponse::FromJSON(doc->GetRoot());
-	result.storage_credentials = std::move(credentials.storage_credentials);
+	result.storage_credentials = IcebergRestBackend::ToStorageCredentials(credentials.storage_credentials);
 }
 
 static idx_t GetPollDelay(ClientContext &context, const HTTPResponse &response, idx_t fallback_ms) {
@@ -381,7 +396,7 @@ static void WaitForPoll(ClientContext &context, idx_t delay_ms) {
 	}
 }
 
-static vector<IcebergManifestListEntry> MakeManifests(const IcebergTableMetadata &metadata,
+static vector<IcebergManifestListEntry> MakeManifests(ClientContext &context, const IcebergTableMetadata &metadata,
                                                       vector<PlannedContentFile> &&files,
                                                       IcebergManifestContentType content,
                                                       sequence_number_t sequence_number) {
@@ -398,7 +413,7 @@ static vector<IcebergManifestListEntry> MakeManifests(const IcebergTableMetadata
 	vector<IcebergManifestListEntry> result;
 	for (auto &entry : by_spec) {
 		auto manifest_metadata = IcebergManifestMetadata::FromTableMetadata(metadata, content, entry.first);
-		auto manifest = IcebergManifestListEntry::CreateForScan(sequence_number, metadata, manifest_metadata,
+		auto manifest = IcebergManifestListEntry::CreateForScan(context, sequence_number, metadata, manifest_metadata,
 		                                                        std::move(entry.second));
 		// These entries came from a filtered server plan, not a real manifest. Its
 		// ordering cannot provide row-ID inheritance; only per-file IDs are valid.
@@ -416,11 +431,11 @@ bool IcebergServerSideScanPlanning::Plan(ClientContext &context, IcebergTable &t
 	endpoint.AddPathComponent(IRCPathComponent::RegularComponent("plan"));
 	auto headers = PlanningHeaders(context);
 	// A fresh key makes retries of each logical planning operation idempotent on servers that support it.
-	headers.Insert("Idempotency-Key", UUID::ToString(UUID::GenerateRandomUUID()));
+	headers.InsertIfAbsent("Idempotency-Key", UUID::ToString(UUID::GenerateRandomUUID()));
 	auto body = SerializePlanRequest(request);
 	ICUtils::LogPostBody(context, endpoint, body);
-	auto response =
-	    table_info.catalog.auth_handler->Request(RequestType::POST_REQUEST, context, endpoint, headers, body);
+	auto response = IcebergRestBackend::Get(table_info.catalog)
+	                    .auth_handler->Request(RequestType::POST_REQUEST, context, endpoint, headers, body);
 	if (response->status == HTTPStatusCode::NotAcceptable_406) {
 		return false;
 	}
@@ -438,9 +453,10 @@ bool IcebergServerSideScanPlanning::Plan(ClientContext &context, IcebergTable &t
 			auto status = GetRequiredString(root, "status");
 			if (status == "completed") {
 				auto completed = rest_api_objects::CompletedPlanningResult::FromJSON(root);
-				AppendTasks(std::move(completed.scan_tasks), table_info.table_metadata, accumulator);
+				AppendTasks(std::move(completed.scan_tasks), table_info.GetMetadata(), accumulator);
 				if (completed.object_10.storage_credentials) {
-					result.storage_credentials = std::move(*completed.object_10.storage_credentials);
+					result.storage_credentials =
+					    IcebergRestBackend::ToStorageCredentials(*completed.object_10.storage_credentials);
 				}
 				auto plan_id = root.GetMember("plan-id");
 				if (plan_id.IsString()) {
@@ -472,8 +488,8 @@ bool IcebergServerSideScanPlanning::Plan(ClientContext &context, IcebergTable &t
 			endpoint.AddPathComponent(IRCPathComponent::RegularComponent("plan"));
 			endpoint.AddPathComponent(IRCPathComponent::RegularComponent(*active_plan_id));
 			auto poll_headers = PlanningHeaders(context);
-			response =
-			    table_info.catalog.auth_handler->Request(RequestType::GET_REQUEST, context, endpoint, poll_headers);
+			response = IcebergRestBackend::Get(table_info.catalog)
+			               .auth_handler->Request(RequestType::GET_REQUEST, context, endpoint, poll_headers);
 			if (response->status != HTTPStatusCode::OK_200) {
 				ThrowResponseError(endpoint, *response);
 			}
@@ -501,9 +517,9 @@ bool IcebergServerSideScanPlanning::Plan(ClientContext &context, IcebergTable &t
 			data_files.push_back(std::move(task.data_file));
 		}
 
-		result.data_manifests =
-		    MakeManifests(table_info.table_metadata, std::move(data_files), IcebergManifestContentType::DATA, 0);
-		result.delete_manifests = MakeManifests(table_info.table_metadata, std::move(accumulator.delete_files),
+		result.data_manifests = MakeManifests(context, table_info.GetMetadata(), std::move(data_files),
+		                                      IcebergManifestContentType::DATA, 0);
+		result.delete_manifests = MakeManifests(context, table_info.GetMetadata(), std::move(accumulator.delete_files),
 		                                        IcebergManifestContentType::DELETE, 1);
 		return true;
 	} catch (...) {
@@ -513,9 +529,9 @@ bool IcebergServerSideScanPlanning::Plan(ClientContext &context, IcebergTable &t
 				cancel_endpoint.AddPathComponent(IRCPathComponent::RegularComponent("plan"));
 				cancel_endpoint.AddPathComponent(IRCPathComponent::RegularComponent(*active_plan_id));
 				auto cancel_headers = PlanningHeaders(context);
-				cancel_headers.Insert("Idempotency-Key", UUID::ToString(UUID::GenerateRandomUUID()));
-				table_info.catalog.auth_handler->Request(RequestType::DELETE_REQUEST, context, cancel_endpoint,
-				                                         cancel_headers);
+				cancel_headers.InsertIfAbsent("Idempotency-Key", UUID::ToString(UUID::GenerateRandomUUID()));
+				IcebergRestBackend::Get(table_info.catalog)
+				    .auth_handler->Request(RequestType::DELETE_REQUEST, context, cancel_endpoint, cancel_headers);
 			} catch (std::exception &e) {
 				auto error = ErrorData(e);
 				DUCKDB_LOG(context, IcebergLogType,

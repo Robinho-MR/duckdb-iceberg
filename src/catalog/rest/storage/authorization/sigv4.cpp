@@ -1,3 +1,4 @@
+#include "catalog/rest/storage/iceberg_secret_lookup.hpp"
 #include "catalog/rest/storage/authorization/sigv4.hpp"
 
 #include "duckdb/main/client_context.hpp"
@@ -9,7 +10,7 @@
 
 #include "catalog/rest/api/api_utils.hpp"
 #include "catalog/rest/api/url_utils.hpp"
-#include "catalog/rest/iceberg_catalog.hpp"
+#include "catalog/iceberg_catalog.hpp"
 #include "catalog/rest/storage/authorization/sigv4_utils.hpp"
 
 namespace duckdb {
@@ -32,7 +33,7 @@ SIGV4Authorization::SIGV4Authorization(AttachedDatabase &db, const string &secre
 }
 
 unique_ptr<IcebergAuthorization> SIGV4Authorization::FromAttachOptions(AttachedDatabase &db,
-                                                                       IcebergAttachOptions &input) {
+                                                                       IcebergRestOptions &input) {
 	auto result = make_uniq<SIGV4Authorization>(db);
 
 	unordered_map<string, Value> remaining_options;
@@ -93,7 +94,7 @@ AWSInput SIGV4Authorization::CreateAWSInput(ClientContext &context, const IRCEnd
 
 	MaybeRefreshSecret(context);
 
-	auto secret_entry = IcebergCatalog::GetStorageSecret(context, secret);
+	auto secret_entry = IcebergSecretLookup::GetStorageSecret(context, secret);
 	auto kv_secret = dynamic_cast<const KeyValueSecret &>(*secret_entry->secret);
 	aws_input.key_id = kv_secret.secret_map["key_id"].GetValue<string>();
 	aws_input.secret = kv_secret.secret_map["secret"].GetValue<string>();
@@ -134,7 +135,7 @@ void SIGV4Authorization::MaybeRefreshSecret(ClientContext &context) {
 		}
 	}
 
-	auto secret_entry = IcebergCatalog::GetStorageSecret(context, secret);
+	auto secret_entry = IcebergSecretLookup::GetStorageSecret(context, secret);
 	const auto &kv_secret = dynamic_cast<const KeyValueSecret &>(*secret_entry->secret);
 	Value refresh_info;
 	if (!kv_secret.TryGetValue("refresh_info", refresh_info)) {
@@ -179,7 +180,7 @@ unique_ptr<HTTPResponse> SIGV4Authorization::Request(RequestType request_type, C
 	// Note: For SIGV4, custom headers should be added BEFORE signing so they're included in the signature
 	// Merge extra HTTP headers first
 	for (auto &entry : extra_http_headers) {
-		headers.Insert(entry.first, entry.second);
+		headers.InsertIfAbsent(entry.first, entry.second);
 	}
 
 	auto aws_input = CreateAWSInput(context, endpoint_builder);

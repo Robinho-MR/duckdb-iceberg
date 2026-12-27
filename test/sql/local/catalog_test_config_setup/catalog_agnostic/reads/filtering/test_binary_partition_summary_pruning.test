@@ -1,0 +1,70 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/test_binary_partition_summary_pruning.test
+# description: Manifests are skipped by binary partition summaries compared as unsigned bytes, with truncated bounds kept inclusive
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.binary_summaries;
+
+statement ok
+CREATE TABLE my_datalake.default.binary_summaries (id INTEGER, b BLOB) PARTITIONED BY (truncate(2, b));
+
+# one manifest per insert: its summary bounds are the truncated partition values
+statement ok
+INSERT INTO my_datalake.default.binary_summaries VALUES (1, '\x01\x02\x03'::BLOB);
+
+statement ok
+INSERT INTO my_datalake.default.binary_summaries VALUES (2, '\x80\xFF\x00'::BLOB), (3, '\xFF'::BLOB);
+
+statement ok
+INSERT INTO my_datalake.default.binary_summaries VALUES (4, ''::BLOB);
+
+# bytes of 0x80 and above sort after those below, as unsigned bytes
+query I
+SELECT id FROM my_datalake.default.binary_summaries WHERE b >= '\x80'::BLOB ORDER BY id
+----
+2
+3
+
+# the truncated upper bound '\x80\xFF' of the second manifest bounds '\x80\xFF\x00', which is above it
+query I
+SELECT id FROM my_datalake.default.binary_summaries WHERE b > '\x80\xFF'::BLOB ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM my_datalake.default.binary_summaries WHERE b = '\x80\xFF\x00'::BLOB
+----
+2
+
+query I
+SELECT id FROM my_datalake.default.binary_summaries WHERE b < '\x02'::BLOB ORDER BY id
+----
+1
+4
+
+# the empty value sorts before every other
+query I
+SELECT id FROM my_datalake.default.binary_summaries WHERE b <= ''::BLOB
+----
+4
+
+query I
+SELECT id FROM my_datalake.default.binary_summaries WHERE b > ''::BLOB ORDER BY id
+----
+1
+2
+3
+
+# a manifest whose bounds exclude the value is skipped
+query II
+EXPLAIN ANALYZE SELECT id FROM my_datalake.default.binary_summaries WHERE b = '\x01\x02\x03'::BLOB
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\s+.*
+
+statement ok
+DROP TABLE my_datalake.default.binary_summaries;

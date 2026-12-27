@@ -143,6 +143,21 @@ SELECT ['xyz'::BLOB]::ICEBERG_FIXED(2)[];
 ----
 Expected 2 bytes
 
+# the cast runs as the child cast of a nested cast too, row by row
+query T rowsort
+SELECT TRY_CAST(v AS ICEBERG_FIXED(2)[])::VARCHAR FROM (VALUES (NULL::VARCHAR), ('[ab, xyz]'), ('[cd]')) t(v);
+----
+NULL
+[ab, NULL]
+[cd]
+
+query T rowsort
+SELECT TRY_CAST(v AS STRUCT(f ICEBERG_FIXED(2)))::VARCHAR FROM (VALUES (NULL::VARCHAR), ('{f: ab}'), ('{f: xyz}')) t(v);
+----
+NULL
+{'f': NULL}
+{'f': ab}
+
 # ICEBERG_FIXED is only for Iceberg tables: it cannot be stored in DuckDB tables, in memory or in a database file.
 statement error
 CREATE TABLE fixed_table (f ICEBERG_FIXED(4));

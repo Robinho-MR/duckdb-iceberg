@@ -1,0 +1,54 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/insert/partitions/bucket/test_bucket_nanosecond_write_values.test
+# description: Writes bucket nanosecond timestamps as the spec hashes them: as microseconds rounded down, never rounded
+# group: [bucket]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env FORMAT_V3_SUPPORT
+
+require-env TIMESTAMP_NS_SUPPORT
+
+include test/sql/init_requires
+
+statement ok
+SET TimeZone = 'UTC';
+
+# the bucket over 2147483647 buckets is the hash itself (spec Appendix B):
+# - 2017-11-16T22:31:08.000001001 hashes as 1510871468000001 microseconds: -1207196810, so 940286838
+# - .000001501 also hashes as .000001, where a cast to microseconds would round it to .000002
+# - 1969-12-31 23:59:59.999999501 hashes as -1 microseconds, where a cast or a truncation would give 0
+foreach type TIMESTAMP_NS TIMESTAMPTZ_NS
+
+foreach value 2017-11-16T22:31:08.000001001 2017-11-16T22:31:08.000001501 1969-12-31T23:59:59.999999501
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.bucket_nanosecond_values;
+
+statement ok
+CREATE TABLE my_datalake.default.bucket_nanosecond_values (id INTEGER, val {type})
+PARTITIONED BY (bucket(2147483647, val)) WITH ('format-version' = 3);
+
+statement ok
+INSERT INTO my_datalake.default.bucket_nanosecond_values VALUES (1, '{value}'::{type});
+
+query I
+SELECT lower_bound = upper_bound AND lower_bound::INTEGER = CASE '{value}'
+	WHEN '1969-12-31T23:59:59.999999501' THEN 1651860712
+	ELSE 940286838
+END
+FROM iceberg_partition_stats(my_datalake.default.bucket_nanosecond_values);
+----
+true
+
+# the written bucket is the one the scan computes for the filter, so pruning keeps the row
+query I
+SELECT id FROM my_datalake.default.bucket_nanosecond_values WHERE val = '{value}'::{type};
+----
+1
+
+endloop
+
+endloop
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.bucket_nanosecond_values;

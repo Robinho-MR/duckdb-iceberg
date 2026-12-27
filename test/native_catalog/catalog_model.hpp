@@ -14,6 +14,8 @@ using Identifier = std::pair<Namespace, string>;
 struct Reply {
 	int status;
 	Json body;
+	HTTPHeaders headers;
+	bool disconnect = false;
 };
 
 class Catalog {
@@ -24,6 +26,7 @@ public:
 
 private:
 	Reply Route(const string &method, const string &path, const Json &body);
+	Reply CommitReply(Reply success);
 	Json GetNamespace(const Namespace &ns) const;
 	Json CreateNamespace(const Json &body);
 	Json UpdateNamespace(const Namespace &ns, const Json &body);
@@ -49,6 +52,8 @@ private:
 	map<string, std::pair<Identifier, Json>> staged;
 	//! Exact, test-supplied responses for exercising client protocol handling.
 	map<string, Reply> responses;
+	enum class CommitResponseFailure { NONE, HTTP_500, DISCONNECT };
+	CommitResponseFailure next_commit_failure = CommitResponseFailure::NONE;
 };
 
 Namespace ParseNamespace(const Json &value);

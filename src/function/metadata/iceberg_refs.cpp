@@ -1,3 +1,4 @@
+#include "catalog/iceberg_catalog_lookup.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/string_util.hpp"
 
@@ -32,14 +33,14 @@ static vector<IcebergRefEntry> GetRefs(const IcebergTableMetadata &metadata) {
 
 struct IcebergRefsBindData : public TableFunctionData {
 	IcebergRefsBindData() {};
-	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
+	shared_ptr<const IcebergTableMetadata> metadata;
 };
 
 struct IcebergRefsGlobalState : public GlobalTableFunctionState {
 	static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 		auto &bind_data = input.bind_data->Cast<IcebergRefsBindData>();
 		auto global_state = make_uniq<IcebergRefsGlobalState>();
-		global_state->refs = GetRefs(bind_data.metadata);
+		global_state->refs = GetRefs(*bind_data.metadata);
 		return std::move(global_state);
 	}
 
@@ -53,7 +54,8 @@ static unique_ptr<FunctionData> IcebergRefsBind(ClientContext &context, TableFun
 	IcebergOptions options(input.named_parameters);
 	auto input_string = input.inputs[0].ToString();
 	auto bind_data = make_uniq<IcebergRefsBindData>();
-	bind_data->metadata = std::move(IcebergUtils::ResolveTableMetadata(context, input_string, options).metadata);
+	bind_data->metadata =
+	    std::move(IcebergCatalogLookup::ResolveTableMetadata(context, input_string, options).metadata);
 
 	names.emplace_back("name");
 	return_types.emplace_back(LogicalType::VARCHAR);

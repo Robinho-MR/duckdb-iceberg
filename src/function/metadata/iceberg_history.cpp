@@ -1,3 +1,4 @@
+#include "catalog/iceberg_catalog_lookup.hpp"
 #include "duckdb/main/client_context.hpp"
 
 #include "function/iceberg_functions.hpp"
@@ -27,14 +28,14 @@ static unordered_set<int64_t> GetCurrentAncestors(const IcebergTableMetadata &me
 
 struct IcebergHistoryBindData : public TableFunctionData {
 	IcebergHistoryBindData() {};
-	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
+	shared_ptr<const IcebergTableMetadata> metadata;
 };
 
 struct IcebergHistoryGlobalState : public GlobalTableFunctionState {
 	static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 		auto &bind_data = input.bind_data->Cast<IcebergHistoryBindData>();
 		auto global_state = make_uniq<IcebergHistoryGlobalState>();
-		global_state->current_ancestors = GetCurrentAncestors(bind_data.metadata);
+		global_state->current_ancestors = GetCurrentAncestors(*bind_data.metadata);
 		return std::move(global_state);
 	}
 
@@ -48,7 +49,8 @@ static unique_ptr<FunctionData> IcebergHistoryBind(ClientContext &context, Table
 	IcebergOptions options(input.named_parameters);
 	auto input_string = input.inputs[0].ToString();
 	auto bind_data = make_uniq<IcebergHistoryBindData>();
-	bind_data->metadata = std::move(IcebergUtils::ResolveTableMetadata(context, input_string, options).metadata);
+	bind_data->metadata =
+	    std::move(IcebergCatalogLookup::ResolveTableMetadata(context, input_string, options).metadata);
 
 	names.emplace_back("made_current_at");
 	return_types.emplace_back(LogicalType::TIMESTAMP_MS);
@@ -69,7 +71,7 @@ static void IcebergHistoryFunction(ClientContext &context, TableFunctionInput &d
 	auto &bind_data = data.bind_data->Cast<IcebergHistoryBindData>();
 	auto &global_state = data.global_state->Cast<IcebergHistoryGlobalState>();
 
-	auto &metadata = bind_data.metadata;
+	auto &metadata = *bind_data.metadata;
 	auto &snapshot_log = metadata.snapshot_log;
 
 	idx_t count = 0;

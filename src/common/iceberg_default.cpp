@@ -5,7 +5,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "catalog/rest/api/iceberg_type.hpp"
+#include "common/iceberg_type.hpp"
 
 namespace duckdb {
 
@@ -35,7 +35,7 @@ Value IcebergDefaultBinder::Evaluate(optional_ptr<const ParsedExpression> expr, 
 	switch (type_id) {
 	case LogicalTypeId::SQLNULL:
 	case LogicalTypeId::VARIANT:
-	// case LogicalTypeId::GEOGRAPHY:
+	case LogicalTypeId::GEOGRAPHY:
 	case LogicalTypeId::GEOMETRY: {
 		if (!val.IsNull()) {
 			//! SPEC: All columns of unknown, variant, geometry, and geography types must default to null. Non-null
@@ -159,16 +159,16 @@ static Value CreateStructDefault(const Value &descriptor,
 
 //! Whether the STRUCT or any of its fields has a non-NULL default
 static bool HasNonNullDefault(const Value &descriptor) {
-  if (!GetStructDefault(descriptor).IsNull()) {
-    return true;
-  }
+	if (!GetStructDefault(descriptor).IsNull()) {
+		return true;
+	}
 
-  for (auto &field_default : StructValue::GetChildren(GetStructFieldDefaults(descriptor))) {
-    if (IsStructDefaultDescriptor(field_default) ? HasNonNullDefault(field_default) : !field_default.IsNull()) {
-      return true;
-    }
-  }
-  return false;
+	for (auto &field_default : StructValue::GetChildren(GetStructFieldDefaults(descriptor))) {
+		if (IsStructDefaultDescriptor(field_default) ? HasNonNullDefault(field_default) : !field_default.IsNull()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static Value EvaluateStructDefault(ClientContext &context, const Expression &default_expr) {

@@ -1,0 +1,62 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/insert/test_merge_append_transaction.test
+# description: A transaction merges the manifests the table had before it, once, in its first snapshot
+# group: [insert]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+drop table if exists my_datalake.default.merge_txn_tbl;
+
+statement ok
+create table my_datalake.default.merge_txn_tbl (id INTEGER) WITH (
+	'commit.manifest.min-count-to-merge' = '2',
+	'commit.manifest.target-size-bytes' = '8388608'
+);
+
+statement ok
+insert into my_datalake.default.merge_txn_tbl values (1);
+
+statement ok
+insert into my_datalake.default.merge_txn_tbl values (2);
+
+statement ok
+begin
+
+statement ok
+insert into my_datalake.default.merge_txn_tbl values (3);
+
+statement ok
+insert into my_datalake.default.merge_txn_tbl values (4);
+
+statement ok
+commit
+
+query I
+select sum(id) from my_datalake.default.merge_txn_tbl;
+----
+10
+
+# the first snapshot of the transaction merged the two manifests of before into one and added its own; the second
+# snapshot added one and merged nothing
+statement ok
+begin
+
+statement ok
+set variable merge_txn_list = (
+	select manifest_list from iceberg_snapshots(my_datalake.default.merge_txn_tbl)
+	order by sequence_number desc limit 1
+);
+
+query II
+select count(*), count(*) filter (where existing_files_count = 2)
+from read_avro(getvariable('merge_txn_list'));
+----
+3	1
+
+statement ok
+commit
+
+statement ok
+drop table my_datalake.default.merge_txn_tbl;

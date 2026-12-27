@@ -1,0 +1,90 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/alter/alter_if_exists_edges.test
+# description: IF EXISTS and IF NOT EXISTS of columns and fields: what they make a no-op, and what still fails
+# group: [alter]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+drop table if exists my_datalake.default.if_exists_edges;
+
+statement ok
+create table my_datalake.default.if_exists_edges(
+	col STRUCT(a VARCHAR, b BOOLEAN),
+	not_a_struct BOOLEAN
+);
+
+statement ok
+insert into my_datalake.default.if_exists_edges VALUES ({'a': 'x', 'b': true}, false);
+
+# ---------- ADD COLUMN IF NOT EXISTS ----------
+
+# An existing column, also with another type or case, is left as it is
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS not_a_struct INTEGER;
+
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS NOT_A_STRUCT VARCHAR;
+
+# An existing column of a nested type is left as it is too
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS col STRUCT(a VARCHAR);
+
+# An existing field is left as it is
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS col.a INTEGER;
+
+# The parent of the field must exist
+statement error
+ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN IF NOT EXISTS col.missing.c DATE;
+----
+Catalog Error: The parent column ('col.missing') does not exist on the table 'if_exists_edges', ADD COLUMN failed to add a new field
+
+query II
+SELECT typeof(col), typeof(not_a_struct) FROM my_datalake.default.if_exists_edges;
+----
+STRUCT(a VARCHAR, b BOOLEAN)	BOOLEAN
+
+# ---------- DROP COLUMN IF EXISTS ----------
+
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges DROP COLUMN IF EXISTS missing;
+
+# A field whose parent is missing, or whose parent is not a struct
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges DROP COLUMN IF EXISTS col.missing;
+
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges DROP COLUMN IF EXISTS col.missing.c;
+
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges DROP COLUMN IF EXISTS not_a_struct.c;
+
+# Without the clause they fail
+statement error
+ALTER TABLE my_datalake.default.if_exists_edges DROP COLUMN col.missing.c;
+----
+Catalog Error: The column ('col.missing.c') doesnt exist on the table 'if_exists_edges', DROP COLUMN failed to remove the field
+
+statement error
+ALTER TABLE my_datalake.default.if_exists_edges ADD COLUMN col.a INTEGER;
+----
+Catalog Error: The column ('col.a') already exists on the table 'if_exists_edges', ADD COLUMN failed to add a new field
+
+query II
+FROM my_datalake.default.if_exists_edges;
+----
+{'a': x, 'b': true}	false
+
+# An existing column is still dropped
+statement ok
+ALTER TABLE my_datalake.default.if_exists_edges DROP COLUMN IF EXISTS col.b;
+
+query I
+SELECT typeof(col) FROM my_datalake.default.if_exists_edges;
+----
+STRUCT(a VARCHAR)
+
+statement ok
+drop table my_datalake.default.if_exists_edges;

@@ -1,0 +1,92 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/transactions/test_table_entry_cache_bounded.test
+# description: The catalog keeps a bounded number of table entries over many statements, in and out of a transaction
+# group: [transactions]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.entry_cache_bounded;
+
+statement ok
+CREATE TABLE my_datalake.default.entry_cache_bounded (id INT)
+WITH ('commit.manifest-merge.enabled' = 'false');
+
+statement ok
+CALL enable_logging('Iceberg', level='debug');
+
+# every INSERT stages a new state of the table, whose entry replaces that of the state before
+statement ok
+BEGIN
+
+loop i 0 200
+
+statement ok
+INSERT INTO my_datalake.default.entry_cache_bounded VALUES ({i});
+
+endloop
+
+query II
+SELECT count(*), sum(id) FROM my_datalake.default.entry_cache_bounded;
+----
+200	19900
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*) >= 200, max(regexp_extract(message, 'Iceberg catalog entries: (\d+)', 1)::INT) <= 4
+FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg catalog entries:%';
+----
+true	true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# each commit makes a new metadata file: the entries of the earlier ones go once no transaction uses them
+loop i 200 250
+
+statement ok
+INSERT INTO my_datalake.default.entry_cache_bounded VALUES ({i});
+
+endloop
+
+query II
+SELECT count(*), sum(id) FROM my_datalake.default.entry_cache_bounded;
+----
+250	31125
+
+query II
+SELECT count(*) >= 50, max(regexp_extract(message, 'Iceberg catalog entries: (\d+)', 1)::INT) <= 4
+FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg catalog entries:%';
+----
+true	true
+
+# a rolled back transaction gives up its entries too
+statement ok
+BEGIN
+
+loop i 0 20
+
+statement ok
+INSERT INTO my_datalake.default.entry_cache_bounded VALUES (-1);
+
+endloop
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(id) FROM my_datalake.default.entry_cache_bounded;
+----
+250	31125
+
+query I
+SELECT max(regexp_extract(message, 'Iceberg catalog entries: (\d+)', 1)::INT) <= 4
+FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg catalog entries:%';
+----
+true
+
+statement ok
+DROP TABLE my_datalake.default.entry_cache_bounded;

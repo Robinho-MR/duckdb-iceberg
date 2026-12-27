@@ -1,3 +1,4 @@
+#include "catalog/iceberg_catalog_lookup.hpp"
 #include <algorithm>
 
 #include "duckdb/main/client_context.hpp"
@@ -59,14 +60,14 @@ static vector<IcebergPartitionSpecEntry> GetPartitionSpecFields(const IcebergTab
 
 struct IcebergPartitionSpecsBindData : public TableFunctionData {
 	IcebergPartitionSpecsBindData() {};
-	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
+	shared_ptr<const IcebergTableMetadata> metadata;
 };
 
 struct IcebergPartitionSpecsGlobalState : public GlobalTableFunctionState {
 	static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 		auto &bind_data = input.bind_data->Cast<IcebergPartitionSpecsBindData>();
 		auto global_state = make_uniq<IcebergPartitionSpecsGlobalState>();
-		global_state->fields = GetPartitionSpecFields(bind_data.metadata);
+		global_state->fields = GetPartitionSpecFields(*bind_data.metadata);
 		return std::move(global_state);
 	}
 
@@ -81,7 +82,8 @@ static unique_ptr<FunctionData> IcebergPartitionSpecsBind(ClientContext &context
 	IcebergOptions options(input.named_parameters);
 	auto input_string = input.inputs[0].ToString();
 	auto bind_data = make_uniq<IcebergPartitionSpecsBindData>();
-	bind_data->metadata = std::move(IcebergUtils::ResolveTableMetadata(context, input_string, options).metadata);
+	bind_data->metadata =
+	    std::move(IcebergCatalogLookup::ResolveTableMetadata(context, input_string, options).metadata);
 
 	names.emplace_back("spec_id");
 	return_types.emplace_back(LogicalType::INTEGER);

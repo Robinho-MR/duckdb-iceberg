@@ -4,8 +4,6 @@
 
 require-env CATALOG_TEST_CONFIG_SETUP
 
-require-env EQUALITY_DELETE_WRITES_ENABLED 1
-
 include test/sql/init_requires
 
 statement ok
@@ -37,10 +35,10 @@ CREATE TABLE my_datalake.default.eq_codec_delete (id INTEGER) WITH (
 foreach tbl eq_codec_data eq_codec_delete
 
 statement ok
-INSERT INTO my_datalake.default.${tbl} SELECT range FROM range(100);
+INSERT INTO my_datalake.default.{tbl} SELECT range FROM range(100);
 
 statement ok
-DELETE FROM my_datalake.default.${tbl} WHERE id = 1;
+DELETE FROM my_datalake.default.{tbl} WHERE id = 1;
 
 endloop
 
@@ -51,10 +49,10 @@ BEGIN
 foreach tbl eq_codec_data eq_codec_delete
 
 statement ok
-SET VARIABLE ${tbl}_data_file = (SELECT file_path FROM iceberg_metadata(my_datalake.default.${tbl}) WHERE content = 'DATA');
+SET VARIABLE {tbl}_data_file = (SELECT file_path FROM iceberg_metadata(my_datalake.default.{tbl}) WHERE content = 'DATA');
 
 statement ok
-SET VARIABLE ${tbl}_delete_file = (SELECT file_path FROM iceberg_metadata(my_datalake.default.${tbl}) WHERE content = 'EQUALITY_DELETES');
+SET VARIABLE {tbl}_delete_file = (SELECT file_path FROM iceberg_metadata(my_datalake.default.{tbl}) WHERE content = 'EQUALITY_DELETES');
 
 endloop
 

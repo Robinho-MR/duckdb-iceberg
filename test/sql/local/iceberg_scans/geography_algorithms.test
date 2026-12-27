@@ -1,0 +1,53 @@
+# name: test/sql/local/iceberg_scans/geography_algorithms.test
+# description: Iceberg geography types read as GEOGRAPHY with spherical edges, are unsupported with other edge algorithms, and rejected with unknown ones
+# group: [iceberg_scans]
+
+include test/sql/init_requires
+
+# Load iceberg explicitly: with --autoloading available, its functions and settings do not exist until it is loaded.
+statement ok
+LOAD iceberg;
+
+# Substitute the geography field into an unpartitioned v3 schema.
+statement ok
+CREATE MACRO geography_metadata(algorithm) AS (
+	SELECT replace(content, '"variant"', '"geography(EPSG:4326, ' || algorithm || ')"')
+	FROM read_text('{WORKING_DIRECTORY}/data/persistent/variant_null_value/metadata/v1.metadata.json')
+);
+
+# A spherical geography is a DuckDB GEOGRAPHY, in any letter case
+foreach algorithm spherical SpHeRiCaL
+
+statement ok
+COPY (SELECT geography_metadata('{algorithm}'))
+TO '{TEST_DIR}/geography_algorithm.metadata.json' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+query I
+SELECT type FROM iceberg_schemas('{TEST_DIR}/geography_algorithm.metadata.json') WHERE name = 'v';
+----
+GEOGRAPHY('EPSG:4326')
+
+endloop
+
+# The other algorithms are valid Iceberg types that DuckDB doesn't support
+foreach algorithm vincenty thomas andoyer karney KaRnEy
+
+statement ok
+COPY (SELECT geography_metadata('{algorithm}'))
+TO '{TEST_DIR}/geography_algorithm.metadata.json' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+statement error
+SELECT * FROM iceberg_schemas('{TEST_DIR}/geography_algorithm.metadata.json');
+----
+Not implemented Error: Geography type geography(EPSG:4326,
+
+endloop
+
+statement ok
+COPY (SELECT geography_metadata('bogus'))
+TO '{TEST_DIR}/geography_algorithm.metadata.json' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+statement error
+SELECT * FROM iceberg_schemas('{TEST_DIR}/geography_algorithm.metadata.json');
+----
+Invalid Configuration Error: Unknown Iceberg geography edge-interpolation algorithm: bogus

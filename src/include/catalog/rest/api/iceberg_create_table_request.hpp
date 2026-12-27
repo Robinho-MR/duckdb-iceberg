@@ -6,7 +6,7 @@
 #include "duckdb/common/types/value.hpp"
 
 #include "catalog/rest/api/catalog_utils.hpp"
-#include "catalog/rest/api/iceberg_table_update.hpp"
+#include "catalog/transaction/iceberg_table_update.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 #include "core/metadata/partition/iceberg_partition_spec.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
@@ -30,8 +30,8 @@ public:
 	static shared_ptr<IcebergTableSchema>
 	CreateIcebergSchema(ClientContext &context, const IcebergTableMetadata &table_metadata, const ColumnList &columns,
 	                    optional_ptr<const vector<unique_ptr<Constraint>>> constraints, int32_t &last_column_id);
+	static int32_t AssignReplacementFieldIds(IcebergTableSchema &schema, const IcebergTableMetadata &metadata);
 	string CreateTableToJSON(bool stage_create) const;
-	static void PopulateSchema(JSONWriter &writer, JSONMutableValue schema_json, const IcebergTableSchema &schema);
 
 private:
 	string name;

@@ -32,6 +32,10 @@
 			"env_value": "true"
 		},
 		{
+			"env_name": "GEOGRAPHY_SUPPORT",
+			"env_value": "true"
+		},
+		{
 			"env_name": "TIMESTAMP_NS_SUPPORT",
 			"env_value": "true"
 		},
@@ -77,6 +81,10 @@
 		},
 		{
 			"env_name": "NAMESPACE_PROPERTIES_SUPPORT",
+			"env_value": "true"
+		},
+		{
+			"env_name": "NESTED_NAMESPACE_SUPPORT",
 			"env_value": "true"
 		},
 		{

@@ -1,0 +1,92 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/partitioning/test_temporal_partition_directories.test
+# description: The directories of date and time partitions are named by the transform's integer, and read back by partition
+# group: [partitioning]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS my_datalake.default;
+
+statement ok
+drop table if exists my_datalake.default.temporal_partition_directories;
+
+statement ok
+create table my_datalake.default.temporal_partition_directories (id int, d date, ts timestamp)
+partitioned by (year(d), month(d), day(d), hour(ts));
+
+statement ok
+insert into my_datalake.default.temporal_partition_directories values
+	(1, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:30:00'),
+	(2, DATE '2026-07-19', TIMESTAMP '2026-07-19 05:10:00'),
+	(3, DATE '2026-07-19', TIMESTAMP '2026-07-19 05:50:00');
+
+# year, month and day as the years, months and days since 1970, hour as the hours since the epoch
+query I
+SELECT DISTINCT array_to_string(regexp_extract_all(replace(file_path, chr(92), '/'), '([a-z]+_[a-z]+=[^/]+)/', 1), '/')
+FROM iceberg_metadata(my_datalake.default.temporal_partition_directories)
+ORDER BY 1;
+----
+d_year=-1/d_month=-1/d_day=-1/ts_hour=-1
+d_year=56/d_month=678/d_day=20653/ts_hour=495677
+
+query I
+SELECT id FROM my_datalake.default.temporal_partition_directories WHERE d = DATE '1969-12-31';
+----
+1
+
+query I
+SELECT id FROM my_datalake.default.temporal_partition_directories WHERE d >= DATE '2026-07-19' ORDER BY id;
+----
+2
+3
+
+query I
+SELECT id FROM my_datalake.default.temporal_partition_directories WHERE ts < TIMESTAMP '1970-01-01 00:00:00';
+----
+1
+
+query I
+SELECT id FROM my_datalake.default.temporal_partition_directories WHERE ts >= TIMESTAMP '2026-07-19 05:30:00';
+----
+3
+
+statement ok
+drop table if exists my_datalake.default.temporal_partition_directories_ts;
+
+# a day of a timestamp, and a day next to the identity of the same date
+statement ok
+create table my_datalake.default.temporal_partition_directories_ts (id int, d date, ts timestamp)
+partitioned by (day(ts), d);
+
+statement ok
+insert into my_datalake.default.temporal_partition_directories_ts values
+	(1, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:30:00'),
+	(2, DATE '2026-07-19', TIMESTAMP '2026-07-19 05:10:00');
+
+# the identity of a date keeps the date
+query II
+SELECT DISTINCT regexp_extract(replace(file_path, chr(92), '/'), 'ts_day=([^/]+)/', 1),
+	regexp_extract(replace(file_path, chr(92), '/'), '=([0-9]{4}-[0-9]{2}-[0-9]{2})/', 1)
+FROM iceberg_metadata(my_datalake.default.temporal_partition_directories_ts)
+ORDER BY 1;
+----
+-1	1969-12-31
+20653	2026-07-19
+
+query II
+SELECT id, d FROM my_datalake.default.temporal_partition_directories_ts WHERE ts::DATE = DATE '2026-07-19';
+----
+2	2026-07-19
+
+query II
+SELECT id, ts FROM my_datalake.default.temporal_partition_directories_ts WHERE d = DATE '1969-12-31';
+----
+1	1969-12-31 23:30:00
+
+statement ok
+drop table my_datalake.default.temporal_partition_directories;
+
+statement ok
+drop table my_datalake.default.temporal_partition_directories_ts;

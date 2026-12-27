@@ -6,9 +6,6 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/insertion_order_preserving_map.hpp"
-#include "duckdb/function/copy_function.hpp"
-#include "duckdb/execution/execution_context.hpp"
-#include "duckdb/parallel/thread_context.hpp"
 
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 
@@ -17,6 +14,8 @@
 namespace duckdb {
 
 struct IcebergPartitionSpec;
+struct IcebergManifest;
+struct IcebergManifestRef;
 
 using sequence_number_t = int64_t;
 
@@ -33,7 +32,7 @@ public:
 
 struct ManifestPartitions {
 public:
-	void Create(const IcebergTableMetadata &metadata, const IcebergTableSchema &target_schema,
+	void Create(ClientContext &context, const IcebergTableMetadata &metadata, const IcebergTableSchema &target_schema,
 	            const IcebergPartitionSpec &partition_spec, const vector<IcebergManifestEntry> &entries);
 
 public:
@@ -54,6 +53,11 @@ public:
 	bool Complete() const {
 		return FilesComplete() && RowsComplete();
 	}
+	//! True only when the counts prove the manifest holds nothing but DELETED entries. Unknown counts
+	//! (optional in V1 manifest lists) are treated as possibly non-zero.
+	bool HasNoLiveFiles() const {
+		return added_files_count && existing_files_count && *added_files_count == 0 && *existing_files_count == 0;
+	}
 
 public:
 	optional<idx_t> added_files_count;
@@ -73,7 +77,7 @@ string IcebergManifestContentTypeToString(IcebergManifestContentType type);
 
 struct IcebergManifestMetadata {
 public:
-	IcebergManifestMetadata(int32_t schema_id, int32_t partition_spec_id, int32_t format_version,
+	IcebergManifestMetadata(optional<int32_t> schema_id, int32_t partition_spec_id, int32_t format_version,
 	                        IcebergManifestContentType content)
 	    : schema_id(schema_id), partition_spec_id(partition_spec_id), format_version(format_version), content(content) {
 	}
@@ -82,21 +86,20 @@ public:
 	                                                 IcebergManifestContentType content,
 	                                                 optional<int32_t> partition_spec_id = nullopt);
 	//! The metadata of a manifest file, read from its Avro key-value metadata. 'path' names the manifest in errors.
-	//! 'manifest_list_spec_id' is the partition spec id the manifest list records for the manifest: a v1 manifest
-	//! without 'partition-spec-id' is read with the table's spec whose fields match its own 'partition-spec'.
+	//! A v1 manifest without 'partition-spec-id' uses the table spec matching its own 'partition-spec'.
+	//! The manifest-list descriptor supplies the content type when a v2+ writer omits it from the header.
 	static IcebergManifestMetadata FromAvroMetadata(const InsertionOrderPreservingMap<Value> &metadata,
 	                                                const string &path, const IcebergTableMetadata &table_metadata,
-	                                                int32_t manifest_list_spec_id);
+	                                                const IcebergManifest &descriptor);
+	int32_t GetSchemaIdForWrite() const;
 
 public:
-	const int32_t schema_id;
+	//! Absent when a V1 writer omitted its schema ID and its schema is no longer in the table's history.
+	const optional<int32_t> schema_id;
 	const int32_t partition_spec_id;
 	const int32_t format_version;
 	const IcebergManifestContentType content;
 };
-
-unordered_map<string, string> GetManifestMetadataMap(const IcebergTableMetadata &table_metadata,
-                                                     const IcebergManifestMetadata &manifest_metadata);
 
 //! Manifest attributes shared by in-memory content and Avro files.
 struct IcebergManifest {
@@ -106,7 +109,7 @@ public:
 	}
 
 	//! Compute manifest attributes from content without taking ownership of its entries or assigning a file path.
-	static IcebergManifest CreateFromEntries(sequence_number_t sequence_number,
+	static IcebergManifest CreateFromEntries(ClientContext &context, sequence_number_t sequence_number,
 	                                         const IcebergTableMetadata &table_metadata,
 	                                         const IcebergManifestMetadata &manifest_metadata,
 	                                         const vector<IcebergManifestEntry> &entries,
@@ -138,136 +141,28 @@ struct IcebergManifestFile : public IcebergManifest {
 	}
 
 	//! Resolve inherited identities against this file before moving entries into a replacement.
-	//! ADDED entries become EXISTING; explicit identities and previously DELETED entries are preserved.
+	//! ADDED entries become EXISTING and explicit identities are preserved. Previously DELETED entries are
+	//! dropped: a tombstone belongs only to the snapshot that deleted the file (Apache Iceberg semantics).
 	vector<IcebergManifestEntry> PrepareEntriesForRewrite(vector<IcebergManifestEntry> entries) const;
+	static IcebergManifestFile FromRootReference(const string &table_location, const IcebergTableMetadata &metadata,
+	                                             shared_ptr<const IcebergManifestRef> ref,
+	                                             IcebergManifestContentType content);
+	optional<idx_t> DeclaredEntryCount() const;
+	void ValidateHeader(const IcebergManifestMetadata &header) const;
+	void ValidateRootEntryCount(idx_t actual) const;
 
 	string manifest_path;
 	int64_t manifest_length;
 	int64_t added_snapshot_id;
+	//! The Avro manifest's encryption metadata, retained when carrying its reference into a V4 root.
+	Value key_metadata;
+	//! For an Avro child of a Parquet root, the entry count and visibility bitmap belong to this snapshot.
+	shared_ptr<const IcebergManifestRef> root_reference;
 };
 
-struct IcebergManifestListEntry {
-public:
-	IcebergManifestListEntry(IcebergManifestFile file) : manifest(std::move(file)) {
-	}
-	IcebergManifestListEntry(IcebergManifestFile file, IcebergManifestMetadata metadata,
-	                         vector<IcebergManifestEntry> entries)
-	    : manifest_metadata(std::move(metadata)), manifest_entries(std::move(entries)), manifest(std::move(file)) {
-	}
-	IcebergManifestListEntry(const IcebergManifestListEntry &) = default;
-	IcebergManifestListEntry(IcebergManifestListEntry &&) = default;
-	IcebergManifestListEntry &operator=(const IcebergManifestListEntry &other) {
-		if (this != &other) {
-			manifest = other.manifest;
-			manifest_entries = other.manifest_entries;
-			if (other.manifest_metadata) {
-				manifest_metadata.reset();
-				manifest_metadata.emplace(*other.manifest_metadata);
-			} else {
-				manifest_metadata.reset();
-			}
-		}
-		return *this;
-	}
-	IcebergManifestListEntry &operator=(IcebergManifestListEntry &&other) {
-		if (this != &other) {
-			manifest = std::move(other.manifest);
-			manifest_entries = std::move(other.manifest_entries);
-			if (other.manifest_metadata) {
-				manifest_metadata.reset();
-				manifest_metadata.emplace(*other.manifest_metadata);
-			} else {
-				manifest_metadata.reset();
-			}
-		}
-		return *this;
-	}
-
-public:
-	//! Adapt materialized entries to the scanner without a file path or manifest-level row-ID inheritance.
-	static IcebergManifestListEntry CreateForScan(sequence_number_t sequence_number,
-	                                              const IcebergTableMetadata &table_metadata,
-	                                              const IcebergManifestMetadata &manifest_metadata,
-	                                              vector<IcebergManifestEntry> entries);
-	bool HasManifestEntries() const {
-		return manifest_entries.has_value();
-	}
-	vector<IcebergManifestEntry> &GetManifestEntries() {
-		D_ASSERT(manifest_entries);
-		return *manifest_entries;
-	}
-	const vector<IcebergManifestEntry> &GetManifestEntries() const {
-		D_ASSERT(manifest_entries);
-		return *manifest_entries;
-	}
-	vector<IcebergManifestEntry> &GetOrCreateManifestEntries() {
-		if (!manifest_entries) {
-			manifest_entries.emplace();
-		}
-		return *manifest_entries;
-	}
-
-public:
-	bool HasFile() const {
-		return std::holds_alternative<IcebergManifestFile>(manifest);
-	}
-	const IcebergManifestFile &GetFile() const {
-		if (!HasFile()) {
-			throw InternalException("In-memory manifest content has no Avro file");
-		}
-		return std::get<IcebergManifestFile>(manifest);
-	}
-	IcebergManifest &GetManifest() {
-		return HasFile() ? std::get<IcebergManifestFile>(manifest) : std::get<IcebergManifest>(manifest);
-	}
-	const IcebergManifest &GetManifest() const {
-		return HasFile() ? std::get<IcebergManifestFile>(manifest) : std::get<IcebergManifest>(manifest);
-	}
-	optional<IcebergManifestMetadata> manifest_metadata;
-	optional<vector<IcebergManifestEntry>> manifest_entries;
-
-private:
-	IcebergManifestListEntry(IcebergManifest manifest, IcebergManifestMetadata metadata,
-	                         vector<IcebergManifestEntry> entries)
-	    : manifest_metadata(std::move(metadata)), manifest_entries(std::move(entries)), manifest(std::move(manifest)) {
-	}
-
-	std::variant<IcebergManifest, IcebergManifestFile> manifest;
-};
-
-//! Contains only descriptors for written Avro files; in-memory scan entries cannot be added to this list.
+//! The file descriptors stored in a manifest list, in physical order.
 struct IcebergManifestList {
-public:
-	explicit IcebergManifestList(const string &path) : path(path) {
-	}
-
-public:
-	const vector<IcebergManifestListEntry> &GetManifestFilesConst() const;
-	const string &GetPath() const {
-		return path;
-	}
-	void AddExistingManifestFile(IcebergManifestListEntry &&manifest_file) {
-		if (!manifest_file.HasFile()) {
-			throw InternalException("Cannot add unwritten manifest content to a manifest list");
-		}
-		manifest_entries.push_back(std::move(manifest_file));
-	}
-	idx_t GetManifestListEntriesCount() const;
-
-	vector<IcebergManifestListEntry> TakeManifestListEntries();
-
-public:
-	static LogicalType FieldSummaryType();
-	static Value FieldSummaryFieldIds();
-	static void LoadManifestFiles(const IcebergSnapshotScanInfo &snapshot_info, const IcebergTableMetadata &metadata,
-	                              ClientContext &context, vector<IcebergManifestListEntry> &result);
-	static unique_ptr<IcebergManifestList> Load(const string &iceberg_path, const IcebergTableMetadata &metadata,
-	                                            const IcebergSnapshotScanInfo &snapshot_info, ClientContext &context,
-	                                            const IcebergOptions &options);
-
-private:
-	string path;
-	vector<IcebergManifestListEntry> manifest_entries;
+	vector<IcebergManifestFile> files;
 };
 
 namespace manifest_list {
@@ -293,9 +188,6 @@ static constexpr const int32_t FIELD_SUMMARY_LOWER_BOUND = 510;
 static constexpr const int32_t FIELD_SUMMARY_UPPER_BOUND = 511;
 static constexpr const int32_t KEY_METADATA = 519;
 static constexpr const int32_t FIRST_ROW_ID = 520;
-
-void WriteToFile(const IcebergTableMetadata &table_metadata, const IcebergManifestList &manifest_list,
-                 CopyFunction &copy_function, DatabaseInstance &db, ClientContext &context);
 
 } // namespace manifest_list
 

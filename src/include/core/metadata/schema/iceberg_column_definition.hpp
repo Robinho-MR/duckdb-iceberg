@@ -21,13 +21,12 @@ public:
 
 public:
 	static LogicalType ParsePrimitiveType(const rest_api_objects::PrimitiveType &type);
+	static optional<LogicalType> TryParsePrimitiveTypeString(const string &type_str);
 	static LogicalType ParsePrimitiveTypeString(const string &type_str);
 	static Value ParsePrimitiveValue(const LogicalType &type,
 	                                 const rest_api_objects::PrimitiveTypeValue &primitive_value);
 	bool IsIcebergPrimitiveType() const;
 
-	ColumnDefinition GetColumnDefinition() const;
-	MultiFileColumnDefinition GetMultiFileColumnDefinition() const;
 	unique_ptr<IcebergColumnDefinition> Copy() const;
 	bool Equals(const IcebergColumnDefinition &other) const;
 	void SetWriteDefault(const Value &default_value, idx_t iceberg_version);
@@ -40,15 +39,16 @@ public:
 	const vector<unique_ptr<IcebergColumnDefinition>> &GetChildren() const;
 	idx_t GetChildCount() const;
 	void RewriteType();
+	//! Move the child at index 'from' so that it ends up at index 'to'
+	void MoveChild(idx_t from, idx_t to);
+	//! Move the field at index 'from' of 'fields' so that it ends up at index 'to'
+	static void MoveField(vector<unique_ptr<IcebergColumnDefinition>> &fields, idx_t from, idx_t to);
 
 public:
 	Value GetInitialDefault() const;
 
 private:
-	Value GetWriteDefault() const;
-	//! The write defaults of a STRUCT: `struct_default` is used when the STRUCT is missing, `field_defaults` when a
-	//! supplied STRUCT is missing some of its fields. Internal only, never written to Iceberg metadata.
-	Value GetWriteDefaultDescriptor() const;
+	static LogicalType ParseGeographyType(const string &type_str);
 
 public:
 	int32_t id;

@@ -7,6 +7,14 @@ REST_CATALOG_CODEGEN_PYTHON := $(PROJ_DIR)duckdb/.cache/format-venv/bin/python
 EXT_NAME=iceberg
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 
+# A custom extension configuration can omit Iceberg entirely (e.g. the CI
+# test runtime). Derive its vcpkg dependencies from the extensions it selects.
+ifneq ($(abspath $(EXT_CONFIG)),$(PROJ_DIR)extension_config.cmake)
+ifneq ($(strip $(VCPKG_TOOLCHAIN_PATH)),)
+USE_MERGED_VCPKG_MANIFEST ?= 1
+endif
+endif
+
 # CI tools use DUCKDB_VERSION for the checkout/artifact revision. CMake treats
 # it as a version override, so let DuckDB derive its version when it is the
 # checkout SHA. Keep explicit version strings and OVERRIDE_GIT_DESCRIBE intact.
@@ -17,8 +25,9 @@ unexport DUCKDB_VERSION
 endif
 endif
 
-ifeq (${EQUALITY_DELETE_WRITES_ENABLED}, 1)
-	EXT_FLAGS:=${EXT_FLAGS} -DICEBERG_ENABLE_EQUALITY_DELETE_WRITES=1
+# CI runs slow tests in the dedicated catalog workflows.
+ifeq ($(GITHUB_ACTIONS),true)
+T ?= '"test/*"~"*.test_slow"'
 endif
 
 # Include the Makefile from extension-ci-tools
@@ -31,6 +40,7 @@ include make/catalogs/lakekeeper.mk
 include make/catalogs/nessie.mk
 include make/catalogs/polaris.mk
 include make/catalogs/mock.mk
+include make/catalogs/sql.mk
 
 # The shared CI workflow calls these standard targets. Finish the native catalog
 # suite before the delegated test recipe, keeping its config scoped to that suite.

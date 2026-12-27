@@ -3,6 +3,7 @@ if (NOT EMSCRIPTEN)
   duckdb_extension_load(avro
   LOAD_TESTS
   GIT_URL https://github.com/duckdb/duckdb-avro
+  # On the V2 C++ API, with the fixed-decimal sign bit: the scans read manifests with its read_avro
   GIT_TAG b7b157f50dd0a3e6cfd30d9dd273a388fc2b9939
   SUBMODULES "third_party/avro-c"
   APPLY_PATCHES
@@ -31,17 +32,9 @@ if (NOT EMSCRIPTEN)
   #  duckdb_extension_load(ducklake
   #        LOAD_TESTS
   #        GIT_URL https://github.com/duckdb/ducklake
-  #        GIT_TAG 417a9117f590e8141742ac0579d02f6a90162e37
+  #        GIT_TAG a92abf755a7b4e2f3e410f8b89c72b990a0698da
   #)
 
-  if (NOT MINGW)
-    duckdb_extension_load(aws
-            LOAD_TESTS
-            GIT_URL https://github.com/duckdb/duckdb-aws
-            GIT_TAG 16ae9c135300f750478d648c2496f2952a6f2827
-    )
-    duckdb_extension_statically_link(aws)
-  endif()
 endif()
 
 # The native REST mock is a separate, test-only extension. It is deliberately not

@@ -1,0 +1,847 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/test_data_file_pruning_rules.test
+# description: Data files ruled out by their partition values and column metrics hold no row the filter keeps
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env SCAN_PLANNING_MODE client
+
+include test/sql/init_requires
+
+require icu
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+SET enable_logging = true;
+
+statement ok
+CALL enable_logging('Iceberg');
+
+# column metrics: truncated string bounds, BLOB bounds compared as unsigned bytes, NaN counts, all-NULL files, struct
+# fields and timestamps with time zone
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.prune_bounds;
+
+statement ok
+CREATE TABLE my_datalake.default.prune_bounds (id INTEGER, i INTEGER, d DOUBLE, s VARCHAR, b BLOB, tz TIMESTAMPTZ, st STRUCT(a INTEGER, t VARCHAR)) WITH ('write.metadata.metrics.default' = 'truncate(4)');
+
+statement ok
+INSERT INTO my_datalake.default.prune_bounds VALUES (1, 1, 1.5, 'apple-long', '\x01\x02'::BLOB, '2024-01-01 00:00:00+00', {'a': 1, 't': 'x'}), (2, 5, 2.5, 'apricot', '\x01\xFF'::BLOB, '2024-01-02 10:00:00+00', NULL);
+
+statement ok
+INSERT INTO my_datalake.default.prune_bounds VALUES (3, 10, 'NaN'::DOUBLE, 'banana', '\xFF\x00'::BLOB, '2024-06-01 00:00:00+00', {'a': 10, 't': 'y'}), (4, 20, 20.0, 'berry', '\xFF\xFF'::BLOB, '2024-06-30 23:59:59.999999+00', {'a': NULL, 't': 'z'});
+
+statement ok
+INSERT INTO my_datalake.default.prune_bounds VALUES (5, NULL, NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+INSERT INTO my_datalake.default.prune_bounds VALUES (6, 30, -0.0, 'cherry-pie-long', '\x7F'::BLOB, '2025-01-01 00:00:00+00', {'a': 30, 't': NULL});
+
+# the rows of every file, read without a filter to rule files out
+statement ok
+CREATE TEMP TABLE prune_bounds_ref AS SELECT * FROM my_datalake.default.prune_bounds;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i = 5) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i = 5)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''i'' with bounds%did not match filter: i = 5%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i < 5) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i < 5)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i <= 5) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i <= 5)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i > 20) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i > 20)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i >= 20) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i >= 20)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i BETWEEN 6 AND 9) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i BETWEEN 6 AND 9)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i IN (10, 30)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i IN (10, 30))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i IN (7, 8)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i IN (7, 8))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i IS NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i IS NULL)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''i''%did not match filter: i IS NULL%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i IS NOT NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i IS NOT NULL)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''i''%did not match filter: i IS NOT NULL%'
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d > 100) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d > 100)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''d''%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d = 'NaN'::DOUBLE) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d = 'NaN'::DOUBLE)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d >= 20) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d >= 20)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d < 0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d < 0)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d <= 0.0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d <= 0.0)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d = 0.0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d = 0.0)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d = 2.5) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d = 2.5)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE d IN ('NaN'::DOUBLE, 1.5)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE d IN ('NaN'::DOUBLE, 1.5))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s = 'cherry-pie-long') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s = 'cherry-pie-long')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''s'' with bounds%%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s = 'apple-long') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s = 'apple-long')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s > 'apricot') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s > 'apricot')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s >= 'cherry') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s >= 'cherry')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s < 'b') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s < 'b')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s > 'cher') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s > 'cher')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s > 'chesz') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s > 'chesz')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE s <= 'aprj') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE s <= 'aprj')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE b >= '\x80'::BLOB) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE b >= '\x80'::BLOB)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''b''%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE b = '\xFF\xFF'::BLOB) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE b = '\xFF\xFF'::BLOB)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE b < '\x02'::BLOB) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE b < '\x02'::BLOB)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE b >= '\x7F'::BLOB) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE b >= '\x7F'::BLOB)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE b > '\x01\xFF'::BLOB) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE b > '\x01\xFF'::BLOB)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE tz = '2024-06-30 23:59:59.999999+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE tz = '2024-06-30 23:59:59.999999+00')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''tz''%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE tz > '2024-12-31 23:00:00-05') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE tz > '2024-12-31 23:00:00-05')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE tz < '2024-01-01 00:00:01+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE tz < '2024-01-01 00:00:01+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE tz >= '2024-06-30 23:59:59.999999+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE tz >= '2024-06-30 23:59:59.999999+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st.a = 10) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st.a = 10)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%column ''st.a''%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st.a > 25) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st.a > 25)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st.a < 2) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st.a < 2)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st.t = 'x') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st.t = 'x')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st.t > 'y') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st.t > 'y')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st IS NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st IS NULL)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE st IS NOT NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE st IS NOT NULL)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i > 3 AND s < 'c') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i > 3 AND s < 'c')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%data_file%'
+----
+2
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_bounds WHERE i = 1 OR s = 'berry') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_bounds_ref WHERE i = 1 OR s = 'berry')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%data_file%'
+----
+0
+
+statement ok
+DROP TABLE my_datalake.default.prune_bounds;
+
+# partition values: identity with NULL, day, month and truncate, also before 1970
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.prune_parts;
+
+statement ok
+CREATE TABLE my_datalake.default.prune_parts (id INTEGER, p INTEGER, ts TIMESTAMP, tz TIMESTAMPTZ, s VARCHAR) PARTITIONED BY (p, day(ts), month(tz), truncate(3, s));
+
+statement ok
+INSERT INTO my_datalake.default.prune_parts VALUES (1, 1, '2024-01-01 10:00:00', '2024-01-15 00:00:00+00', 'abcdef'), (2, 1, '2024-01-01 23:59:59.999999', '2024-01-31 23:59:59+00', 'abd'), (3, 2, '2024-03-10 00:00:00', '2024-03-01 00:00:00+00', 'xyz'), (4, NULL, NULL, NULL, NULL), (5, 3, '1969-12-31 23:00:00', '1969-12-01 00:00:00+00', 'ab');
+
+# the rows of every file, read without a filter to rule files out
+statement ok
+CREATE TEMP TABLE prune_parts_ref AS SELECT * FROM my_datalake.default.prune_parts;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p = 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p = 1)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%partition column ''p'' has raw value%with transform ''identity''%does not match filter: p = 1%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p IS NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p IS NULL)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%partition column ''p''%'
+----
+4
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p IS NOT NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p IS NOT NULL)
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%partition column ''p'' has raw value NULL%%'
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p > 1)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p < 2) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p < 2)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p IN (2, 3)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p IN (2, 3))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE p IN (7)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE p IN (7))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts = '2024-01-01 23:59:59.999999') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts = '2024-01-01 23:59:59.999999')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%partition column ''ts''%transform ''day''%%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts > '2024-01-01 12:00:00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts > '2024-01-01 12:00:00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts < '2024-01-01') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts < '2024-01-01')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts >= '2024-03-10') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts >= '2024-03-10')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts IS NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts IS NULL)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts < '1970-01-01') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts < '1970-01-01')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE ts <= '1969-12-31 23:00:00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE ts <= '1969-12-31 23:00:00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE tz = '2024-01-31 23:59:59+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE tz = '2024-01-31 23:59:59+00')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%transform ''month''. ''month(650)=2024-03''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%''month(-1)=1969-12''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%has raw value NULL with transform ''month''. ''month(NULL)=NULL''%'
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE tz >= '2024-02-01 00:00:00+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE tz >= '2024-02-01 00:00:00+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE tz < '1970-01-01 00:00:00+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE tz < '1970-01-01 00:00:00+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE tz > '2024-01-31 19:00:00-05') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE tz > '2024-01-31 19:00:00-05')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE tz < '1969-12-15 00:00:00+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE tz < '1969-12-15 00:00:00+00')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%''month(-1)=1969-12''%'
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%transform ''month''%'
+----
+4
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s = 'abd') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s = 'abd')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%partition column ''s''%transform ''truncate[3]''%%'
+----
+4
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s > 'abc') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s > 'abc')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s < 'abd') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s < 'abd')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s >= 'xy') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s >= 'xy')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s = 'ab') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s = 'ab')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s IS NOT NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s IS NOT NULL)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts WHERE s IN ('xyz', 'ab')) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts_ref WHERE s IN ('xyz', 'ab'))
+----
+true
+
+statement ok
+DROP TABLE my_datalake.default.prune_parts;
+
+# partition values: year, hour and bucket, also before 1970
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.prune_parts2;
+
+statement ok
+CREATE TABLE my_datalake.default.prune_parts2 (id INTEGER, ts TIMESTAMP, tz TIMESTAMPTZ) PARTITIONED BY (year(ts), hour(tz), bucket(4, id));
+
+statement ok
+INSERT INTO my_datalake.default.prune_parts2 VALUES (1, '2023-06-01 00:00:00', '2023-06-01 10:30:00+00'), (2, '2024-01-01 00:00:00', '2023-06-01 11:00:00+00'), (3, '1969-06-01 00:00:00', '1969-12-31 23:30:00+00'), (4, NULL, NULL);
+
+# the rows of every file, read without a filter to rule files out
+statement ok
+CREATE TEMP TABLE prune_parts2_ref AS SELECT * FROM my_datalake.default.prune_parts2;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE ts >= '2024-01-01') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE ts >= '2024-01-01')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%transform ''year''. ''year(%%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE ts < '2023-12-31') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE ts < '2023-12-31')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE ts < '1970-01-01') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE ts < '1970-01-01')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE ts IS NULL) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE ts IS NULL)
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE tz = '2023-06-01 10:30:00+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE tz = '2023-06-01 10:30:00+00')
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%transform ''hour''%'
+----
+3
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE tz > '2023-06-01 10:59:59+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE tz > '2023-06-01 10:59:59+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE tz < '1970-01-01 00:00:00+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE tz < '1970-01-01 00:00:00+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE tz >= '2023-06-01 11:00:00+00') IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE tz >= '2023-06-01 11:00:00+00')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE id = 3) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE id = 3)
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE 'Iceberg Filter Pushdown, skipped ''data_file''%transform ''bucket[4]''%') = (SELECT count(*) FROM prune_parts2_ref WHERE iceberg_bucket(4, id) <> iceberg_bucket(4, 3))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE id IN (1, 2)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE id IN (1, 2))
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM my_datalake.default.prune_parts2 WHERE id > 2) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM prune_parts2_ref WHERE id > 2)
+----
+true
+
+statement ok
+DROP TABLE my_datalake.default.prune_parts2;

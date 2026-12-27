@@ -1,13 +1,16 @@
 #include "core/expression/iceberg_transform.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 
 #include "utf8proc_wrapper.hpp"
-#include "core/expression/iceberg_hash.hpp"
+#include "common/iceberg_type.hpp"
+#include "common/iceberg_fixed_type.hpp"
+#include "common/iceberg_hash.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 #include "core/metadata/schema/iceberg_column_definition.hpp"
 
@@ -25,109 +28,19 @@ bool IcebergTransform::TransformFunctionSupported(const string &transform_name) 
 	return false;
 }
 
-IcebergTransform IcebergTransform::FromExpression(const ParsedExpression &expr, const IcebergTableSchema &schema,
-                                                  vector<reference<const IcebergColumnDefinition>> &source_columns) {
-	auto expr_type = expr.GetExpressionType();
-	switch (expr_type) {
-	case ExpressionType::COLUMN_REF: {
-		auto &colref = expr.Cast<ColumnRefExpression>();
-		auto column_lookup = schema.GetFromPath(colref.ColumnNames(), nullptr);
-		if (!column_lookup) {
-			auto column_name = StringUtil::Join(colref.ColumnNames(), ".");
-			throw InvalidInputException("No column by the name '%s' exists in the current schema (id: %d)", column_name,
-			                            schema.schema_id);
-		}
-		source_columns.push_back(*column_lookup);
-		return IcebergTransform("identity");
+static int32_t ParseTransformParameter(const string &transform, const string &name) {
+	const auto prefix = name + "[";
+	if (!StringUtil::StartsWith(transform, prefix) || transform.size() <= prefix.size() + 1 ||
+	    transform.back() != ']') {
+		throw InvalidConfigurationException("Invalid Iceberg transform: %s", transform);
 	}
-	case ExpressionType::STRUCT_EXTRACT: {
-		auto &struct_extract = expr.Cast<OperatorExpression>();
-		auto &children = struct_extract.GetChildren();
-		if (children.size() != 2) {
-			break;
-		}
-		auto &base = children[0];
-		auto &remaining_fields = children[1];
-		if (base->GetExpressionType() != ExpressionType::COLUMN_REF) {
-			break;
-		}
-		if (remaining_fields->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-			break;
-		}
-		auto &base_column = base->Cast<ColumnRefExpression>();
-		auto &fields_literal = remaining_fields->Cast<ConstantExpression>().GetLiteral();
-		if (fields_literal.kind != LiteralKind::STRING) {
-			break;
-		}
-		auto fields = base_column.ColumnNames();
-		auto parsed_fields = QualifiedName::ParseComponents(fields_literal.text);
-		for (auto &parsed_field : parsed_fields) {
-			fields.push_back(std::move(parsed_field));
-		}
-		auto column_lookup = schema.GetFromPath(fields, nullptr);
-		if (!column_lookup) {
-			auto column_name = StringUtil::Join(fields, ".");
-			throw InvalidInputException("No column by the name '%s' exists in the current schema (id: %d)", column_name,
-			                            schema.schema_id);
-		}
-		source_columns.push_back(*column_lookup);
-		return IcebergTransform("identity");
+	auto digits = transform.substr(prefix.size(), transform.size() - prefix.size() - 1);
+	int32_t value;
+	if (!TryCast::Operation<string_t, int32_t>(string_t(digits), value, true) || value <= 0) {
+		throw InvalidConfigurationException("Invalid Iceberg transform: %s (expected a positive 32-bit integer)",
+		                                    transform);
 	}
-	case ExpressionType::FUNCTION: {
-		auto &funcexpr = expr.Cast<FunctionExpression>();
-		auto transform = funcexpr.FunctionName().GetIdentifierName();
-		if (funcexpr.GetArguments().empty()) {
-			throw NotImplementedException("Unrecognized transform ('%s')", transform);
-		} else if (!IcebergTransform::TransformFunctionSupported(transform)) {
-			throw NotImplementedException("Unrecognized transform ('%s')", transform);
-		}
-
-		auto &arguments = funcexpr.GetArguments();
-		idx_t source_columns_offset = 0;
-		idx_t constant_value;
-		if (transform == "bucket" || transform == "truncate") {
-			// Spark-compatible syntax: bucket(N, col) / truncate(W, col)
-			if (arguments.size() < 2) {
-				throw InvalidInputException("%s requires two arguments, e.g. %s(16, col)", transform, transform);
-			}
-			auto &param_expr = arguments[0].GetExpression();
-			if (param_expr.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-				throw InvalidInputException("%s first argument must be a constant integer", transform);
-			}
-			auto &const_literal = param_expr.Cast<ConstantExpression>().GetLiteral();
-			int64_t raw_val;
-			if (!const_literal.TryGetInt64(raw_val)) {
-				throw InvalidInputException("%s first argument must be a constant integer", transform);
-			}
-			if (raw_val <= 0) {
-				throw InvalidInputException("%s requires a positive integer argument, got %d", transform, raw_val);
-			}
-			constant_value = NumericCast<idx_t>(raw_val);
-			transform = StringUtil::Format("%s[%d]", transform, constant_value);
-			//! Source columns start behind the constant argument
-			source_columns_offset = 1;
-		}
-
-		//! Figure out the source id(s) of the transforms
-		for (idx_t i = source_columns_offset; i < arguments.size(); i++) {
-			auto &func_expr = arguments[i].GetExpression();
-			auto tmp = FromExpression(func_expr, schema, source_columns);
-			if (tmp.Type() != IcebergTransformType::IDENTITY) {
-				throw InvalidInputException("Encountered a non-column source for the transform (%s)",
-				                            func_expr.ToString());
-			}
-		}
-
-		auto res = IcebergTransform(transform);
-		if (res.Type() == IcebergTransformType::BUCKET || res.Type() == IcebergTransformType::TRUNCATE) {
-			res.SetBucketOrTruncateValue(constant_value);
-		}
-		return res;
-	}
-	default:
-		break;
-	}
-	throw NotImplementedException("Unsupported partition key type: %s", expr.ToString());
+	return value;
 }
 
 IcebergTransform::IcebergTransform(const string &transform) : raw_transform(transform) {
@@ -135,20 +48,10 @@ IcebergTransform::IcebergTransform(const string &transform) : raw_transform(tran
 		type = IcebergTransformType::IDENTITY;
 	} else if (StringUtil::StartsWith(transform, "bucket")) {
 		type = IcebergTransformType::BUCKET;
-		D_ASSERT(transform[6] == '[');
-		D_ASSERT(transform.back() == ']');
-		auto start = transform.find('[');
-		auto end = transform.rfind(']');
-		auto digits = transform.substr(start + 1, end - start);
-		modulo = std::stoi(digits);
+		modulo = ParseTransformParameter(transform, "bucket");
 	} else if (StringUtil::StartsWith(transform, "truncate")) {
 		type = IcebergTransformType::TRUNCATE;
-		D_ASSERT(transform[8] == '[');
-		D_ASSERT(transform.back() == ']');
-		auto start = transform.find('[');
-		auto end = transform.rfind(']');
-		auto digits = transform.substr(start + 1, end - start);
-		width = std::stoi(digits);
+		width = ParseTransformParameter(transform, "truncate");
 	} else if (transform == "year") {
 		type = IcebergTransformType::YEAR;
 	} else if (transform == "month") {
@@ -158,9 +61,75 @@ IcebergTransform::IcebergTransform(const string &transform) : raw_transform(tran
 	} else if (transform == "hour") {
 		type = IcebergTransformType::HOUR;
 	} else if (transform == "void") {
-		type = IcebergTransformType::VOID;
+		type = IcebergTransformType::VOID_TRANSFORM;
 	} else {
 		throw NotImplementedException("Unrecognized transform ('%s')", transform);
+	}
+}
+
+//! The source types each transform accepts, as listed in the spec's partition transforms table
+bool IcebergTransform::CanTransform(const LogicalType &source) const {
+	switch (type) {
+	case IcebergTransformType::IDENTITY:
+		return !source.IsNested() && !IcebergTypeHelper::IsSpatial(source);
+	case IcebergTransformType::BUCKET:
+		switch (source.id()) {
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIME:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+		case LogicalTypeId::TIMESTAMP_NS:
+		case LogicalTypeId::TIMESTAMP_TZ_NS:
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::UUID:
+		case LogicalTypeId::BLOB:
+			return true;
+		default:
+			return false;
+		}
+	case IcebergTransformType::TRUNCATE:
+		switch (source.id()) {
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::VARCHAR:
+			return true;
+		case LogicalTypeId::BLOB:
+			// binary only
+			return !IcebergFixedType::IsFixed(source);
+		default:
+			return false;
+		}
+	case IcebergTransformType::YEAR:
+	case IcebergTransformType::MONTH:
+	case IcebergTransformType::DAY:
+		switch (source.id()) {
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+		case LogicalTypeId::TIMESTAMP_NS:
+		case LogicalTypeId::TIMESTAMP_TZ_NS:
+			return true;
+		default:
+			return false;
+		}
+	case IcebergTransformType::HOUR:
+		switch (source.id()) {
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+		case LogicalTypeId::TIMESTAMP_NS:
+		case LogicalTypeId::TIMESTAMP_TZ_NS:
+			return true;
+		default:
+			return false;
+		}
+	case IcebergTransformType::VOID_TRANSFORM:
+		return true;
+	default:
+		return false;
 	}
 }
 
@@ -180,7 +149,7 @@ LogicalType IcebergTransform::GetBoundsType(const LogicalType &input) const {
 	case IcebergTransformType::MONTH:
 	case IcebergTransformType::HOUR:
 		return LogicalType::INTEGER;
-	case IcebergTransformType::VOID:
+	case IcebergTransformType::VOID_TRANSFORM:
 		return input;
 	default:
 		throw InvalidConfigurationException("Can't produce a result type for transform %s and input type %s",
@@ -208,7 +177,7 @@ LogicalType IcebergTransform::GetSerializedType(const LogicalType &input) const 
 	case IcebergTransformType::HOUR:
 	case IcebergTransformType::DAY:
 		return LogicalType::INTEGER;
-	case IcebergTransformType::VOID:
+	case IcebergTransformType::VOID_TRANSFORM:
 		return input;
 	default:
 		throw InvalidConfigurationException("Can't produce a result type for transform %s and input type %s",
@@ -236,7 +205,7 @@ Value IcebergTransform::ApplyTransform(const Value &value) const {
 		return DayTransform::ApplyTransform(value, *this);
 	case IcebergTransformType::HOUR:
 		return HourTransform::ApplyTransform(value, *this);
-	case IcebergTransformType::VOID:
+	case IcebergTransformType::VOID_TRANSFORM:
 		return Value(GetSerializedType(value.type()));
 	default:
 		throw InvalidConfigurationException("Transform '%s' not implemented", RawType());

@@ -1,3 +1,4 @@
+#include "storage/metadata/iceberg_table_metadata_io.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
@@ -27,28 +28,29 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/storage/table/row_group_reorderer.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include "common/iceberg_utils.hpp"
 #include "iceberg_options.hpp"
-#include "planning/iceberg_multi_file_reader.hpp"
+#include "execution/scan/iceberg_multi_file_reader.hpp"
+#include "planning/iceberg_optimizer.hpp"
 #include "function/iceberg_functions.hpp"
-#include "catalog/rest/iceberg_catalog.hpp"
-#include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
-#include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
-#include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
-#include "catalog/rest/transaction/iceberg_transaction.hpp"
+#include "catalog/iceberg_catalog.hpp"
+#include "catalog/catalog_entry/schema/iceberg_schema_entry.hpp"
+#include "catalog/catalog_entry/table/iceberg_table.hpp"
+#include "catalog/catalog_entry/table/iceberg_table_schema_version.hpp"
+#include "catalog/transaction/iceberg_transaction.hpp"
 
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
 #include "core/metadata/schema/iceberg_column_definition.hpp"
-#include "core/expression/iceberg_predicate_stats.hpp"
-#include "core/expression/iceberg_value.hpp"
+#include "planning/pruning/iceberg_predicate_stats.hpp"
+#include "common/iceberg_value.hpp"
 
 namespace duckdb {
 
@@ -80,7 +82,7 @@ static bool IcebergScanSerializationEnabled(ClientContext &context) {
 	return DEFAULT_ENABLE_SCAN_SERIALIZATION;
 }
 
-static void IcebergScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
+static void IcebergScanSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data,
                                  const BoundTableFunction &function) {
 	if (!bind_data || !function.function_info) {
 		throw NotImplementedException("IcebergScan serialization requires bound scan state");
@@ -102,13 +104,12 @@ static void IcebergScanSerialize(Serializer &serializer, const optional_ptr<Func
 	}
 	if (!scan_info.serialization_query_id.IsValid() ||
 	    scan_info.serialization_query_id.GetIndex() == MAXIMUM_QUERY_ID || !context.HasActiveTransaction() ||
-	    scan_info.serialization_query_id.GetIndex() != context.ActiveTransaction().active_query.load()) {
+	    scan_info.serialization_query_id.GetIndex() != context.transaction.GetActiveQuery()) {
 		throw NotImplementedException(
 		    "IcebergScan serialization is only supported within the statement that bound the scan");
 	}
 	auto &table_info = table->table_info;
-	auto qualified_name =
-	    QualifiedName(table_info.catalog.GetName(), table_info.schema.name, Identifier(table_info.name));
+	auto qualified_name = table_info.schema.GetQualifiedName(Identifier(table_info.name));
 	serializer.WriteProperty(100, "qualified_name", qualified_name);
 	serializer.WriteProperty(101, "schema_id", scan_info.snapshot_info.schema_id);
 	const bool has_snapshot = scan_info.snapshot_info.snapshot != nullptr;
@@ -135,6 +136,12 @@ static void IcebergScanSerialize(Serializer &serializer, const optional_ptr<Func
 	});
 	serializer.WriteProperty(108, "transaction_id", scan_info.serialization_transaction_id);
 	serializer.WriteProperty(109, "query_id", scan_info.serialization_query_id);
+	serializer.WriteProperty(110, "late_materialization", function.late_materialization);
+	const auto &config = file_list.GetScanPlanner().Configuration();
+	serializer.WritePropertyWithDefault<bool>(111, "complete_delete_files", config.complete_delete_files);
+	serializer.WritePropertyWithDefault<bool>(112, "row_ids_required", config.row_ids_required);
+	serializer.WritePropertyWithDefault<bool>(113, "disable_server_side_planning",
+	                                          !config.server_side_planning_enabled);
 }
 
 //! Plan-copying optimizers such as CTE inlining and partitioned execution only fall back to the original, uncopied
@@ -173,11 +180,15 @@ static unique_ptr<FunctionData> IcebergScanDeserialize(Deserializer &deserialize
 	});
 	auto transaction_id = deserializer.ReadPropertyWithExplicitDefault<hugeint_t>(108, "transaction_id", hugeint_t(0));
 	auto query_id = deserializer.ReadPropertyWithDefault<optional_idx>(109, "query_id");
+	auto late_materialization = deserializer.ReadPropertyWithDefault<bool>(110, "late_materialization");
+	auto complete_delete_files = deserializer.ReadPropertyWithDefault<bool>(111, "complete_delete_files");
+	auto row_ids_required = deserializer.ReadPropertyWithDefault<bool>(112, "row_ids_required");
+	auto disable_server_side_planning = deserializer.ReadPropertyWithDefault<bool>(113, "disable_server_side_planning");
 
 	// Snapshot/schema IDs do not identify transaction-local writes, credentials, or attachment options.
 	// Reject delayed and cross-connection replay before resolving any table state.
 	if (!context.HasActiveTransaction() || !query_id.IsValid() || query_id.GetIndex() == MAXIMUM_QUERY_ID ||
-	    query_id.GetIndex() != context.ActiveTransaction().active_query.load()) {
+	    query_id.GetIndex() != context.transaction.GetActiveQuery()) {
 		ThrowCannotCopyScan(qualified_name, "serialization is only supported within the statement that bound the scan");
 	}
 	auto catalog = Catalog::GetCatalogEntry(context, qualified_name.Catalog());
@@ -196,9 +207,9 @@ static unique_ptr<FunctionData> IcebergScanDeserialize(Deserializer &deserialize
 		ThrowCannotCopyScan(qualified_name, "the table is no longer an Iceberg catalog table");
 	}
 	auto &table = catalog_entry->Cast<IcebergTableSchemaVersion>().table_info;
-	if ((!table_uuid.empty() && table.table_metadata.table_uuid != table_uuid) ||
-	    (table_uuid.empty() &&
-	     table.table_metadata.GetMetadataPath(FileSystem::GetFileSystem(context)) != metadata_path)) {
+	if ((!table_uuid.empty() && table.GetMetadata().table_uuid != table_uuid) ||
+	    (table_uuid.empty() && IcebergTableMetadataIO::GetMetadataPath(
+	                               table.GetMetadata(), FileSystem::GetFileSystem(context)) != metadata_path)) {
 		ThrowCannotCopyScan(qualified_name, "the table changed after the scan was bound");
 	}
 
@@ -206,7 +217,7 @@ static unique_ptr<FunctionData> IcebergScanDeserialize(Deserializer &deserialize
 	if (schema_entry == table.schema_versions.end()) {
 		ThrowCannotCopyScan(qualified_name, StringUtil::Format("schema id %d is no longer available", schema_id));
 	}
-	if (snapshot_id && !table.table_metadata.FindSnapshotByIdInternal(*snapshot_id)) {
+	if (snapshot_id && !table.GetMetadata().FindSnapshotByIdInternal(*snapshot_id)) {
 		ThrowCannotCopyScan(qualified_name,
 		                    StringUtil::Format("snapshot id %lld is no longer available", *snapshot_id));
 	}
@@ -228,14 +239,28 @@ static unique_ptr<FunctionData> IcebergScanDeserialize(Deserializer &deserialize
 	    (snapshot_id && scan_info.snapshot_info.snapshot->snapshot_id != *snapshot_id)) {
 		ThrowCannotCopyScan(qualified_name, "the rebound scan does not match the bound snapshot and schema");
 	}
+	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
+	auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
+	auto &planner = file_list.GetScanPlanner();
+	if (complete_delete_files) {
+		planner.RequireCompleteDeleteFiles();
+	}
+	if (row_ids_required) {
+		planner.RequireRowIds();
+	}
+	if (disable_server_side_planning) {
+		planner.DisableServerSidePlanning();
+	}
 	if (planner_filters.HasFilters()) {
 		// Same replacement MultiFileComplexFilterPushdown performs when pushdown prunes the file list
-		auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
-		auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
 		multi_file_data.file_list = file_list.WithPlannerFilters(std::move(planner_filters));
 		MultiFileReader::PruneReaders(multi_file_data, *multi_file_data.file_list);
 	}
 	function.function_info = std::move(rebound.function_info);
+	if (late_materialization) {
+		// Optimizer copies must retain post-bind eligibility and its virtual-column filter guard.
+		IcebergOptimizer::EnableLateMaterialization(function);
+	}
 	return bind_data;
 }
 
@@ -267,10 +292,40 @@ BindInfo IcebergBindInfo(TableFunctionGetBindInfoInput &input) {
 	return result;
 }
 
-static void IcebergSetScanOrder(unique_ptr<RowGroupOrderOptions> order_options, optional_ptr<FunctionData> bind_data) {
-	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
+static void IcebergSetScanOrder(unique_ptr<RowGroupOrderOptions> order_options, cow_ptr<FunctionData> &bind_data) {
+	auto &multi_file_data = bind_data.write().Cast<MultiFileBindData>();
 	auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
 	file_list.GetScanPlanner().SetScanOrder(std::move(order_options));
+}
+
+static vector<column_t> IcebergGetRowIdColumns(ClientContext &, optional_ptr<const FunctionData>) {
+	vector<column_t> result;
+	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILENAME);
+	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+	return result;
+}
+
+//! The statistics callback of the multi-file scan iceberg_scan is built from; it returns the statistics given with
+//! the column_statistics option
+static table_statistics_extended_t multi_file_scan_statistics = nullptr;
+
+//! Column statistics for the optimizer: those given with column_statistics, else the distinct count from the table
+//! statistics file of the scanned snapshot
+static unique_ptr<BaseStatistics> IcebergScanColumnStatistics(ClientContext &context,
+                                                              TableFunctionGetStatisticsInput &input) {
+	if (multi_file_scan_statistics) {
+		auto given = multi_file_scan_statistics(context, input);
+		if (given) {
+			return given;
+		}
+	}
+	auto &column_index = input.column_index;
+	if (column_index.IsVirtualColumn() || column_index.HasChildren()) {
+		return nullptr;
+	}
+	auto &multi_file_data = input.bind_data->Cast<MultiFileBindData>();
+	auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
+	return file_list.GetScanPlanner().GetColumnStatistics(column_index.GetPrimaryIndex());
 }
 
 //! FIXME: needs v1.5.1, causes a crash on v1.5.0
@@ -295,6 +350,7 @@ TableFunctionSet IcebergFunctions::GetIcebergScanFunction(ExtensionLoader &loade
 		// Register the MultiFileReader as the driver for reads
 		function.get_multi_file_reader = IcebergMultiFileReader::CreateInstance;
 		function.late_materialization = false;
+		function.get_row_id_columns = IcebergGetRowIdColumns;
 
 		// Catalog-backed scans serialize by rebinding the table; path-based scans throw NotImplementedException
 		function.serialize = IcebergScanSerialize;
@@ -304,13 +360,15 @@ TableFunctionSet IcebergFunctions::GetIcebergScanFunction(ExtensionLoader &loade
 		// TODO: implement/fix these
 		function.statistics = nullptr;
 		function.table_scan_progress = nullptr;
+		// Column statistics come from the table statistics files listed in the metadata, not from the Parquet files
+		multi_file_scan_statistics = function.statistics_extended;
+		function.statistics_extended = IcebergScanColumnStatistics;
 
 		function.get_bind_info = IcebergBindInfo;
 		function.get_table_entry = IcebergGetTableEntry;
 		function.get_virtual_columns = IcebergVirtualColumns;
 		function.get_partition_stats = IcebergMultiFileReader::IcebergGetPartitionStats;
 		function.set_scan_order = IcebergSetScanOrder;
-		function.supports_pushdown_extract = IcebergMultiFileReader::IcebergSupportsPushdownExtract;
 		// function.supports_pushdown_type = IcebergScanSupportsPushdownType;
 
 		// Schema param is just confusing here, so the options are rebuilt without it

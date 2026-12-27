@@ -9,7 +9,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "function/iceberg_functions.hpp"
-#include "core/expression/iceberg_hash.hpp"
+#include "common/iceberg_decimal.hpp"
+#include "common/iceberg_hash.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
@@ -157,6 +158,8 @@ static unique_ptr<FunctionData> IcebergBucketDecimalBind(BindScalarFunctionInput
 		}
 	}
 	auto &decimal_type = arguments[1]->GetReturnType();
+	// DuckDB decimals wider than Iceberg's are not stored as integers: reject them instead of misreading them
+	IcebergDecimal::Verify(decimal_type);
 	bound_function.GetArguments()[1] = decimal_type;
 	switch (decimal_type.InternalType()) {
 	case PhysicalType::INT16:
@@ -168,9 +171,11 @@ static unique_ptr<FunctionData> IcebergBucketDecimalBind(BindScalarFunctionInput
 	case PhysicalType::INT64:
 		bound_function.SetFunctionCallback(IcebergBucketDecimalInt64);
 		break;
-	default: // INT128
+	case PhysicalType::INT128:
 		bound_function.SetFunctionCallback(IcebergBucketDecimalHugeInt);
 		break;
+	default:
+		throw InternalException("iceberg_bucket: unexpected physical type for %s", decimal_type.ToString());
 	}
 	return nullptr;
 }
@@ -239,20 +244,12 @@ static void CheckTruncateWidth(int32_t width) {
 	}
 }
 
+template <class T>
 static void IcebergTruncateInteger(DataChunk &input, ExpressionState &state, Vector &result) {
-	BinaryExecutor::Execute<int32_t, int32_t, int32_t>(input.data[0], input.data[1], result, input.size(),
-	                                                   [](int32_t W, int32_t v) -> int32_t {
-		                                                   CheckTruncateWidth(W);
-		                                                   return v - (((v % W) + W) % W);
-	                                                   });
-}
-
-static void IcebergTruncateBigInt(DataChunk &input, ExpressionState &state, Vector &result) {
-	BinaryExecutor::Execute<int32_t, int64_t, int64_t>(input.data[0], input.data[1], result, input.size(),
-	                                                   [](int32_t W, int64_t v) -> int64_t {
-		                                                   CheckTruncateWidth(W);
-		                                                   return v - (((v % W) + W) % W);
-	                                                   });
+	BinaryExecutor::Execute<int32_t, T, T>(input.data[0], input.data[1], result, input.size(), [](int32_t width, T v) {
+		CheckTruncateWidth(width);
+		return IcebergHash::TruncateInteger(v, width);
+	});
 }
 
 static void IcebergTruncateVarchar(DataChunk &input, ExpressionState &state, Vector &result) {
@@ -328,6 +325,8 @@ static unique_ptr<FunctionData> IcebergTruncateDecimalBind(BindScalarFunctionInp
 		}
 	}
 	auto &decimal_type = arguments[1]->GetReturnType();
+	// DuckDB decimals wider than Iceberg's are not stored as integers: reject them instead of misreading them
+	IcebergDecimal::Verify(decimal_type);
 	bound_function.GetArguments()[1] = decimal_type;
 	bound_function.SetReturnType(decimal_type);
 	switch (decimal_type.InternalType()) {
@@ -340,9 +339,11 @@ static unique_ptr<FunctionData> IcebergTruncateDecimalBind(BindScalarFunctionInp
 	case PhysicalType::INT64:
 		bound_function.SetFunctionCallback(IcebergTruncateDecimalInt64);
 		break;
-	default: // INT128
+	case PhysicalType::INT128:
 		bound_function.SetFunctionCallback(IcebergTruncateDecimalHugeInt);
 		break;
+	default:
+		throw InternalException("iceberg_truncate: unexpected physical type for %s", decimal_type.ToString());
 	}
 	return nullptr;
 }
@@ -351,9 +352,9 @@ ScalarFunctionSet IcebergFunctions::GetIcebergTruncateFunction() {
 	ScalarFunctionSet set("iceberg_truncate");
 	// (width, value) -> same type as value
 	set.AddFunction(ScalarFunction({LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::INTEGER,
-	                               IcebergTruncateInteger, IcebergTruncateBind));
+	                               IcebergTruncateInteger<int32_t>, IcebergTruncateBind));
 	set.AddFunction(ScalarFunction({LogicalType::INTEGER, LogicalType::BIGINT}, LogicalType::BIGINT,
-	                               IcebergTruncateBigInt, IcebergTruncateBind));
+	                               IcebergTruncateInteger<int64_t>, IcebergTruncateBind));
 	set.AddFunction(ScalarFunction({LogicalType::INTEGER, LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                               IcebergTruncateVarchar, IcebergTruncateBind));
 	set.AddFunction(ScalarFunction({LogicalType::INTEGER, LogicalType::BLOB}, LogicalType::BLOB, IcebergTruncateBlob,

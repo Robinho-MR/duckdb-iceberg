@@ -1,0 +1,173 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/scan_planning/scan_tasks_round_trip.test
+# description: Planned scan tasks read back the rows of a direct scan, with positional deletes and deletion vectors
+# group: [scan_planning]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+require json
+
+statement ok
+drop table if exists my_datalake.default.round_trip_positional;
+
+statement ok
+drop table if exists my_datalake.default.round_trip_vectors;
+
+statement ok
+drop table if exists my_datalake.default.round_trip_metrics;
+
+# Positional delete files (format version 2)
+statement ok
+create table my_datalake.default.round_trip_positional(id integer, part integer, name varchar, nested struct(a integer, b varchar[]))
+partitioned by (part) with ('format-version' = 2);
+
+statement ok
+insert into my_datalake.default.round_trip_positional
+select i, i % 3, 'n' || i, {'a': i, 'b': [i::varchar, NULL]} from range(3000) t(i);
+
+statement ok
+insert into my_datalake.default.round_trip_positional
+select i, i % 3, NULL, NULL from range(3000, 3100) t(i);
+
+statement ok
+delete from my_datalake.default.round_trip_positional where id % 7 = 0;
+
+query I
+select count(*) > 0 from iceberg_scan_plan('my_datalake.default.round_trip_positional') where len(delete_files) > 0;
+----
+true
+
+statement ok
+set variable positional_tasks = (select list(task) from (select * from iceberg_scan_plan('my_datalake.default.round_trip_positional')) task);
+
+query I
+select count(*) from (
+  (select * from iceberg_scan_tasks(getvariable('positional_tasks')) except all select * from my_datalake.default.round_trip_positional)
+  union all
+  (select * from my_datalake.default.round_trip_positional except all select * from iceberg_scan_tasks(getvariable('positional_tasks')))
+);
+----
+0
+
+query II
+select count(*), sum(id) from iceberg_scan_tasks(getvariable('positional_tasks'));
+----
+2657	4118129
+
+# A row filter travels with the tasks and composes with the deletes
+statement ok
+set variable filtered_tasks = (select list(task) from (select * from iceberg_scan_plan('my_datalake.default.round_trip_positional', row_filter = 'part = 1 AND id < 100')) task);
+
+query I
+select count(*) from (
+  (select * from iceberg_scan_tasks(getvariable('filtered_tasks')) except all select * from my_datalake.default.round_trip_positional where part = 1 and id < 100)
+  union all
+  (select * from my_datalake.default.round_trip_positional where part = 1 and id < 100 except all select * from iceberg_scan_tasks(getvariable('filtered_tasks')))
+);
+----
+0
+
+# Deletion vectors (format version 3)
+statement ok
+create table my_datalake.default.round_trip_vectors(id integer, name varchar) with ('format-version' = 3);
+
+statement ok
+insert into my_datalake.default.round_trip_vectors select i, 'v' || i from range(2000) t(i);
+
+statement ok
+insert into my_datalake.default.round_trip_vectors select i, 'w' || i from range(2000, 2500) t(i);
+
+statement ok
+delete from my_datalake.default.round_trip_vectors where id % 5 = 1;
+
+statement ok
+delete from my_datalake.default.round_trip_vectors where id % 5 = 2;
+
+query I
+select bool_and(d.file_format = 'puffin' or upper(d.file_format) = 'PUFFIN') from (
+  select unnest(delete_files) d from iceberg_scan_plan('my_datalake.default.round_trip_vectors'));
+----
+true
+
+statement ok
+set variable vector_tasks = (select list(task) from (select * from iceberg_scan_plan('my_datalake.default.round_trip_vectors')) task);
+
+query I
+select count(*) from (
+  (select * from iceberg_scan_tasks(getvariable('vector_tasks')) except all select * from my_datalake.default.round_trip_vectors)
+  union all
+  (select * from my_datalake.default.round_trip_vectors except all select * from iceberg_scan_tasks(getvariable('vector_tasks')))
+);
+----
+0
+
+query II
+select count(*), sum(id) from iceberg_scan_tasks(getvariable('vector_tasks'));
+----
+1500	1874750
+
+# The file virtual columns agree with the direct scan
+query I
+select count(*) from (
+  (select id, filename, file_row_number from iceberg_scan_tasks(getvariable('vector_tasks'))
+   except all select id, filename, file_row_number from my_datalake.default.round_trip_vectors)
+  union all
+  (select id, filename, file_row_number from my_datalake.default.round_trip_vectors
+   except all select id, filename, file_row_number from iceberg_scan_tasks(getvariable('vector_tasks')))
+);
+----
+0
+
+# A row filter keeps the files their metrics do not rule out, also one that holds no matching row
+statement ok
+create table my_datalake.default.round_trip_metrics(id integer) with ('format-version' = 2);
+
+statement ok
+insert into my_datalake.default.round_trip_metrics values (0), (10);
+
+statement ok
+insert into my_datalake.default.round_trip_metrics values (20), (30);
+
+query II
+select count(*), sum(record_count) from iceberg_scan_plan('my_datalake.default.round_trip_metrics', row_filter = 'id = 5');
+----
+1	2
+
+statement ok
+set variable metrics_tasks = (select list(task) from (select * from iceberg_scan_plan('my_datalake.default.round_trip_metrics', row_filter = 'id = 5')) task);
+
+query I
+select count(*) from iceberg_scan_tasks(getvariable('metrics_tasks'));
+----
+0
+
+# Concurrent plans of row filters on several connections keep their own pruned file lists
+concurrentloop i 0 8
+
+query II
+select count(*), sum(record_count) from iceberg_scan_plan('my_datalake.default.round_trip_metrics', row_filter = 'id = 5');
+----
+1	2
+
+query II
+select count(*), sum(record_count) from iceberg_scan_plan('my_datalake.default.round_trip_metrics', row_filter = 'id >= 15');
+----
+1	2
+
+endloop
+
+# A filter the metrics cannot use keeps every file
+query I
+select count(*) from iceberg_scan_plan('my_datalake.default.round_trip_metrics', row_filter = 'id = 5 OR id = 25');
+----
+2
+
+statement ok
+drop table my_datalake.default.round_trip_metrics;
+
+statement ok
+drop table my_datalake.default.round_trip_positional;
+
+statement ok
+drop table my_datalake.default.round_trip_vectors;

@@ -8,36 +8,26 @@
 
 #pragma once
 
-#include "duckdb/execution/physical_operator.hpp"
-#include "duckdb/planner/operator/logical_delete.hpp"
-#include "duckdb/common/multi_file/multi_file_reader.hpp"
-
-#include "execution/operator/iceberg_insert.hpp"
-#include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
-#include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
+#include "execution/operator/iceberg_delete_state.hpp"
 
 namespace duckdb {
 
+class IcebergCopyResultState;
+class LogicalUpdate;
+class PhysicalPlanGenerator;
+
 class IcebergUpdate : public PhysicalOperator {
 public:
-	IcebergUpdate(PhysicalPlan &physical_plan, IcebergTableSchemaVersion &table, vector<PhysicalIndex> columns,
-	              PhysicalOperator &child, PhysicalOperator &delete_op, vector<unique_ptr<Expression>> expressions,
-	              vector<unique_ptr<Expression>> bound_defaults);
+	IcebergUpdate(PhysicalPlan &physical_plan, PhysicalOperator &child, IcebergDeleteAction deletes,
+	              vector<unique_ptr<Expression>> expressions, vector<unique_ptr<Expression>> bound_defaults);
 
-	//! The table to update
-	IcebergTableSchemaVersion &table;
-	//! The order of to-be-inserted columns
-	vector<PhysicalIndex> columns;
-	//! The delete operator for deleting the old data
-	PhysicalOperator &delete_op;
-	//! Index of the _row_id column in the input scan chunk (v3 only)
-	optional_idx row_id_index;
+	IcebergDeleteAction deletes;
 	vector<unique_ptr<Expression>> expressions;
 
 public:
 	static IcebergUpdate &PlanUpdateOperator(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                         IcebergTableSchemaVersion &table, LogicalUpdate &op,
-	                                         PhysicalOperator &child_plan, IcebergCopyInput &copy_input);
+	                                         PhysicalOperator &child_plan);
 
 public:
 	// Operator interface
@@ -47,18 +37,14 @@ public:
 	                           GlobalOperatorState &gstate, OperatorState &state) const override;
 	OperatorFinalizeResultType FinalExecute(ExecutionContext &context, DataChunk &chunk, GlobalOperatorState &gstate,
 	                                        OperatorState &state) const override;
-	OperatorFinalResultType OperatorFinalize(Pipeline &pipeline, Event &event, ClientContext &context,
-	                                         OperatorFinalizeInput &input) const override;
+
+	void Finish(Pipeline &pipeline, Event &event, IcebergCopyResultState &replacements, bool merge_action) const;
 
 	bool ParallelOperator() const override {
 		return true;
 	}
 
 	bool RequiresFinalExecute() const override {
-		return true;
-	}
-
-	bool RequiresOperatorFinalize() const override {
 		return true;
 	}
 
