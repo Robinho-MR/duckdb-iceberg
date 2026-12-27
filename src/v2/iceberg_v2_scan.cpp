@@ -3178,6 +3178,62 @@ void PruneRootReferences(TableFunction::FilterPushdownInput &input, ScanData &da
 	deferred.indexes.resize(kept);
 }
 
+//! As the original estimates a scan once its filters pruned it: the live rows of the data manifests pruning kept, by
+//! their counts, and of the root's own data files that it kept, less the rows of the delete manifests. Only for a scan
+//! that read no manifest at bind; nullopt where the original gives no estimate.
+std::optional<idx_t> PrunedCardinality(const ScanData &data) {
+	if (!data.source || data.source->table.metadata.format_version == 1) {
+		return std::nullopt;
+	}
+	const uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+	uint64_t total = 0;
+	auto add = [&](std::optional<int64_t> rows) {
+		if (!rows || *rows < 0 || static_cast<uint64_t>(*rows) > maximum - total) {
+			return false;
+		}
+		total += static_cast<uint64_t>(*rows);
+		return true;
+	};
+	auto is_direct = [&](idx_t m) {
+		auto &reference = data.manifests[m].root_reference;
+		return reference && reference->kind == IcebergRootReference::Kind::DIRECT;
+	};
+	for (idx_t m = 0; m < data.manifests.size(); m++) {
+		if (data.skipped_manifests.count(m) || is_direct(m)) {
+			continue;
+		}
+		if (!add(data.manifests[m].added_rows_count) || !add(data.manifests[m].existing_rows_count)) {
+			return std::nullopt;
+		}
+	}
+	for (auto &file : data.files) {
+		if (!is_direct(file.manifest_index)) {
+			continue;
+		}
+		auto rows = std::max<int64_t>(file.data_file->record_count, 0);
+		if (file.deletion_vector) {
+			rows -= std::min(rows, std::max<int64_t>(file.deletion_vector->record_count, 0));
+		}
+		if (!add(rows)) {
+			return std::nullopt;
+		}
+	}
+	auto cardinality = static_cast<idx_t>(total);
+	if (data.deferred) {
+		std::lock_guard<std::mutex> guard(data.deferred->lock);
+		for (auto &manifest : data.deferred->manifests) {
+			for (auto rows : {manifest.added_rows_count, manifest.existing_rows_count}) {
+				if (!rows) {
+					return std::nullopt;
+				}
+				// deletes can overlap, so the estimate stops at zero
+				cardinality -= std::min(cardinality, static_cast<idx_t>(std::max<int64_t>(*rows, 0)));
+			}
+		}
+	}
+	return cardinality;
+}
+
 void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	auto &data = input.GetBindData<ScanData>();
 	data.filter_count = input.GetFilterCount();
@@ -3192,6 +3248,11 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 	PruneRootReferences(input, data);
 	LoadDataManifests(input.GetContext(), data);
 	PruneDataFiles(input, data);
+	if (auto cardinality = PrunedCardinality(data)) {
+		// as upstream, the estimate of a V4 snapshot is not an upper bound
+		bool root = data.source->qualify_delete_paths;
+		input.SetCardinality(*cardinality, !root && (!data.deferred || data.deferred->manifests.empty()));
+	}
 	RecordPlanCapture(input.GetContext(), data);
 }
 
